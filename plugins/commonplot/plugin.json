@@ -92,7 +92,17 @@
 				"commerce": false
 			},
 			"publication": {
-				"release_notes": "First ChatGPT release: recommend reads as cards you can save, ask about your saves, notebooks and documents, and work in your notebooks when you ask."
+				"release_notes": "First ChatGPT release: recommend reads as cards you can save, ask about your saves, notebooks and documents, and work in your notebooks when you ask.",
+				"translations": {
+					"zh-TW": {
+						"subtitle": "儲存好讀的，問你的收藏",
+						"description": "commonplot 會把助理推薦的文章、論文、貼文和影片顯示成卡片。在卡片上按「儲存」，就會存進你的 commonplot 收藏和公開個人頁；你沒按，什麼都不會存。問問看這週存了什麼，或問某篇收藏、某個 Notebook、你寫的文件，助理會從你的 commonplot 讀出來回答。你開口時，它也能在 Notebook 裡幫忙：建立 Notebook、撰寫和修改文件、加入或移除來源（把項目放進 Notebook 也會一併儲存）。每一類變更都要你另外允許，而且它只能刪除空的 Notebook。"
+					},
+					"ja-JP": {
+						"subtitle": "読みたい記事を保存、ライブラリに質問",
+						"description": "commonplot は、アシスタントがすすめる記事・論文・投稿・動画をカードで表示します。カードの「保存」を押すと、commonplot のライブラリと公開プロフィールに保存されます。押さない限り何も保存されません。今週保存したもの、保存した記事、ノートブック、自分で書いたドキュメントについて尋ねると、アシスタントが commonplot から読み取って答えます。頼めばノートブックの作業もできます。ノートブックの作成、ドキュメントの作成と編集、ソースの追加と削除（未保存の項目をノートブックに入れると保存もされます）。変更の種類ごとに別途許可が必要で、削除できるのは空のノートブックだけです。"
+					}
+				}
 			}
 		}
 	}
