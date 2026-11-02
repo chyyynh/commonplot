@@ -108,8 +108,18 @@ export async function completeEntities(db: NodePgDatabase, resourceId: string, i
 	});
 }
 
-/** Records a failed derivation; it runs again after a doubling wait, until its attempts are spent. */
-export async function failDerivation(db: NodePgDatabase, resourceId: string, { kind, lang }: Derivation, inputHash: string, error: string) {
+/**
+ * Records a failed derivation; it runs again after a doubling wait, until its attempts are spent. Given its `attempt`,
+ * a failure lands only while that attempt is the row's latest, so a stale one never undoes the attempt that followed it.
+ */
+export async function failDerivation(
+	db: NodePgDatabase,
+	resourceId: string,
+	{ kind, lang }: Derivation,
+	inputHash: string,
+	error: string,
+	attempt?: number,
+) {
 	await db.execute(sql`
 		UPDATE resource_derivations SET
 			status = 'failed', error = LEFT(${error}, 500), updated_at = NOW(),
@@ -118,6 +128,32 @@ export async function failDerivation(db: NodePgDatabase, resourceId: string, { k
 		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND input_hash = ${inputHash}
 		  -- A stale attempt failing late never undoes one that landed.
 		  AND status <> 'done'
+		  AND (${attempt ?? null}::int IS NULL OR attempts = ${attempt ?? null}::int)
+	`);
+}
+
+type LeasedDerivation = Derivation & Readonly<{ resourceId: string; inputHash: string; attempts: number }>;
+
+/** Started attempts whose lease ran out before they settled: each may have died, or may still be running. */
+export async function loadExpiredLeases(db: NodePgDatabase, limit: number): Promise<LeasedDerivation[]> {
+	const { rows } = await db.execute<LeasedDerivation>(sql`
+		SELECT derivation.resource_id::text AS "resourceId", derivation.kind, derivation.lang,
+		       derivation.input_hash AS "inputHash", derivation.attempts
+		FROM resource_derivations derivation
+		JOIN resources resource ON resource.id = derivation.resource_id AND resource.text_hash = derivation.input_hash
+		WHERE derivation.status = 'pending' AND derivation.retry_at <= NOW() AND derivation.attempts >= 1
+		ORDER BY derivation.retry_at
+		LIMIT ${limit}
+	`);
+	return rows;
+}
+
+/** Leases an attempt that is still running again, unless another has started meanwhile. */
+export async function extendLease(db: NodePgDatabase, { resourceId, kind, lang, inputHash, attempts }: LeasedDerivation) {
+	await db.execute(sql`
+		UPDATE resource_derivations SET retry_at = NOW() + ${DERIVATION_LEASE}
+		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND input_hash = ${inputHash}
+		  AND status = 'pending' AND attempts = ${attempts}
 	`);
 }
 
@@ -384,11 +420,20 @@ const AUTOMATIC_CONTENT_TRANSLATION_SQL = sql`(
 )`;
 
 type StoredTranslationCandidate = ResourceTranslationCandidate &
-	Readonly<{ id: string; textHash: string; hasContent: boolean; hasTranslatedContent: boolean; automatic: boolean; translated: boolean }>;
+	Readonly<{
+		id: string;
+		textHash: string;
+		hasContent: boolean;
+		hasTranslatedContent: boolean;
+		settled: boolean;
+		automatic: boolean;
+		translated: boolean;
+	}>;
 
 /**
  * A stored Resource whose content translates into `lang`: whether it does so automatically, has a done translation
- * (`hasTranslatedContent`), or has a translation of this text in any state (`translated`).
+ * (`hasTranslatedContent`), has one settled with nothing to write (`settled` without content), or has a translation of
+ * this text in any state (`translated`).
  */
 export async function loadTranslationCandidate(
 	db: NodePgDatabase,
@@ -399,6 +444,7 @@ export async function loadTranslationCandidate(
 		SELECT ${CANDIDATE_COLUMNS},
 		       BTRIM(COALESCE(original.markdown, '')) <> '' AS "hasContent",
 		       COALESCE(translation.status = 'done' AND translation.output->>'content' IS NOT NULL, false) AS "hasTranslatedContent",
+		       COALESCE(translation.status = 'done' AND translation.input_hash = resource.text_hash, false) AS settled,
 		       ${(AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang) ? AUTOMATIC_CONTENT_TRANSLATION_SQL : sql`false`} AS automatic,
 		       COALESCE(translation.input_hash = resource.text_hash, false) AS translated
 		FROM resources resource

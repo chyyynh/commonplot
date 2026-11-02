@@ -40,6 +40,8 @@ export async function requestContentTranslation(env: CoreEnv, resourceId: string
 		const candidate = await loadTranslationCandidate(db, resourceId, lang);
 		if (!candidate?.hasContent) return { status: 'unavailable' as const };
 		if (candidate.hasTranslatedContent) return { status: 'complete' as const };
+		// Settled with nothing to translate: asking again would find it done and wait forever.
+		if (candidate.settled) return { status: 'unavailable' as const };
 		return { status: 'running' as const, admitted: await admitTranslation(db, resourceId, candidate.textHash, lang) };
 	});
 }
@@ -56,6 +58,7 @@ export async function translateResource(
 	resourceId: string,
 	inputHash: string,
 	lang: ContentTranslationLang,
+	attempt?: number,
 ) {
 	// Every run that publishes nothing ends here.
 	const end = (outcome: 'skipped' | 'superseded', reason: string) => {
@@ -111,7 +114,7 @@ export async function translateResource(
 			lang,
 		});
 		await step.do(`fail-open-translation-${lang.toLowerCase()}-v2`, STORAGE_STEP, () =>
-			withCoreDb(env, (db) => failDerivation(db, resourceId, { kind: 'translation', lang }, inputHash, failureReason(error))),
+			withCoreDb(env, (db) => failDerivation(db, resourceId, { kind: 'translation', lang }, inputHash, failureReason(error), attempt)),
 		);
 		return false;
 	}

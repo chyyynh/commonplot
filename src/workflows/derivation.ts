@@ -3,11 +3,12 @@
 // An attempt that is not the writing Workflow's own is an instance of the one Workflow here, named by its number.
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import pLimit from 'p-limit';
 import { z } from 'zod';
 import { LANGUAGES, SCRIPT_NAMES, type SummaryLang } from '../contracts/languages';
 import { RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { foreignWords, isTitleIn, isWrittenIn, isWrittenInOriginal } from '../contracts/resource-language';
-import { coreExports, createInstances } from '../exports.ts';
+import { coreExports, createInstances, workflowStatus } from '../exports.ts';
 import { AI_STEP, generateObject } from '../services/ai-model';
 import { extractResourceEntities } from '../services/entities';
 import { namedErrorMessage } from '../services/response';
@@ -20,8 +21,10 @@ import {
 	type Derivation,
 	type DerivationSource,
 	type SummaryCard,
+	extendLease,
 	failDerivation,
 	loadDerivationSource,
+	loadExpiredLeases,
 } from '../store/derivations';
 import { translateResource } from './translation';
 
@@ -37,6 +40,7 @@ export async function deriveResource(
 	source: DerivationSource,
 	derivation: DirectDerivation,
 	processingId: string,
+	attempt?: number,
 ): Promise<boolean> {
 	const { kind, lang } = derivation;
 	try {
@@ -62,42 +66,45 @@ export async function deriveResource(
 			error: message,
 		});
 		await step.do(`record-failed-${kind}${lang && `-${lang}`}-v1`, STORAGE_STEP, () =>
-			withCoreDb(env, (db) => failDerivation(db, resourceId, derivation, inputHash, message)),
+			withCoreDb(env, (db) => failDerivation(db, resourceId, derivation, inputHash, message, attempt)),
 		);
 		return false;
 	}
 }
 
-type ResourceDerivationPayload = Derivation & { resourceId: string; inputHash: string };
+/** `attempt` is absent only from instances started before it was passed. */
+type ResourceDerivationPayload = Derivation & { resourceId: string; inputHash: string; attempt?: number };
 
 /** Attempt `attempt` of a derivation of the text `inputHash` names; its number makes its name new. */
 export function derivationInstance(resourceId: string, inputHash: string, derivation: Derivation, attempt: number) {
 	const { kind, lang } = derivation;
 	return {
 		id: `rd-v2-${kind}${lang ? `-${lang}` : ''}-${resourceId}-${inputHash.slice(0, 16)}-${attempt}`,
-		params: { resourceId, inputHash, ...derivation } satisfies ResourceDerivationPayload,
+		params: { resourceId, inputHash, attempt, ...derivation } satisfies ResourceDerivationPayload,
 	};
 }
 
 /** One attempt at a derivation: a translation, or a card or entities the attempt that wrote the original failed or never settled. */
 export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, ResourceDerivationPayload> {
 	async run(event: WorkflowEvent<ResourceDerivationPayload>, step: WorkflowStep) {
-		const { resourceId, inputHash, ...derivation } = event.payload;
+		const { resourceId, inputHash, attempt, ...derivation } = event.payload;
 		if (derivation.kind === 'translation')
-			return { status: (await translateResource(this.env, step, resourceId, inputHash, derivation.lang)) ? 'written' : 'unchanged' };
+			return {
+				status: (await translateResource(this.env, step, resourceId, inputHash, derivation.lang, attempt)) ? 'written' : 'unchanged',
+			};
 		// A failed load counts as an attempt too: the next attempt has a new instance id, and this one would never rerun.
 		const source = await step
 			.do('load-derivation-source-v2', STORAGE_STEP, () => withCoreDb(this.env, (db) => loadDerivationSource(db, resourceId, inputHash)))
 			.catch(async (error: unknown) => {
 				const message = namedErrorMessage(error);
 				await step.do('record-failed-load-v1', STORAGE_STEP, () =>
-					withCoreDb(this.env, (db) => failDerivation(db, resourceId, derivation, inputHash, message)),
+					withCoreDb(this.env, (db) => failDerivation(db, resourceId, derivation, inputHash, message, attempt)),
 				);
 				return undefined;
 			});
 		if (source === undefined) return { status: 'unchanged' as const };
 		if (!source) return { status: 'superseded' as const };
-		if (!(await deriveResource(this.env, step, resourceId, inputHash, source, derivation, event.instanceId)))
+		if (!(await deriveResource(this.env, step, resourceId, inputHash, source, derivation, event.instanceId, attempt)))
 			return { status: 'unchanged' as const };
 		// Search documents lead with the summary.
 		if (derivation.kind === 'summary') {
@@ -111,9 +118,27 @@ export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, Reso
 
 // Sized to regenerate every titled Resource's summaries within a day of a summary prompt change.
 const DERIVATION_SWEEP_BATCH = 300;
+const LEASE_CHECK_CONCURRENCY = 10;
 
-/** Starts each derivation whose attempt failed or never settled; its lease keeps the next sweep from starting it again. */
+/** Workflow states in which an attempt may still settle its derivation. */
+const LIVE_WORKFLOW_STATES: ReadonlySet<string> = new Set(['queued', 'running', 'waiting', 'paused', 'waitingForPause']);
+
+/**
+ * Starts each derivation whose attempt failed or never settled; its lease keeps the next sweep from starting it again.
+ * An attempt that outlived its lease but is still running (a long translation) is leased again rather than doubled.
+ */
 export async function enqueueDueDerivations(db: NodePgDatabase): Promise<void> {
+	const expired = await loadExpiredLeases(db, DERIVATION_SWEEP_BATCH);
+	const limit = pLimit(LEASE_CHECK_CONCURRENCY);
+	await Promise.all(
+		expired.map((row) =>
+			limit(async () => {
+				const { resourceId, inputHash, attempts, ...derivation } = row;
+				const { id } = derivationInstance(resourceId, inputHash, derivation as Derivation, attempts);
+				if (LIVE_WORKFLOW_STATES.has(await workflowStatus(coreExports.ResourceDerivationWorkflow, id))) await extendLease(db, row);
+			}),
+		),
+	);
 	const due = await claimDueDerivations(db, DERIVATION_SWEEP_BATCH);
 	if (!due.length) return;
 	await createInstances(
