@@ -426,11 +426,44 @@ export async function settleOpenTranslation(db: NodePgDatabase, resourceId: stri
 	`);
 }
 
-/** The states of the cards and content translations of the text `textHash` names, which an import waits for. */
-export async function loadImportDerivationStates(db: NodePgDatabase, resourceId: string, textHash: string) {
+/**
+ * Opens a reader's `lang` translation of the text `textHash` names, as the write of an original opens an automatic one:
+ * its row says the translation is on its way until its run settles it, and the sweep restarts a run that never does.
+ * One already done for this text stays done. False when that text was replaced.
+ */
+export async function openTranslation(db: NodePgDatabase, resourceId: string, textHash: string, lang: ContentTranslationLang) {
+	const { rows } = await db.execute(sql`
+		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, retry_at, error, output, updated_at)
+		SELECT resource.id, 'translation', ${lang}, resource.text_hash, 'pending', 0, NOW() + ${DERIVATION_LEASE}, NULL, NULL, NOW()
+		FROM resources resource
+		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${textHash}
+		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
+			(input_hash, status, attempts, retry_at, error, updated_at) =
+			(EXCLUDED.input_hash, 'pending', 0, EXCLUDED.retry_at, NULL, NOW()),
+			output = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.output END
+		WHERE current.input_hash <> EXCLUDED.input_hash OR current.status <> 'done'
+		RETURNING resource_id
+	`);
+	return rows.length > 0;
+}
+
+/** Whether the `lang` translation of a Resource's current text is on its way. */
+export async function isTranslationOpen(db: NodePgDatabase, resourceId: string, lang: ContentTranslationLang) {
+	const { rows } = await db.execute(sql`
+		SELECT 1 FROM resource_derivations translation
+		JOIN resources resource ON resource.id = translation.resource_id AND resource.text_hash = translation.input_hash
+		WHERE translation.resource_id = ${resourceId}::uuid AND translation.kind = 'translation' AND translation.lang = ${lang}
+		  AND translation.status = 'pending'
+	`);
+	return rows.length > 0;
+}
+
+/** What an import shows for the cards and content translations of the text `textHash` names: running while one is open, failed once one failed. */
+export async function importProgress(db: NodePgDatabase, resourceId: string, textHash: string): Promise<'running' | 'failed' | null> {
 	const { rows } = await db.execute<{ status: 'pending' | 'done' | 'failed' }>(sql`
 		SELECT status FROM resource_derivations
 		WHERE resource_id = ${resourceId}::uuid AND kind IN ('summary', 'translation') AND input_hash = ${textHash}
 	`);
-	return rows.map(({ status }) => status);
+	const states = rows.map(({ status }) => status);
+	return states.includes('pending') ? 'running' : states.includes('failed') ? 'failed' : null;
 }

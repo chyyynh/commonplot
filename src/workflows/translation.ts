@@ -14,9 +14,10 @@ import { withCoreDb } from '../store/db';
 import {
 	failDerivation,
 	isTranslatable,
-	loadImportDerivationStates,
+	isTranslationOpen,
 	loadResourceTranslationInput,
 	loadTranslationCandidate,
+	openTranslation,
 	persistMachineTranslation,
 	type ResourceTranslationCandidate,
 	settleOpenTranslation,
@@ -50,17 +51,6 @@ async function translationExecution(id: string) {
 	return status === 'complete' ? ('done' as const) : ('live' as const);
 }
 
-/** What an import shows for its derivations: running while a card or translation is open or one is live, failed once one failed. */
-export async function importProgress(db: NodePgDatabase, resourceId: string, textHash: string): Promise<'running' | 'failed' | undefined> {
-	const [states, executions] = await Promise.all([
-		loadImportDerivationStates(db, resourceId, textHash),
-		Promise.all(CONTENT_TRANSLATION_LANGS.map((lang) => translationExecution(translationInstanceId(resourceId, textHash, lang)))),
-	]);
-	if (states.includes('pending') || executions.includes('live')) return 'running';
-	if (states.includes('failed') || executions.includes('rerun')) return 'failed';
-	return undefined;
-}
-
 // `execution` is what the same work was before this call: live and done ones are left alone.
 export async function enqueueResourceTranslation(
 	resource: ResourceTranslationCandidate & Readonly<{ id: string; textHash: string }>,
@@ -85,14 +75,22 @@ export async function enqueueResourceTranslation(
 	return { id, execution };
 }
 
-/** A reader's request for a stored Resource's content in `lang`; the app Worker admits and bills it first. */
+/**
+ * A reader's request for a stored Resource's content in `lang`; the app Worker admits and bills it first. Its row is
+ * opened before its run starts, so its progress is that row's.
+ */
 export async function requestContentTranslation(env: CoreEnv, resourceId: string, lang: ContentTranslationLang) {
-	const candidate = await withCoreDb(env, (db) => loadTranslationCandidate(db, resourceId, lang));
-	if (!candidate?.hasContent) return { status: 'unavailable' as const };
-	if (candidate.hasTranslatedContent) return { status: 'complete' as const };
-	// A loaded candidate is translatable, so it always enqueues.
-	const { execution } = (await enqueueResourceTranslation(candidate, lang, false))!;
-	return { status: 'running' as const, admitted: execution !== 'live' && execution !== 'done' };
+	return withCoreDb(env, async (db) => {
+		const candidate = await loadTranslationCandidate(db, resourceId, lang);
+		if (!candidate?.hasContent) return { status: 'unavailable' as const };
+		if (candidate.hasTranslatedContent) return { status: 'complete' as const };
+		if (!(await openTranslation(db, resourceId, candidate.textHash, lang))) return { status: 'unavailable' as const };
+		// A loaded candidate is translatable, so it always enqueues.
+		const { execution } = (await enqueueResourceTranslation(candidate, lang, false))!;
+		// A run that already completed found nothing to write, so nothing more is coming.
+		if (execution === 'done') await settleOpenTranslation(db, resourceId, candidate.textHash, lang);
+		return { status: 'running' as const, admitted: execution !== 'live' && execution !== 'done' };
+	});
 }
 
 /** Whether a requested translation into `lang` is still on its way; `idle` after it lands or fails. */
@@ -101,9 +99,7 @@ export async function contentTranslationStatus(
 	resourceId: string,
 	lang: ContentTranslationLang,
 ): Promise<'running' | 'idle'> {
-	const candidate = await withCoreDb(env, (db) => loadTranslationCandidate(db, resourceId, lang));
-	if (!candidate || candidate.hasTranslatedContent) return 'idle';
-	return (await translationExecution(translationInstanceId(resourceId, candidate.textHash, lang))) === 'live' ? 'running' : 'idle';
+	return (await withCoreDb(env, (db) => isTranslationOpen(db, resourceId, lang))) ? 'running' : 'idle';
 }
 
 /** The sweep's retry of a translation that came due; a live one keeps running, and a gone one settles its row. */

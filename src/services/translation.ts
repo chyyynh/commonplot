@@ -325,7 +325,10 @@ function decodeSegment(segment: MarkdownTranslationSegment, translated: string):
 	const root = stack[0]!;
 	if (stack.length !== 1) throw invalidResult(segment, `left <${stack.at(-1)!.id}> open`);
 	appendText(root.children, translated.slice(offset));
-	if (seen.size !== Object.keys(segment.inlines).length) throw invalidResult(segment, 'dropped a tag or placeholder');
+	const dropped = Object.entries(segment.inlines).flatMap(([id, inline]) =>
+		seen.has(id) ? [] : [inline.kind === 'tag' ? `<${id}>…</${id}>` : `{{${id}}}`],
+	);
+	if (dropped.length) throw invalidResult(segment, `dropped ${dropped.join(', ')}`);
 	return root.children;
 }
 
@@ -346,7 +349,10 @@ function verifySegmentTranslation(segment: MarkdownTranslationSegment, translate
 	return translated;
 }
 
+/** A batch's ID names how it was reached: `b0001`, its halves `b0001-1`, and a rejected segment's retry ending in `-r`. */
 type MarkdownTranslationBatch = Readonly<{ id: string; segments: readonly MarkdownTranslationSegment[] }>;
+
+const isRetry = (batch: MarkdownTranslationBatch) => batch.id.endsWith('-r');
 
 function segmentCharacters(segment: MarkdownTranslationSegment): number {
 	return segment.text.length + (segment.context?.length ?? 0);
@@ -706,6 +712,9 @@ async function translateMarkdownBatch(
 	env: CoreEnv,
 ): Promise<BatchTranslations> {
 	const target = MARKDOWN_TARGETS[lang];
+	const system = isRetry(batch)
+		? `${target.system}\n\nThe previous translation of this segment broke its tags or placeholders. Keep every one exactly once.`
+		: target.system;
 	const resourceId = document.id;
 	// Room for a complete translation of this batch plus low-effort reasoning. A degenerate, repeating response stops
 	// here and splits instead of running to the global cap.
@@ -717,7 +726,7 @@ async function translateMarkdownBatch(
 		{
 			batch_id: batch.id,
 			feature: 'resource-content-translation',
-			recovery_strategy: batch.id.includes('-') ? 'split' : 'batch',
+			recovery_strategy: isRetry(batch) ? 'retry' : batch.id.includes('-') ? 'split' : 'batch',
 			resource_id: resourceId,
 			target_lang: lang,
 		},
@@ -735,7 +744,7 @@ async function translateMarkdownBatch(
 					...(Object.keys(atoms).length ? { atoms } : {}),
 				})),
 			})}`,
-			system: target.system,
+			system,
 			output: {
 				name: 'translation_batch',
 				description: target.description,
@@ -823,8 +832,10 @@ async function translateDurableBatch(
 	}
 	if (!failed.length) return translations;
 	if (batch.segments.length === 1) {
-		// One block the model cannot translate within the contract stays in its source language, not the whole document.
 		const segment = batch.segments[0]!;
+		// A single segment the model broke gets one more attempt of its own.
+		if (!isRetry(batch)) return translateDurableBatch({ ...batch, id: `${batch.id}-r` }, document, lang, env, step, depth + 1);
+		// One block the model cannot translate within the contract stays in its source language, not the whole document.
 		console.warn({
 			tag: 'RESOURCE_TRANSLATION',
 			event: 'segment_kept_in_source_language',

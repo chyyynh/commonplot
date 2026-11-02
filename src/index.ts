@@ -9,10 +9,11 @@ import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, sear
 import { consumeSearchSyncBatch } from './search/sync-consumer';
 import { matchEntities } from './services/entities';
 import { withCoreDb } from './store/db';
+import { importProgress } from './store/derivations';
 import { findResourcesByUrls } from './store/resources';
 import { enqueueDueDerivations } from './workflows/derivation';
 import { admitRequests, reconcileRequests } from './workflows/requests';
-import { contentTranslationStatus, importProgress, requestContentTranslation } from './workflows/translation';
+import { contentTranslationStatus, requestContentTranslation } from './workflows/translation';
 
 export { ZoteroSdt } from './services/zotero-sdt-service';
 export { ResourceTranslationV2Workflow } from './workflows/translation';
@@ -77,7 +78,7 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return withCoreDb(this.env, async (db) =>
 			Object.fromEntries(
 				await Promise.all(
-					items.map(async ({ resourceId, textHash }) => [resourceId, (await importProgress(db, resourceId, textHash)) ?? null] as const),
+					items.map(async ({ resourceId, textHash }) => [resourceId, await importProgress(db, resourceId, textHash)] as const),
 				),
 			),
 		);
