@@ -24,7 +24,7 @@ import {
 import { deriveResource } from './derivation';
 import { stageResourceReferences } from './references';
 import { admitRequests } from './requests';
-import { enqueueResourceTranslation } from './translation';
+import { admitTranslation } from './translation';
 
 /** The published Resource, or a run a newer attempt replaced. */
 type ResourceProcessingOutput =
@@ -263,16 +263,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					)
 				: undefined,
 			// Content translates here where it does automatically, or to renew one a reader has; readers request the rest.
-			// A reacquisition that replaced the original forces a fresh run. Each waits for its language's card, whose title
-			// and summary it reads for the names to keep.
+			// Each waits for its language's card, whose title and summary it reads for the names to keep.
 			...CONTENT_TRANSLATION_LANGS.map(async (lang) => {
-				const candidate = await step.do(`load-translation-candidate-${lang.toLowerCase()}-v1`, STORAGE_STEP, () =>
-					withCoreDb(this.env, (db) => loadTranslationCandidate(db, resourceId, lang)),
-				);
-				if (!candidate?.automatic && !candidate?.translated) return;
 				await derivations.find(({ derivation }) => derivation.kind === 'summary' && derivation.lang === lang)?.done;
-				return step.do(`enqueue-resource-translation-${lang.toLowerCase()}-v9`, STORAGE_STEP, () =>
-					enqueueResourceTranslation(persistence, lang, target.kind !== 'draft' && outcome === 'written'),
+				return step.do(`start-resource-translation-${lang.toLowerCase()}-v1`, STORAGE_STEP, () =>
+					withCoreDb(this.env, async (db) => {
+						const candidate = await loadTranslationCandidate(db, resourceId, lang);
+						return candidate?.automatic || candidate?.translated ? admitTranslation(db, resourceId, candidate.textHash, lang) : false;
+					}),
 				);
 			}),
 			subjectUrl && outcome === 'written' && subjectResourceId === null

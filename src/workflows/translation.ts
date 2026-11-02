@@ -6,109 +6,56 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { z } from 'zod';
 import { CONTENT_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
-import { coreExports, workflowStatus } from '../exports.ts';
+import { coreExports, createInstances } from '../exports.ts';
 import { errorMessage } from '../services/response';
 import { failureReason, translateMarkdown } from '../services/translation';
 import { STORAGE_STEP, stepJson } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
+	claimTranslation,
 	failDerivation,
-	isTranslatable,
-	isTranslationOpen,
 	loadResourceTranslationInput,
 	loadTranslationCandidate,
-	openTranslation,
 	persistMachineTranslation,
-	type ResourceTranslationCandidate,
 	settleOpenTranslation,
 	TextHashSchema,
 } from '../store/derivations';
 
-// A run queued before `lang` was its parameter fails this parse and ends; the sweep starts its replacement.
 const ResourceTranslationPayloadSchema = z.object({
-	force: z.boolean().optional(),
 	resourceId: z.uuid(),
 	textHash: TextHashSchema,
 	lang: z.enum(CONTENT_TRANSLATION_LANGS),
 });
 type ResourceTranslationPayload = z.infer<typeof ResourceTranslationPayloadSchema>;
 
-// Admission
+// Admission: a translation's row is the job, and whoever claims it starts its next attempt. Write time, a reader and
+// the sweep all claim the same row, so a translation runs once however many ask.
 
-const RESOURCE_TRANSLATION_WORKFLOW_REVISION = 'canonical-v37';
-
-// One execution per original and language: concurrent imports, requests and the sweep all meet on this ID, so paid work
-// is never doubled, and a changed original gets a new one. Its translation row, not the execution, says whether it landed.
-function translationInstanceId(resourceId: string, textHash: string, lang: ContentTranslationLang): string {
-	return `rt-${RESOURCE_TRANSLATION_WORKFLOW_REVISION}-${lang}-${resourceId}-${textHash}`;
+/** Attempt `attempt` of the `lang` translation of the text `textHash` names; its number makes its name new. */
+export function translationInstance(resourceId: string, textHash: string, lang: ContentTranslationLang, attempt: number) {
+	return {
+		id: `rt-${lang}-${resourceId}-${textHash.slice(0, 16)}-${attempt}`,
+		params: { resourceId, textHash, lang } satisfies ResourceTranslationPayload,
+	};
 }
 
-async function translationExecution(id: string) {
-	const status = await workflowStatus(coreExports.ResourceTranslationV2Workflow, id);
-	// An absent one, even one the control plane only failed to find, is recovered by createBatch under this exact ID.
-	if (status === 'absent') return status;
-	if (status === 'errored' || status === 'terminated') return 'rerun' as const;
-	return status === 'complete' ? ('done' as const) : ('live' as const);
+/** Claims and starts the translation; true when this call started it, false when it is done or already on its way. */
+export async function admitTranslation(db: NodePgDatabase, resourceId: string, textHash: string, lang: ContentTranslationLang) {
+	const attempt = await claimTranslation(db, resourceId, textHash, lang);
+	if (attempt === null) return false;
+	// Failing here leaves the row claimed; the sweep starts the next attempt once its lease runs out.
+	await createInstances(coreExports.ResourceTranslationV2Workflow, [translationInstance(resourceId, textHash, lang, attempt)]);
+	return true;
 }
 
-// `execution` is what the same work was before this call: live and done ones are left alone.
-export async function enqueueResourceTranslation(
-	resource: ResourceTranslationCandidate & Readonly<{ id: string; textHash: string }>,
-	lang: ContentTranslationLang,
-	force: boolean,
-) {
-	if (!isTranslatable(resource, lang)) return null;
-	const { id: resourceId, textHash } = resource;
-	TextHashSchema.parse(textHash);
-	const id = translationInstanceId(resourceId, textHash, lang);
-	const execution = await translationExecution(id);
-	// Completed work already lives in its translation row. There is no new
-	// execution to subscribe to, and no second source of progress to project.
-	if (execution === 'done') return { id, execution };
-	// Concurrent callers share one execution; a failed one runs again under the same ID.
-	if (execution === 'rerun') await (await coreExports.ResourceTranslationV2Workflow.get(id)).restart();
-	if (execution === 'absent') {
-		await coreExports.ResourceTranslationV2Workflow.createBatch([
-			{ id, params: { ...(force ? { force: true } : {}), resourceId, textHash, lang } satisfies ResourceTranslationPayload },
-		]);
-	}
-	return { id, execution };
-}
-
-/**
- * A reader's request for a stored Resource's content in `lang`; the app Worker admits and bills it first. Its row is
- * opened before its run starts, so its progress is that row's.
- */
+/** A reader's request for a stored Resource's content in `lang`; the app Worker bills it when `admitted`. */
 export async function requestContentTranslation(env: CoreEnv, resourceId: string, lang: ContentTranslationLang) {
 	return withCoreDb(env, async (db) => {
 		const candidate = await loadTranslationCandidate(db, resourceId, lang);
 		if (!candidate?.hasContent) return { status: 'unavailable' as const };
 		if (candidate.hasTranslatedContent) return { status: 'complete' as const };
-		if (!(await openTranslation(db, resourceId, candidate.textHash, lang))) return { status: 'unavailable' as const };
-		// A loaded candidate is translatable, so it always enqueues.
-		const { execution } = (await enqueueResourceTranslation(candidate, lang, false))!;
-		// A run that already completed found nothing to write, so nothing more is coming.
-		if (execution === 'done') await settleOpenTranslation(db, resourceId, candidate.textHash, lang);
-		return { status: 'running' as const, admitted: execution !== 'live' && execution !== 'done' };
+		return { status: 'running' as const, admitted: await admitTranslation(db, resourceId, candidate.textHash, lang) };
 	});
-}
-
-/** Whether a requested translation into `lang` is still on its way; `idle` after it lands or fails. */
-export async function contentTranslationStatus(
-	env: CoreEnv,
-	resourceId: string,
-	lang: ContentTranslationLang,
-): Promise<'running' | 'idle'> {
-	return (await withCoreDb(env, (db) => isTranslationOpen(db, resourceId, lang))) ? 'running' : 'idle';
-}
-
-/** The sweep's retry of a translation that came due; a live one keeps running, and a gone one settles its row. */
-export async function resumeTranslation(db: NodePgDatabase, resourceId: string, textHash: string, lang: ContentTranslationLang) {
-	const candidate = await loadTranslationCandidate(db, resourceId, lang);
-	if (candidate?.textHash !== textHash) return settleOpenTranslation(db, resourceId, textHash, lang);
-	const enqueued = await enqueueResourceTranslation(candidate, lang, false);
-	// Every run now settles its row, so one that completed with it open predates it: it runs again.
-	if (enqueued?.execution === 'done') await (await coreExports.ResourceTranslationV2Workflow.get(enqueued.id)).restart();
 }
 
 // The Workflow
@@ -126,7 +73,7 @@ export class ResourceTranslationV2Workflow extends WorkflowEntrypoint<CoreEnv, R
 			return { status, resourceId };
 		};
 		if (!payload.success) return end('skipped', 'stale-payload');
-		const { force = false, textHash, lang } = payload.data;
+		const { textHash, lang } = payload.data;
 		let corpus: boolean;
 		try {
 			const input = await stepJson(step, `load-resource-translation-input-${lang}-v6`, STORAGE_STEP, () =>
@@ -135,7 +82,7 @@ export class ResourceTranslationV2Workflow extends WorkflowEntrypoint<CoreEnv, R
 			if (!input) return end('skipped', 'missing');
 			if (input.textHash !== textHash) return end('superseded', 'superseded');
 			const resource = input.resource;
-			if (!resource.content.trim() || (resource.hasTranslatedContent && !force))
+			if (!resource.content.trim() || resource.hasTranslatedContent)
 				return await this.settle(step, resourceId, textHash, lang, end('skipped', 'unneeded'));
 
 			const content = await translateMarkdown(resource, lang, this.env, step);

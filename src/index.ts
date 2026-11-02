@@ -13,7 +13,7 @@ import { importProgress } from './store/derivations';
 import { findResourcesByUrls } from './store/resources';
 import { enqueueDueDerivations } from './workflows/derivation';
 import { admitRequests, reconcileRequests } from './workflows/requests';
-import { contentTranslationStatus, requestContentTranslation } from './workflows/translation';
+import { requestContentTranslation } from './workflows/translation';
 
 export { ZoteroSdt } from './services/zotero-sdt-service';
 export { ResourceTranslationV2Workflow } from './workflows/translation';
@@ -102,11 +102,6 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	requestResourceTranslation(resourceId: string, lang: string) {
 		const id = z.uuid().parse(resourceId);
 		return requestContentTranslation(this.env, id, z.enum(CONTENT_TRANSLATION_LANGS).parse(lang));
-	}
-
-	resourceTranslationStatus(resourceId: string, lang: string) {
-		const id = z.uuid().parse(resourceId);
-		return contentTranslationStatus(this.env, id, z.enum(CONTENT_TRANSLATION_LANGS).parse(lang));
 	}
 
 	/** Ranked corpus candidates with matched passages; the app Worker authoritatively filters and hydrates them. */

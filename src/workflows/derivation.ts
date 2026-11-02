@@ -22,7 +22,7 @@ import {
 	failDerivation,
 	loadDerivationSource,
 } from '../store/derivations';
-import { resumeTranslation } from './translation';
+import { translationInstance } from './translation';
 
 /** What this Workflow derives itself; translations run in their own. */
 type DirectDerivation = Exclude<Derivation, { kind: 'translation' }>;
@@ -102,29 +102,31 @@ const DERIVATION_SWEEP_BATCH = 300;
 
 /**
  * Starts each derivation whose attempt failed or never settled; its lease keeps the next sweep from starting it again.
- * The instance id names the text and the attempt, so a sweep that takes over a still-running attempt finds that instance
- * instead of starting a second one.
+ * Each attempt's number names its instance, so no two attempts share one.
  */
 export async function enqueueDueDerivations(db: NodePgDatabase): Promise<void> {
 	const due = await claimDueDerivations(db, DERIVATION_SWEEP_BATCH);
 	if (!due.length) return;
 	const translations = due.flatMap((derivation) => (derivation.kind === 'translation' ? [derivation] : []));
-	const resumed = await Promise.allSettled(
-		translations.map(({ resourceId, inputHash, lang }) => resumeTranslation(db, resourceId, inputHash, lang)),
-	);
 	const instances = due
 		.filter(({ kind }) => kind !== 'translation')
 		.map(({ resourceId, kind, lang, inputHash, attempts }) => ({
 			id: `rd-v2-${kind}${lang ? `-${lang}` : ''}-${resourceId}-${inputHash.slice(0, 16)}-${attempts}`,
 			params: { resourceId, inputHash, ...({ kind, lang } as DirectDerivation) },
 		}));
-	await createInstances(coreExports.ResourceDerivationWorkflow, instances);
+	const started = await Promise.allSettled([
+		createInstances(coreExports.ResourceDerivationWorkflow, instances),
+		createInstances(
+			coreExports.ResourceTranslationV2Workflow,
+			translations.map(({ resourceId, inputHash, lang, attempts }) => translationInstance(resourceId, inputHash, lang, attempts)),
+		),
+	]);
 	console.info({
 		tag: 'DERIVATION',
 		msg: 'Due derivation sweep',
 		started: instances.length,
 		translations: translations.length,
-		failed: resumed.filter(({ status }) => status === 'rejected').length,
+		failed: started.filter(({ status }) => status === 'rejected').length,
 	});
 }
 
