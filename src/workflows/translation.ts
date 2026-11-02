@@ -16,7 +16,7 @@ import {
 	loadResourceTranslationInput,
 	loadTranslationCandidate,
 	persistMachineTranslation,
-	settleOpenTranslation,
+	settleDerivation,
 } from '../store/derivations';
 import { derivationInstance } from './derivation';
 
@@ -64,17 +64,16 @@ export async function translateResource(
 	};
 	const settle = (outcome: 'skipped', reason: string) =>
 		step
-			.do(`settle-open-translation-${lang.toLowerCase()}-v2`, STORAGE_STEP, () =>
-				withCoreDb(env, (db) => settleOpenTranslation(db, resourceId, inputHash, lang)),
+			.do(`settle-open-translation-${lang.toLowerCase()}-v3`, STORAGE_STEP, () =>
+				withCoreDb(env, (db) => settleDerivation(db, resourceId, { kind: 'translation', lang }, inputHash)),
 			)
 			.then(() => end(outcome, reason));
 	try {
-		const input = await stepJson(step, `load-resource-translation-input-${lang}-v6`, STORAGE_STEP, () =>
-			withCoreDb(env, (db) => loadResourceTranslationInput(db, resourceId, lang)),
+		const resource = await stepJson(step, `load-resource-translation-input-${lang}-v7`, STORAGE_STEP, () =>
+			withCoreDb(env, (db) => loadResourceTranslationInput(db, resourceId, inputHash, lang)),
 		);
-		if (!input) return end('skipped', 'missing');
-		if (input.textHash !== inputHash) return end('superseded', 'superseded');
-		const resource = input.resource;
+		// Deleted, replaced by another text, or no longer translatable.
+		if (!resource) return end('superseded', 'superseded');
 		// An attempt whose lease ran out while it still ran may have written it already.
 		if (!resource.content.trim() || resource.hasTranslatedContent) return await settle('skipped', 'unneeded');
 		const content = await translateMarkdown(resource, lang, env, step);
@@ -89,7 +88,7 @@ export async function translateResource(
 			outcome: 'persisted',
 			resource_id: resourceId,
 			lang,
-			translated_characters: content.content.length,
+			translated_characters: content.length,
 		});
 		// The translation is published, so a lost index handoff is logged rather than failing it.
 		if (resource.scope === 'corpus')

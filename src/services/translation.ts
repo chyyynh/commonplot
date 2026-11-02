@@ -2,7 +2,6 @@
 // A document is split into prose segments whose formatting becomes numbered tags and whose code, math and links become
 // placeholders the model keeps; each translated segment must give back every tag and placeholder, and the document is
 // rebuilt from the source tree, so the model never changes its structure.
-import { hash } from 'node:crypto';
 import type { WorkflowStep } from 'cloudflare:workers';
 import type { Heading, Nodes, Paragraph, Parents, PhrasingContent, Root, RootContent, TableCell, Text } from 'mdast';
 import pLimit from 'p-limit';
@@ -349,7 +348,7 @@ function verifySegmentTranslation(segment: MarkdownTranslationSegment, translate
 	return translated;
 }
 
-/** A batch's ID names how it was reached: `b0001`, its halves `b0001-1`, and a rejected segment's retry ending in `-r`. */
+/** A batch is `b0001`, or `s000042-r`, the retry of one segment the model broke. */
 type MarkdownTranslationBatch = Readonly<{ id: string; segments: readonly MarkdownTranslationSegment[] }>;
 
 const isRetry = (batch: MarkdownTranslationBatch) => batch.id.endsWith('-r');
@@ -497,42 +496,7 @@ function planMarkdownTranslation(sourceMarkdown: string) {
 		batches: batchSegments(accumulator.segments),
 		segments: accumulator.segments,
 		sourceMarkdown: canonicalSourceMarkdown,
-		originalMarkdown: sourceMarkdown,
 		targets: accumulator.targets,
-	};
-}
-
-// Store correspondence, not a second copy of every source/translated paragraph.
-// Walk the persisted Markdown (before canonical serialization) so paths match
-// the reader's native parser. Digests bind those paths to both exact bodies.
-function createMarkdownTranslationAlignment(sourceMarkdown: string, translatedMarkdown: string) {
-	const paths: number[][] = [];
-	const walk = (source: Nodes, translated: Nodes, path: number[]): void => {
-		if (source.type !== translated.type)
-			throw new MarkdownTranslationInvariantError('markdown-structure-changed', 'Aligned block types differ');
-		if (isProseBlock(source)) {
-			if (containsTranslatableText(source, [], true)) paths.push(path);
-			return;
-		}
-		if (isParent(source)) {
-			// GFM serializes short rows with empty cells up to the header width.
-			const paddedRow =
-				source.type === 'tableRow' &&
-				translated.type === 'tableRow' &&
-				translated.children.length >= source.children.length &&
-				translated.children.slice(source.children.length).every((cell) => cell.children.length === 0);
-			if (!isParent(translated) || (source.children.length !== translated.children.length && !paddedRow)) {
-				throw new MarkdownTranslationInvariantError('markdown-structure-changed', 'Aligned block counts differ');
-			}
-			source.children.forEach((child, index) => walk(child, translated.children[index]!, [...path, index]));
-		}
-	};
-	walk(parseDialect(sourceMarkdown), parseDialect(translatedMarkdown), []);
-	return {
-		version: 2 as const,
-		sourceHash: hash('sha256', sourceMarkdown, 'hex'),
-		translatedHash: hash('sha256', translatedMarkdown, 'hex'),
-		paths,
 	};
 }
 
@@ -573,10 +537,7 @@ function compileMarkdownTranslationArtifact(plan: ReturnType<typeof planMarkdown
 		}
 		translatedMarkdown = stringifyMarkdown(tree);
 	}
-	return {
-		alignment: createMarkdownTranslationAlignment(plan.originalMarkdown, translatedMarkdown),
-		content: translatedMarkdown,
-	};
+	return translatedMarkdown;
 }
 
 // The document
@@ -683,21 +644,7 @@ const MARKDOWN_TARGETS = {
 	},
 } as const satisfies Record<ContentTranslationLang, { system: string; locale: Record<string, string>; description: string }>;
 
-function splitSegmentsInHalf(segments: readonly MarkdownTranslationSegment[]): readonly (readonly MarkdownTranslationSegment[])[] {
-	const totalCharacters = segments.reduce((total, segment) => total + segmentCharacters(segment), 0);
-	const targetCharacters = totalCharacters / 2;
-	let consumedCharacters = 0;
-	let splitIndex = 1;
-	for (let index = 0; index < segments.length - 1; index++) {
-		const segment = segments[index]!;
-		consumedCharacters += segmentCharacters(segment);
-		splitIndex = index + 1;
-		if (consumedCharacters >= targetCharacters) break;
-	}
-	return [segments.slice(0, splitIndex), segments.slice(splitIndex)];
-}
-
-/** Only malformed model output should split; transport/capacity failures retry the same durable group. */
+/** Only malformed model output is retried segment by segment; transport/capacity failures retry the same durable batch. */
 function isMarkdownTranslationFormatError(error: unknown): boolean {
 	return error instanceof AiOutputError || error instanceof MarkdownTranslationInvariantError;
 }
@@ -713,20 +660,20 @@ async function translateMarkdownBatch(
 ): Promise<BatchTranslations> {
 	const target = MARKDOWN_TARGETS[lang];
 	const system = isRetry(batch)
-		? `${target.system}\n\nThe previous translation of this segment broke its tags or placeholders. Keep every one exactly once.`
+		? `${target.system}\n\nThe previous translation of this segment broke the format contract. Keep every tag and placeholder exactly once.`
 		: target.system;
 	const resourceId = document.id;
 	// Room for a complete translation of this batch plus low-effort reasoning. A degenerate, repeating response stops
-	// here and splits instead of running to the global cap.
+	// here and its segments retry alone instead of running to the global cap.
 	const characters = batch.segments.reduce((total, segment) => total + segment.text.length, 0);
-	// A capped or malformed reply throws AiOutputError, which splits the batch.
+	// A capped or malformed reply throws AiOutputError, which retries the batch's segments alone.
 	const { output } = await generateObject(
 		env,
 		CORE_TEXT_MODEL,
 		{
 			batch_id: batch.id,
 			feature: 'resource-content-translation',
-			recovery_strategy: isRetry(batch) ? 'retry' : batch.id.includes('-') ? 'split' : 'batch',
+			recovery_strategy: isRetry(batch) ? 'retry' : 'batch',
 			resource_id: resourceId,
 			target_lang: lang,
 		},
@@ -792,7 +739,6 @@ async function translateDurableBatch(
 	lang: ContentTranslationLang,
 	env: CoreEnv,
 	step: WorkflowStep,
-	depth = 0,
 ): Promise<MarkdownSegmentTranslations> {
 	const resourceId = document.id;
 	const result = await step.do(
@@ -818,7 +764,7 @@ async function translateDurableBatch(
 						: {}),
 				});
 				if (!isMarkdownTranslationFormatError(error)) throw error;
-				// Persist the format failure so replay goes straight to the same smaller groups.
+				// Persist the format failure so replay goes straight to its segments' retries.
 				return Object.fromEntries(batch.segments.map(({ id }) => [id, null]));
 			}
 		},
@@ -831,33 +777,27 @@ async function translateDurableBatch(
 		else failed.push(segment);
 	}
 	if (!failed.length) return translations;
-	if (batch.segments.length === 1) {
-		const segment = batch.segments[0]!;
-		// A single segment the model broke gets one more attempt of its own.
-		if (!isRetry(batch)) return translateDurableBatch({ ...batch, id: `${batch.id}-r` }, document, lang, env, step, depth + 1);
+	if (isRetry(batch)) {
 		// One block the model cannot translate within the contract stays in its source language, not the whole document.
+		const segment = batch.segments[0]!;
 		console.warn({
 			tag: 'RESOURCE_TRANSLATION',
 			event: 'segment_kept_in_source_language',
 			resource_id: resourceId,
 			segment_id: segment.id,
 		});
-		return { [segment.id]: segment.text };
+		return { ...translations, [segment.id]: segment.text };
 	}
-	const groups = depth === 0 && failed.length > 2 ? splitSegmentsInHalf(failed) : failed.map((segment) => [segment]);
-	for (const [index, segments] of groups.entries()) {
-		// Each subgroup has its own checkpoint; a later failure never redoes an earlier successful group.
-		Object.assign(
-			translations,
-			await translateDurableBatch({ ...batch, id: `${batch.id}-${index + 1}`, segments }, document, lang, env, step, depth + 1),
-		);
-	}
-	return translations;
+	// Each segment the model broke gets one more attempt of its own, checkpointed apart, so the rest of its batch stays.
+	const retried = await Promise.all(
+		failed.map((segment) => translateDurableBatch({ id: `${segment.id}-r`, segments: [segment] }, document, lang, env, step)),
+	);
+	return Object.assign(translations, ...retried);
 }
 
 /**
- * Translates a Markdown document into `lang` in checkpointed batches; a batch the model breaks splits into smaller
- * ones, and a single block it cannot translate stays in its source language. Undefined when nothing is translatable.
+ * Translates a Markdown document into `lang` in checkpointed batches; each segment the model breaks is retried alone
+ * once, and one it still cannot translate stays in its source language. Undefined when nothing is translatable.
  */
 export async function translateMarkdown(document: TranslationDocument, lang: ContentTranslationLang, env: CoreEnv, step: WorkflowStep) {
 	const { content, id: resourceId } = document;
@@ -906,8 +846,7 @@ export async function translateMarkdown(document: TranslationDocument, lang: Con
 		tag: 'RESOURCE_TRANSLATION',
 		event: 'markdown_translation_compiled',
 		resource_id: resourceId,
-		aligned_blocks: translated.alignment.paths.length,
-		translated_characters: translated.content.length,
+		translated_characters: translated.length,
 	});
 	return translated;
 }

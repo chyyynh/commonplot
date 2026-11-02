@@ -73,7 +73,8 @@ async function lockDerivedText(tx: NodePgDatabase, resourceId: string, inputHash
 	return rows[0] ?? null;
 }
 
-async function settleDerivation(
+/** Settles a derivation of the text `inputHash` names as done; without an `output` it keeps the one it has. */
+export async function settleDerivation(
 	tx: NodePgDatabase,
 	resourceId: string,
 	{ kind, lang }: Derivation,
@@ -81,7 +82,7 @@ async function settleDerivation(
 	output: unknown = null,
 ) {
 	await tx.execute(sql`
-		UPDATE resource_derivations SET status = 'done', output = ${output === null ? null : JSON.stringify(output)}::jsonb,
+		UPDATE resource_derivations SET status = 'done', output = COALESCE(${output === null ? null : JSON.stringify(output)}::jsonb, output),
 			retry_at = NULL, error = NULL, updated_at = NOW()
 		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND input_hash = ${inputHash}
 	`);
@@ -319,12 +320,14 @@ type ResourceTranslationInput = ResourceTranslationCandidate & {
 	hasTranslatedContent: boolean;
 };
 
+/** What a translation of the text `inputHash` names reads; null once that text is replaced or it is not translatable. */
 export async function loadResourceTranslationInput(
 	db: NodePgDatabase,
 	resourceId: string,
+	inputHash: string,
 	lang: ContentTranslationLang,
-): Promise<{ resource: ResourceTranslationInput; textHash: string } | null> {
-	const result = await db.execute<ResourceTranslationInput & { textHash: string }>(sql`
+): Promise<ResourceTranslationInput | null> {
+	const result = await db.execute<ResourceTranslationInput>(sql`
 		SELECT
 			${CANDIDATE_COLUMNS},
 			COALESCE(NULLIF(BTRIM(card.output->>'title'), ''), resource.title, '') AS title,
@@ -338,12 +341,10 @@ export async function loadResourceTranslationInput(
 		LEFT JOIN resource_derivations translation
 		  ON translation.resource_id = resource.id AND translation.kind = 'translation' AND translation.lang = ${lang}
 		 AND translation.status = 'done'
-		WHERE resource.id = ${resourceId}::uuid
+		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${inputHash}
 	`);
 	const row = result.rows[0];
-	if (!row?.textHash || !isTranslatable(row, lang)) return null;
-	const { textHash, ...resource } = row;
-	return { resource, textHash };
+	return row && isTranslatable(row, lang) ? row : null;
 }
 
 /** Writes a content translation of the text `textHash` names; false once that text is gone. */
@@ -352,12 +353,12 @@ export async function persistMachineTranslation(
 	resourceId: string,
 	textHash: string,
 	lang: ContentTranslationLang,
-	{ content, alignment }: Readonly<{ content: string; alignment: unknown }>,
+	content: string,
 ): Promise<boolean> {
 	const result = await db.execute<{ resource_id: string }>(sql`
 		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, output, updated_at)
 		SELECT resource.id, 'translation', ${lang}, ${textHash}, 'done', 0,
-		       jsonb_build_object('content', ${content}::text, 'alignment', ${JSON.stringify(alignment)}::jsonb), NOW()
+		       jsonb_build_object('content', ${content}::text), NOW()
 		FROM resources resource
 		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${textHash}
 		FOR UPDATE OF resource
@@ -416,21 +417,22 @@ export async function loadTranslationCandidate(
  * translates automatically, or to keep one a reader already has of this text.
  */
 export async function requiredTranslations(tx: NodePgDatabase, resourceId: string): Promise<Derivation[]> {
-	const required: Derivation[] = [];
-	for (const lang of CONTENT_TRANSLATION_LANGS) {
-		const row = await loadTranslationCandidate(tx, resourceId, lang);
-		if (row?.automatic || row?.translated) required.push({ kind: 'translation', lang });
-	}
-	return required;
-}
-
-/** Settles as done the `lang` translation of the text `textHash` names that a run left open with nothing more to write. */
-export async function settleOpenTranslation(db: NodePgDatabase, resourceId: string, textHash: string, lang: ContentTranslationLang) {
-	await db.execute(sql`
-		UPDATE resource_derivations SET status = 'done', retry_at = NULL, error = NULL, updated_at = NOW()
-		WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND lang = ${lang} AND input_hash = ${textHash}
-		  AND status <> 'done'
+	const { rows } = await tx.execute<ResourceTranslationCandidate & { automatic: boolean; translatedLangs: string[] }>(sql`
+		SELECT ${CANDIDATE_COLUMNS}, ${AUTOMATIC_CONTENT_TRANSLATION_SQL} AS automatic,
+		       ARRAY(SELECT translation.lang FROM resource_derivations translation
+		             WHERE translation.resource_id = resource.id AND translation.kind = 'translation'
+		               AND translation.input_hash = resource.text_hash) AS "translatedLangs"
+		FROM resources resource
+		LEFT JOIN resource_content original ON original.resource_id = resource.id
+		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
 	`);
+	const row = rows[0];
+	if (!row) return [];
+	return CONTENT_TRANSLATION_LANGS.filter(
+		(lang) =>
+			isTranslatable(row, lang) &&
+			((row.automatic && (AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang)) || row.translatedLangs.includes(lang)),
+	).map((lang) => ({ kind: 'translation', lang }));
 }
 
 /**
