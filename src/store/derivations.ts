@@ -448,14 +448,14 @@ export async function loadTranslationCandidate(
 
 /**
  * The content translations a written original waits for, in the transaction that wrote it: where its content
- * translates automatically, or to keep one a reader already has of this text.
+ * translates automatically, and every language a reader already asked for, of this text or the one it replaced. A
+ * reader paid for that translation once, so new text is translated again on Core's account.
  */
 export async function requiredTranslations(tx: NodePgDatabase, resourceId: string): Promise<Derivation[]> {
 	const { rows } = await tx.execute<ResourceTranslationCandidate & { automatic: boolean; translatedLangs: string[] }>(sql`
 		SELECT ${CANDIDATE_COLUMNS}, ${AUTOMATIC_CONTENT_TRANSLATION_SQL} AS automatic,
 		       ARRAY(SELECT translation.lang FROM resource_derivations translation
-		             WHERE translation.resource_id = resource.id AND translation.kind = 'translation'
-		               AND translation.input_hash = resource.text_hash) AS "translatedLangs"
+		             WHERE translation.resource_id = resource.id AND translation.kind = 'translation') AS "translatedLangs"
 		FROM resources resource
 		LEFT JOIN resource_content original ON original.resource_id = resource.id
 		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
