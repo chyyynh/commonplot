@@ -24,19 +24,25 @@ export type Derivation = Readonly<
 /** A `summary` row's output. */
 export type SummaryCard = Readonly<{ title?: string; summary: string }>;
 
-/** A pending derivation belongs to the attempt that wrote its original this long before the sweep may take it. */
-const DERIVATION_LEASE = sql`interval '15 minutes'`;
 /**
- * After this many started attempts a derivation waits for the next acquisition of its original. `attempts` counts the
- * Workflows started for a derivation's text, so each is named by its number and none is ever started twice.
+ * Each derivation is held by at most one run, the Workflow instance named in `run_id`, until that run settles it: only
+ * the holder's write lands, and the sweep asks Workflows whether a holder still runs rather than guessing from time.
+ * Runs of different derivations are independent and run side by side.
  */
+/** A derivation run's instance id starts with this; any other holder is the acquisition that wrote the original. */
+export const DERIVATION_RUN_PREFIX = 'rd-v3-';
+/** The sweep gives up starting runs for a derivation after this many; a reader's request or a new acquisition still may. */
 const MAX_DERIVATION_ATTEMPTS = 5;
+/** A held derivation unsettled this long is checked: its run may have ended without settling it. */
+const RUN_CHECK_AFTER = sql`interval '10 minutes'`;
 
 /**
- * In the transaction that writes an original: the derivations it needs wait for that text, and any other is dropped.
- * One already done for the same text stays done. Returns those now pending.
+ * In the transaction that writes an original, from the acquisition run `runId`: the derivations it needs wait for that
+ * text, and any other is dropped. That run holds the card and entities it derives itself; a translation waits for
+ * whoever claims it first. One done for the same text stays done, and so does a translation of it already on its way.
+ * Returns those the acquisition now holds or that wait.
  */
-export async function requireDerivations(tx: NodePgDatabase, resourceId: string, required: readonly Derivation[]) {
+export async function requireDerivations(tx: NodePgDatabase, resourceId: string, runId: string, required: readonly Derivation[]) {
 	const kinds = required.map(({ kind }) => kind);
 	const langs = required.map(({ lang }) => lang);
 	await tx.execute(sql`
@@ -46,20 +52,19 @@ export async function requireDerivations(tx: NodePgDatabase, resourceId: string,
 	`);
 	if (!required.length) return [];
 	const { rows } = await tx.execute<Derivation>(sql`
-		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, retry_at, error, output, updated_at)
-		-- The attempt writing the original derives its card and entities itself and holds their lease; a translation is
-		-- started by whoever claims it first, so it is due at once.
+		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, run_id, retry_at, error, output, updated_at)
 		SELECT resource.id, required.kind, required.lang, resource.text_hash, 'pending', 0,
-		       CASE WHEN required.kind = 'translation' THEN NOW() ELSE NOW() + ${DERIVATION_LEASE} END, NULL, NULL, NOW()
+		       CASE WHEN required.kind = 'translation' THEN NULL ELSE ${runId} END,
+		       CASE WHEN required.kind = 'translation' THEN NOW() END, NULL, NULL, NOW()
 		FROM resources resource CROSS JOIN unnest(${sql.param(kinds)}::text[], ${sql.param(langs)}::text[]) AS required(kind, lang)
 		WHERE resource.id = ${resourceId}::uuid
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
-			(input_hash, status, retry_at, error, updated_at) = (EXCLUDED.input_hash, 'pending', EXCLUDED.retry_at, NULL, NOW()),
-			-- The same text keeps its count, so its next attempt has a name not used before.
-			attempts = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.attempts ELSE 0 END,
-			-- A translation merges its parts onto the same text, so a new text starts from nothing.
+			(input_hash, status, attempts, run_id, retry_at, error, updated_at) =
+			(EXCLUDED.input_hash, 'pending', 0, EXCLUDED.run_id, EXCLUDED.retry_at, NULL, NOW()),
 			output = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.output END
-		WHERE current.input_hash <> EXCLUDED.input_hash OR current.status <> 'done'
+		WHERE current.input_hash <> EXCLUDED.input_hash
+		   OR current.status = 'failed'
+		   OR (current.status = 'pending' AND (current.kind <> 'translation' OR current.run_id IS NULL))
 		RETURNING kind, lang
 	`);
 	return rows;
@@ -73,111 +78,110 @@ async function lockDerivedText(tx: NodePgDatabase, resourceId: string, inputHash
 	return rows[0] ?? null;
 }
 
-/** Settles a derivation of the text `inputHash` names as done; without an `output` it keeps the one it has. */
+/** Settles a derivation as done, if run `runId` still holds it; without an `output` it keeps the one it has. */
 export async function settleDerivation(
 	tx: NodePgDatabase,
 	resourceId: string,
 	{ kind, lang }: Derivation,
-	inputHash: string,
+	runId: string,
 	output: unknown = null,
 ) {
-	await tx.execute(sql`
+	const { rows } = await tx.execute<{ kind: string }>(sql`
 		UPDATE resource_derivations SET status = 'done', output = COALESCE(${output === null ? null : JSON.stringify(output)}::jsonb, output),
-			retry_at = NULL, error = NULL, updated_at = NOW()
-		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND input_hash = ${inputHash}
+			run_id = NULL, retry_at = NULL, error = NULL, updated_at = NOW()
+		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND run_id = ${runId}
+		RETURNING kind
 	`);
+	return rows.length > 0;
 }
 
-/** Records a card of the text `inputHash` names; false when that text was replaced meanwhile. */
-export async function completeSummary(db: NodePgDatabase, resourceId: string, inputHash: string, lang: SummaryLang, card: SummaryCard) {
+/** Records a card of the text `inputHash` names; false when that text was replaced or run `runId` no longer holds it. */
+export async function completeSummary(
+	db: NodePgDatabase,
+	resourceId: string,
+	inputHash: string,
+	runId: string,
+	lang: SummaryLang,
+	card: SummaryCard,
+) {
 	return db.transaction(async (tx) => {
 		if (!(await lockDerivedText(tx, resourceId, inputHash))) return false;
-		await settleDerivation(tx, resourceId, { kind: 'summary', lang }, inputHash, card);
-		return true;
+		return settleDerivation(tx, resourceId, { kind: 'summary', lang }, runId, card);
 	});
 }
 
-/** Replaces what a corpus Resource is about; false when its text was replaced meanwhile. */
-export async function completeEntities(db: NodePgDatabase, resourceId: string, inputHash: string, entities: readonly ResourceEntity[]) {
+/** Replaces what a corpus Resource is about; false when its text was replaced or run `runId` no longer holds it. */
+export async function completeEntities(
+	db: NodePgDatabase,
+	resourceId: string,
+	inputHash: string,
+	runId: string,
+	entities: readonly ResourceEntity[],
+) {
 	return db.transaction(async (tx) => {
 		const resource = await lockDerivedText(tx, resourceId, inputHash);
 		if (resource?.scope !== 'corpus') return false;
+		if (!(await settleDerivation(tx, resourceId, { kind: 'entities', lang: '' }, runId))) return false;
 		await replaceResourceEntities(tx, resourceId, entities);
-		await settleDerivation(tx, resourceId, { kind: 'entities', lang: '' }, inputHash);
 		return true;
 	});
 }
 
 /**
- * Records a failed derivation; it runs again after a doubling wait, until its attempts are spent. Given its `attempt`,
- * a failure lands only while that attempt is the row's latest, so a stale one never undoes the attempt that followed it.
+ * Records that run `runId` failed its derivation and releases it: the sweep starts another run after a doubling wait,
+ * until its attempts are spent. A run that no longer holds it changes nothing.
  */
-export async function failDerivation(
-	db: NodePgDatabase,
-	resourceId: string,
-	{ kind, lang }: Derivation,
-	inputHash: string,
-	error: string,
-	attempt?: number,
-) {
+export async function failDerivation(db: NodePgDatabase, resourceId: string, { kind, lang }: Derivation, runId: string, error: string) {
 	await db.execute(sql`
 		UPDATE resource_derivations SET
-			status = 'failed', error = LEFT(${error}, 500), updated_at = NOW(),
+			status = 'failed', run_id = NULL, error = LEFT(${error}, 500), updated_at = NOW(),
 			retry_at = CASE WHEN attempts >= ${MAX_DERIVATION_ATTEMPTS} THEN NULL
 			                ELSE NOW() + interval '30 minutes' * power(2, attempts) END
-		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND input_hash = ${inputHash}
-		  -- A stale attempt failing late never undoes one that landed.
-		  AND status <> 'done'
-		  AND (${attempt ?? null}::int IS NULL OR attempts = ${attempt ?? null}::int)
+		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND run_id = ${runId}
 	`);
 }
 
-type LeasedDerivation = Derivation & Readonly<{ resourceId: string; inputHash: string; attempts: number }>;
+/** A derivation and the run that holds it, or is to hold it. */
+export type DerivationRun = Derivation & Readonly<{ resourceId: string; inputHash: string; runId: string }>;
 
-/** Started attempts whose lease ran out before they settled: each may have died, or may still be running. */
-export async function loadExpiredLeases(db: NodePgDatabase, limit: number): Promise<LeasedDerivation[]> {
-	const { rows } = await db.execute<LeasedDerivation>(sql`
-		SELECT derivation.resource_id::text AS "resourceId", derivation.kind, derivation.lang,
-		       derivation.input_hash AS "inputHash", derivation.attempts
-		FROM resource_derivations derivation
-		JOIN resources resource ON resource.id = derivation.resource_id AND resource.text_hash = derivation.input_hash
-		WHERE derivation.status = 'pending' AND derivation.retry_at <= NOW() AND derivation.attempts >= 1
-		ORDER BY derivation.retry_at
-		LIMIT ${limit}
+const RUN_COLUMNS = sql`derivation.resource_id::text AS "resourceId", derivation.kind, derivation.lang,
+	derivation.input_hash AS "inputHash", derivation.run_id AS "runId"`;
+
+/** Held derivations unsettled a while, touched so the next sweep checks others first; their runs are asked about. */
+export async function claimHeldDerivations(db: NodePgDatabase, limit: number): Promise<DerivationRun[]> {
+	const { rows } = await db.execute<DerivationRun>(sql`
+		UPDATE resource_derivations derivation SET updated_at = NOW()
+		FROM (
+			SELECT held.resource_id, held.kind, held.lang
+			FROM resource_derivations held
+			WHERE held.run_id IS NOT NULL AND held.updated_at < NOW() - ${RUN_CHECK_AFTER}
+			ORDER BY held.updated_at
+			LIMIT ${limit}
+			FOR UPDATE OF held SKIP LOCKED
+		) checked
+		WHERE derivation.resource_id = checked.resource_id AND derivation.kind = checked.kind AND derivation.lang = checked.lang
+		RETURNING ${RUN_COLUMNS}
 	`);
 	return rows;
 }
 
-/** Leases an attempt that is still running again, unless another has started meanwhile. */
-export async function extendLease(db: NodePgDatabase, { resourceId, kind, lang, inputHash, attempts }: LeasedDerivation) {
-	await db.execute(sql`
-		UPDATE resource_derivations SET retry_at = NOW() + ${DERIVATION_LEASE}
-		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND input_hash = ${inputHash}
-		  AND status = 'pending' AND attempts = ${attempts}
-	`);
-}
-
-type DueDerivation = Derivation & Readonly<{ resourceId: string; inputHash: string; attempts: number }>;
-
-/**
- * Takes derivations whose attempt never settled or whose wait is over, leasing them so the next sweep skips them.
- * `attempts` is the number of the attempt each now starts.
- */
-export async function claimDueDerivations(db: NodePgDatabase, limit: number): Promise<DueDerivation[]> {
-	const { rows } = await db.execute<DueDerivation>(sql`
-		UPDATE resource_derivations derivation SET retry_at = NOW() + ${DERIVATION_LEASE}, attempts = derivation.attempts + 1
+/** Gives each derivation no run holds, whose wait is over and attempts remain, to a new run, returned for the caller to start. */
+export async function claimDueDerivations(db: NodePgDatabase, limit: number): Promise<DerivationRun[]> {
+	const { rows } = await db.execute<DerivationRun>(sql`
+		UPDATE resource_derivations derivation SET
+			status = 'pending', run_id = ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), attempts = derivation.attempts + 1,
+			retry_at = NULL, updated_at = NOW()
 		FROM (
 			SELECT due.resource_id, due.kind, due.lang
 			FROM resource_derivations due
 			JOIN resources resource ON resource.id = due.resource_id AND resource.text_hash = due.input_hash
-			WHERE due.status <> 'done' AND due.retry_at <= NOW()
+			WHERE due.run_id IS NULL AND due.status <> 'done' AND due.retry_at <= NOW() AND due.attempts < ${MAX_DERIVATION_ATTEMPTS}
 			ORDER BY due.retry_at
 			LIMIT ${limit}
 			FOR UPDATE OF due SKIP LOCKED
 		) claimed
 		WHERE derivation.resource_id = claimed.resource_id AND derivation.kind = claimed.kind AND derivation.lang = claimed.lang
-		RETURNING derivation.resource_id::text AS "resourceId", derivation.kind, derivation.lang, derivation.input_hash AS "inputHash",
-		          derivation.attempts
+		RETURNING ${RUN_COLUMNS}
 	`);
 	return rows;
 }
@@ -353,7 +357,6 @@ type ResourceTranslationInput = ResourceTranslationCandidate & {
 	/** The card's summary in the target language, when derived already. */
 	summary: string | null;
 	content: string;
-	hasTranslatedContent: boolean;
 };
 
 /** What a translation of the text `inputHash` names reads; null once that text is replaced or it is not translatable. */
@@ -368,41 +371,26 @@ export async function loadResourceTranslationInput(
 			${CANDIDATE_COLUMNS},
 			COALESCE(NULLIF(BTRIM(card.output->>'title'), ''), resource.title, '') AS title,
 			card.output->>'summary' AS summary,
-			COALESCE(original.markdown, '') AS content,
-			translation.output->>'content' IS NOT NULL AS "hasTranslatedContent"
+			COALESCE(original.markdown, '') AS content
 		FROM resources resource
 		LEFT JOIN resource_content original ON original.resource_id = resource.id
 		LEFT JOIN resource_derivations card
 		  ON card.resource_id = resource.id AND card.kind = 'summary' AND card.lang = ${lang} AND card.status = 'done'
-		LEFT JOIN resource_derivations translation
-		  ON translation.resource_id = resource.id AND translation.kind = 'translation' AND translation.lang = ${lang}
-		 AND translation.status = 'done'
 		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${inputHash}
 	`);
 	const row = result.rows[0];
 	return row && isTranslatable(row, lang) ? row : null;
 }
 
-/** Writes a content translation of the text `textHash` names; false once that text is gone. */
+/** Writes a content translation from run `runId`; false once that run no longer holds it, such as after the text changed. */
 export async function persistMachineTranslation(
 	db: NodePgDatabase,
 	resourceId: string,
-	textHash: string,
 	lang: ContentTranslationLang,
+	runId: string,
 	content: string,
 ): Promise<boolean> {
-	const result = await db.execute<{ resource_id: string }>(sql`
-		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, output, updated_at)
-		SELECT resource.id, 'translation', ${lang}, ${textHash}, 'done', 0,
-		       jsonb_build_object('content', ${content}::text), NOW()
-		FROM resources resource
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${textHash}
-		FOR UPDATE OF resource
-		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
-			output = EXCLUDED.output, input_hash = EXCLUDED.input_hash, status = 'done', retry_at = NULL, error = NULL, updated_at = NOW()
-		RETURNING resource_id::text
-	`);
-	return result.rows.length > 0;
+	return settleDerivation(db, resourceId, { kind: 'translation', lang }, runId, { content });
 }
 
 /**
@@ -482,26 +470,25 @@ export async function requiredTranslations(tx: NodePgDatabase, resourceId: strin
 }
 
 /**
- * Claims the `lang` translation of the text `textHash` names for one new attempt, returning its number, or null when
- * it is done or another attempt holds it. A first request opens its row, so the row alone says whether it is on its
- * way; a failed one is claimed again at once, since someone asked.
+ * Gives the `lang` translation of the text `textHash` names to a new run, returning its id, or null when it is done or
+ * a run holds it. A first request opens its row, so the row alone says whether it is on its way; one that waits or
+ * failed is claimed at once, since someone asked.
  */
 export async function claimTranslation(db: NodePgDatabase, resourceId: string, textHash: string, lang: ContentTranslationLang) {
-	const { rows } = await db.execute<{ attempts: number }>(sql`
-		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, retry_at, error, output, updated_at)
-		SELECT resource.id, 'translation', ${lang}, resource.text_hash, 'pending', 1, NOW() + ${DERIVATION_LEASE}, NULL, NULL, NOW()
+	const { rows } = await db.execute<{ runId: string }>(sql`
+		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, run_id, retry_at, error, output, updated_at)
+		SELECT resource.id, 'translation', ${lang}, resource.text_hash, 'pending', 1, ${DERIVATION_RUN_PREFIX} || gen_random_uuid(),
+		       NULL, NULL, NULL, NOW()
 		FROM resources resource
 		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${textHash}
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
-			(input_hash, status, retry_at, error, updated_at) = (EXCLUDED.input_hash, 'pending', EXCLUDED.retry_at, NULL, NOW()),
+			(input_hash, status, run_id, retry_at, error, updated_at) = (EXCLUDED.input_hash, 'pending', EXCLUDED.run_id, NULL, NULL, NOW()),
 			attempts = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.attempts + 1 ELSE 1 END,
 			output = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.output END
-		WHERE current.input_hash <> EXCLUDED.input_hash
-		   OR current.status = 'failed'
-		   OR (current.status = 'pending' AND current.retry_at <= NOW())
-		RETURNING attempts
+		WHERE current.input_hash <> EXCLUDED.input_hash OR (current.run_id IS NULL AND current.status <> 'done')
+		RETURNING run_id AS "runId"
 	`);
-	return rows[0]?.attempts ?? null;
+	return rows[0]?.runId ?? null;
 }
 
 /** What an import shows for the cards and content translations of the text `textHash` names: running while one is open, failed once one failed. */

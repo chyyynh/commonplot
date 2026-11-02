@@ -19,13 +19,18 @@ export type UnmatchedEntity = Readonly<{
 	titles: string[];
 }>;
 
-/** Takes the most named unmatched entities, marking them matched so the next sweep skips them. */
+/** A claimed entity is not claimed again this long, so a match that died with its Worker runs again after it. */
+const MATCH_LEASE = sql`interval '10 minutes'`;
+/** A failed match waits this long, so an entity that keeps failing is not matched at every sweep. */
+const MATCH_RETRY = sql`interval '1 day'`;
+
+/** Takes the most named entities due to be matched, leased so overlapping sweeps take each once. */
 export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number): Promise<UnmatchedEntity[]> {
 	const { rows } = await db.execute<UnmatchedEntity>(sql`
 		WITH claimed AS (
-			UPDATE entities SET matched_at = NOW()
+			UPDATE entities SET match_due_at = NOW() + ${MATCH_LEASE}
 			WHERE id IN (
-				SELECT id FROM entities e WHERE matched_at IS NULL
+				SELECT id FROM entities e WHERE match_due_at <= NOW()
 				ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = e.id) DESC, created_at
 				LIMIT ${limit} FOR UPDATE SKIP LOCKED
 			)
@@ -84,9 +89,14 @@ export async function listFullNames(db: NodePgDatabase, id: string, name: string
 	return rows;
 }
 
-/** Puts an entity back for the next sweep, after matching it failed. */
-export async function releaseEntity(db: NodePgDatabase, id: string) {
-	await db.execute(sql`UPDATE entities SET matched_at = NULL WHERE id = ${id}::uuid`);
+/** Records an entity as matched; one merged away meanwhile is gone already. */
+export async function finishEntityMatch(db: NodePgDatabase, id: string) {
+	await db.execute(sql`UPDATE entities SET match_due_at = NULL WHERE id = ${id}::uuid`);
+}
+
+/** Puts an entity back for a later sweep, after matching it failed. */
+export async function deferEntityMatch(db: NodePgDatabase, id: string) {
+	await db.execute(sql`UPDATE entities SET match_due_at = NOW() + ${MATCH_RETRY} WHERE id = ${id}::uuid`);
 }
 
 /** Entities already judged the same as or different from this one. */

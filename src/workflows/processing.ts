@@ -208,6 +208,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					hosted,
 					persistenceTarget,
 					target.requestId,
+					instanceId,
 					async (contentHash) => (await this.env.R2.head(blobKey(contentHash))) !== null,
 				),
 			),

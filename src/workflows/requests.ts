@@ -1,7 +1,7 @@
 // The admission ledger's side effects: each request's lead starts the one workflow its key needs, and a sweep restarts
 // or settles leads whose workflow went missing.
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { coreExports, createInstances, workflowStatus } from '../exports.ts';
+import { coreExports, createInstances, runState } from '../exports.ts';
 import {
 	claimStaleLeads,
 	failRequests,
@@ -37,10 +37,14 @@ export async function reconcileRequests(db: NodePgDatabase) {
 	const restarts: RequestLead[] = [];
 	await Promise.all(
 		stale.map(async (lead) => {
-			const state = await workflowStatus(coreExports.ResourceProcessingV2Workflow, lead.workflowId);
-			if (state === 'absent') restarts.push(lead);
-			else if (state === 'errored' || state === 'terminated' || state === 'complete')
-				await failRequests(db, lead.id, `Workflow ${state} without settling its request`);
+			try {
+				const state = await runState(coreExports.ResourceProcessingV2Workflow, lead.workflowId);
+				if (state === 'absent') restarts.push(lead);
+				else if (state === 'ended') await failRequests(db, lead.id, 'Workflow ended without settling its request');
+			} catch (error) {
+				// Unanswered: the lead is checked again on a later sweep.
+				console.warn({ tag: 'REQUEST', msg: 'Lead check failed', workflow_id: lead.workflowId, error: String(error) });
+			}
 		}),
 	);
 	const promoted = await promoteOrphanRequests(db, SWEEP_BATCH);

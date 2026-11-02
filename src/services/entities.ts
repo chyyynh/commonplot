@@ -13,7 +13,8 @@ import {
 	listProductLines,
 	mergeEntities,
 	recordDistinct,
-	releaseEntity,
+	deferEntityMatch,
+	finishEntityMatch,
 	type UnmatchedEntity,
 } from '../store/entities';
 import { coreGatewayOptions, type GatewayMetadata } from './ai-model';
@@ -566,7 +567,7 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
 	return merged;
 }
 
-/** Matches unmatched entities against the others, a batch a sweep, most named first; a failed one waits for the next. */
+/** Matches due entities against the others, a batch a sweep, most named first; a failed one waits a day. */
 export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
 	const entities = await claimUnmatchedEntities(db, MATCH_BATCH);
 	const limit = pLimit(MATCH_CONCURRENCY);
@@ -575,9 +576,13 @@ export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
 		entities.map((entity) =>
 			limit(async () => {
 				try {
-					return await (entity.scheme ? matchAccount(env, db, entity as UnmatchedAccount) : matchNamedEntity(env, db, entity, named));
+					const merged = await (entity.scheme
+						? matchAccount(env, db, entity as UnmatchedAccount)
+						: matchNamedEntity(env, db, entity, named));
+					await finishEntityMatch(db, entity.id);
+					return merged;
 				} catch (error) {
-					await releaseEntity(db, entity.id);
+					await deferEntityMatch(db, entity.id);
 					console.warn({ tag: 'AI', event: 'entity_match_failed', entity_id: entity.id, error: String(error) });
 					return 0;
 				}

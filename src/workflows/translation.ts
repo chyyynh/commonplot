@@ -25,11 +25,11 @@ import { derivationInstance } from './derivation';
 
 /** Claims and starts the translation; true when this call started it, false when it is done or already on its way. */
 export async function admitTranslation(db: NodePgDatabase, resourceId: string, textHash: string, lang: ContentTranslationLang) {
-	const attempt = await claimTranslation(db, resourceId, textHash, lang);
-	if (attempt === null) return false;
-	// Failing here leaves the row claimed; the sweep starts the next attempt once its lease runs out.
+	const runId = await claimTranslation(db, resourceId, textHash, lang);
+	if (runId === null) return false;
+	// Failing here leaves the run named but not started; the sweep finds it absent and starts it.
 	await createInstances(coreExports.ResourceDerivationWorkflow, [
-		derivationInstance(resourceId, textHash, { kind: 'translation', lang }, attempt),
+		derivationInstance({ resourceId, inputHash: textHash, kind: 'translation', lang, runId }),
 	]);
 	return true;
 }
@@ -49,8 +49,8 @@ export async function requestContentTranslation(env: CoreEnv, resourceId: string
 // The run
 
 /**
- * Translates the text `inputHash` names into `lang` and stores it; true when it wrote a translation. A failure is
- * recorded on its row, whose next attempt the sweep starts.
+ * Run `runId` translates the text `inputHash` names into `lang` and stores it; true when it wrote a translation. A
+ * failure is recorded on its row, whose next run the sweep starts.
  */
 export async function translateResource(
 	env: CoreEnv,
@@ -58,7 +58,7 @@ export async function translateResource(
 	resourceId: string,
 	inputHash: string,
 	lang: ContentTranslationLang,
-	attempt?: number,
+	runId: string,
 ) {
 	// Every run that publishes nothing ends here.
 	const end = (outcome: 'skipped' | 'superseded', reason: string) => {
@@ -68,7 +68,7 @@ export async function translateResource(
 	const settle = (outcome: 'skipped', reason: string) =>
 		step
 			.do(`settle-open-translation-${lang.toLowerCase()}-v3`, STORAGE_STEP, () =>
-				withCoreDb(env, (db) => settleDerivation(db, resourceId, { kind: 'translation', lang }, inputHash)),
+				withCoreDb(env, (db) => settleDerivation(db, resourceId, { kind: 'translation', lang }, runId)),
 			)
 			.then(() => end(outcome, reason));
 	try {
@@ -77,12 +77,11 @@ export async function translateResource(
 		);
 		// Deleted, replaced by another text, or no longer translatable.
 		if (!resource) return end('superseded', 'superseded');
-		// An attempt whose lease ran out while it still ran may have written it already.
-		if (!resource.content.trim() || resource.hasTranslatedContent) return await settle('skipped', 'unneeded');
+		if (!resource.content.trim()) return await settle('skipped', 'unneeded');
 		const content = await translateMarkdown(resource, lang, env, step);
 		if (!content) return await settle('skipped', 'empty');
 		const persisted = await step.do(`persist-${lang.toLowerCase()}-translation-v3`, STORAGE_STEP, async () =>
-			withCoreDb(env, (db) => persistMachineTranslation(db, resourceId, inputHash, lang, content)),
+			withCoreDb(env, (db) => persistMachineTranslation(db, resourceId, lang, runId, content)),
 		);
 		if (!persisted) return end('superseded', 'persist-superseded');
 		console.info({
@@ -114,7 +113,7 @@ export async function translateResource(
 			lang,
 		});
 		await step.do(`fail-open-translation-${lang.toLowerCase()}-v2`, STORAGE_STEP, () =>
-			withCoreDb(env, (db) => failDerivation(db, resourceId, { kind: 'translation', lang }, inputHash, failureReason(error), attempt)),
+			withCoreDb(env, (db) => failDerivation(db, resourceId, { kind: 'translation', lang }, runId, failureReason(error))),
 		);
 		return false;
 	}

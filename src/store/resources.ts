@@ -152,8 +152,8 @@ async function writeResourceCreators(db: NodePgDatabase, resourceId: string, cre
 			FROM incoming WHERE scheme IS NOT NULL
 			ORDER BY scheme, value, position
 		), created AS (
-			INSERT INTO entities (key, name, type, matched_at)
-			SELECT account.scheme || ':' || account.value, account.name, 'person', NULL
+			INSERT INTO entities (key, name, type)
+			SELECT account.scheme || ':' || account.value, account.name, 'person'
 			FROM account
 			WHERE NOT EXISTS (SELECT 1 FROM entity_keys known WHERE known.scheme = account.scheme AND known.value = account.value)
 			ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
@@ -284,7 +284,7 @@ async function writeCanonicalResource(
 /**
  * Writes an acquired Resource in one transaction, in three parts: `claimRow` decides which row it is and whether its
  * original is replaced, `writeOriginal` writes or keeps that original, and `fulfillRequests` settles every request waiting
- * on the one `requestId` leads. `blobExists` confirms, under the blob lock, that the PDF a Resource reads as was not purged
+ * on the one `requestId` leads. The acquisition run `runId` holds the derivations the original needs. `blobExists` confirms, under the blob lock, that the PDF a Resource reads as was not purged
  * since it was stored.
  */
 export async function persistResolvedResource(
@@ -292,6 +292,7 @@ export async function persistResolvedResource(
 	resource: HostedResource,
 	target: ResourcePersistenceTarget,
 	requestId: string,
+	runId: string,
 	blobExists: (contentHash: string) => Promise<boolean>,
 ) {
 	return db.transaction(async (tx) => {
@@ -315,7 +316,7 @@ export async function persistResolvedResource(
 		const fulfilled = await fulfillRequests(tx, requestId, claim.resourceId);
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
 		const derivations = required
-			? await requireDerivations(tx, claim.resourceId, [...required, ...(await requiredTranslations(tx, claim.resourceId))])
+			? await requireDerivations(tx, claim.resourceId, runId, [...required, ...(await requiredTranslations(tx, claim.resourceId))])
 			: [];
 		return { ...committed(await lockResource(tx, claim.resourceId), claim.outcome), derivations, ...fulfilled };
 	});

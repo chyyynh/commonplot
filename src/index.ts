@@ -11,7 +11,7 @@ import { matchEntities } from './services/entities';
 import { withCoreDb } from './store/db';
 import { importProgress } from './store/derivations';
 import { findResourcesByUrls } from './store/resources';
-import { enqueueDueDerivations } from './workflows/derivation';
+import { sweepDerivations } from './workflows/derivation';
 import { admitRequests, reconcileRequests } from './workflows/requests';
 import { requestContentTranslation } from './workflows/translation';
 
@@ -33,7 +33,7 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		// Each monitor keeps its own next check, so one cron serves every kind.
 		this.ctx.waitUntil(
 			withCoreDb(this.env, (db) =>
-				Promise.allSettled([runMonitors(this.env, db), enqueueDueDerivations(db), reconcileRequests(db), matchEntities(this.env, db)]),
+				Promise.allSettled([runMonitors(this.env, db), sweepDerivations(db), reconcileRequests(db), matchEntities(this.env, db)]),
 			),
 		);
 	}

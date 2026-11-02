@@ -1,6 +1,6 @@
 // Derivations of a written original — its card in each summary language, its entities and its content translations.
-// Each is a row in resource_derivations, so a failure leaves the Resource published and a later attempt runs it again.
-// An attempt that is not the writing Workflow's own is an instance of the one Workflow here, named by its number.
+// Each is a row in resource_derivations, so a failure leaves the Resource published and a later run derives it again.
+// The row names the run that holds it: the acquisition that wrote the original, or an instance of the Workflow here.
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { LANGUAGES, SCRIPT_NAMES, type SummaryLang } from '../contracts/languages';
 import { RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { foreignWords, isTitleIn, isWrittenIn, isWrittenInOriginal } from '../contracts/resource-language';
-import { coreExports, createInstances, workflowStatus } from '../exports.ts';
+import { coreExports, createInstances, runState } from '../exports.ts';
 import { AI_STEP, generateObject } from '../services/ai-model';
 import { extractResourceEntities } from '../services/entities';
 import { namedErrorMessage } from '../services/response';
@@ -16,22 +16,26 @@ import { STORAGE_STEP } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
 	claimDueDerivations,
+	claimHeldDerivations,
 	completeEntities,
 	completeSummary,
+	DERIVATION_RUN_PREFIX,
 	type Derivation,
+	type DerivationRun,
 	type DerivationSource,
 	type SummaryCard,
-	extendLease,
 	failDerivation,
 	loadDerivationSource,
-	loadExpiredLeases,
 } from '../store/derivations';
 import { translateResource } from './translation';
 
 /** What this Workflow derives itself; translations run in their own. */
 type DirectDerivation = Exclude<Derivation, { kind: 'translation' }>;
 
-/** Runs one derivation for the text `inputHash` names; true when it wrote something. A failure is recorded, not thrown. */
+/**
+ * Run `runId`, which holds the derivation, derives it from the text `inputHash` names; true when it wrote something. A
+ * failure is recorded, not thrown.
+ */
 export async function deriveResource(
 	env: CoreEnv,
 	step: WorkflowStep,
@@ -39,20 +43,19 @@ export async function deriveResource(
 	inputHash: string,
 	source: DerivationSource,
 	derivation: DirectDerivation,
-	processingId: string,
-	attempt?: number,
+	runId: string,
 ): Promise<boolean> {
 	const { kind, lang } = derivation;
 	try {
 		if (kind === 'summary') {
-			const card = await step.do(`derive-summary-${lang}-v3`, AI_STEP, () => localizeResource(source, lang, env, processingId));
+			const card = await step.do(`derive-summary-${lang}-v3`, AI_STEP, () => localizeResource(source, lang, env, runId));
 			return await step.do(`persist-derived-summary-${lang}-v3`, STORAGE_STEP, () =>
-				withCoreDb(env, (db) => completeSummary(db, resourceId, inputHash, lang, card)),
+				withCoreDb(env, (db) => completeSummary(db, resourceId, inputHash, runId, lang, card)),
 			);
 		}
-		const entities = await step.do('derive-entities-v1', AI_STEP, () => extractResourceEntities(source, env, processingId));
+		const entities = await step.do('derive-entities-v1', AI_STEP, () => extractResourceEntities(source, env, runId));
 		return await step.do('persist-derived-entities-v1', STORAGE_STEP, () =>
-			withCoreDb(env, (db) => completeEntities(db, resourceId, inputHash, entities)),
+			withCoreDb(env, (db) => completeEntities(db, resourceId, inputHash, runId, entities)),
 		);
 	} catch (error) {
 		const message = namedErrorMessage(error);
@@ -62,50 +65,43 @@ export async function deriveResource(
 			kind,
 			lang,
 			resource_id: resourceId,
-			processing_id: processingId,
+			run_id: runId,
 			error: message,
 		});
 		await step.do(`record-failed-${kind}${lang && `-${lang}`}-v1`, STORAGE_STEP, () =>
-			withCoreDb(env, (db) => failDerivation(db, resourceId, derivation, inputHash, message, attempt)),
+			withCoreDb(env, (db) => failDerivation(db, resourceId, derivation, runId, message)),
 		);
 		return false;
 	}
 }
 
-/** `attempt` is absent only from instances started before it was passed. */
-type ResourceDerivationPayload = Derivation & { resourceId: string; inputHash: string; attempt?: number };
+type ResourceDerivationPayload = Derivation & { resourceId: string; inputHash: string };
 
-/** Attempt `attempt` of a derivation of the text `inputHash` names; its number makes its name new. */
-export function derivationInstance(resourceId: string, inputHash: string, derivation: Derivation, attempt: number) {
-	const { kind, lang } = derivation;
-	return {
-		id: `rd-v2-${kind}${lang ? `-${lang}` : ''}-${resourceId}-${inputHash.slice(0, 16)}-${attempt}`,
-		params: { resourceId, inputHash, attempt, ...derivation } satisfies ResourceDerivationPayload,
-	};
+/** The instance of a derivation run; its id is the run's, so a run started twice is the same instance. */
+export function derivationInstance({ runId, resourceId, inputHash, ...derivation }: DerivationRun) {
+	return { id: runId, params: { resourceId, inputHash, ...(derivation as Derivation) } satisfies ResourceDerivationPayload };
 }
 
-/** One attempt at a derivation: a translation, or a card or entities the attempt that wrote the original failed or never settled. */
+/** A run of one derivation: a translation, or a card or entities the acquisition that wrote the original did not settle. */
 export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, ResourceDerivationPayload> {
 	async run(event: WorkflowEvent<ResourceDerivationPayload>, step: WorkflowStep) {
-		const { resourceId, inputHash, attempt, ...derivation } = event.payload;
+		const { resourceId, inputHash, ...derivation } = event.payload;
+		const runId = event.instanceId;
 		if (derivation.kind === 'translation')
-			return {
-				status: (await translateResource(this.env, step, resourceId, inputHash, derivation.lang, attempt)) ? 'written' : 'unchanged',
-			};
-		// A failed load counts as an attempt too: the next attempt has a new instance id, and this one would never rerun.
+			return { status: (await translateResource(this.env, step, resourceId, inputHash, derivation.lang, runId)) ? 'written' : 'unchanged' };
+		// A failed load is recorded too: this run would never load again, and the sweep starts the next.
 		const source = await step
 			.do('load-derivation-source-v2', STORAGE_STEP, () => withCoreDb(this.env, (db) => loadDerivationSource(db, resourceId, inputHash)))
 			.catch(async (error: unknown) => {
 				const message = namedErrorMessage(error);
 				await step.do('record-failed-load-v1', STORAGE_STEP, () =>
-					withCoreDb(this.env, (db) => failDerivation(db, resourceId, derivation, inputHash, message, attempt)),
+					withCoreDb(this.env, (db) => failDerivation(db, resourceId, derivation, runId, message)),
 				);
 				return undefined;
 			});
 		if (source === undefined) return { status: 'unchanged' as const };
 		if (!source) return { status: 'superseded' as const };
-		if (!(await deriveResource(this.env, step, resourceId, inputHash, source, derivation, event.instanceId, attempt)))
-			return { status: 'unchanged' as const };
+		if (!(await deriveResource(this.env, step, resourceId, inputHash, source, derivation, runId))) return { status: 'unchanged' as const };
 		// Search documents lead with the summary.
 		if (derivation.kind === 'summary') {
 			await step.do('enqueue-summary-search-sync-v1', STORAGE_STEP, async () => {
@@ -118,36 +114,51 @@ export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, Reso
 
 // Sized to regenerate every titled Resource's summaries within a day of a summary prompt change.
 const DERIVATION_SWEEP_BATCH = 300;
-const LEASE_CHECK_CONCURRENCY = 10;
-
-/** Workflow states in which an attempt may still settle its derivation. */
-const LIVE_WORKFLOW_STATES: ReadonlySet<string> = new Set(['queued', 'running', 'waiting', 'paused', 'waitingForPause']);
+/** How many held runs the sweep asks Workflows about at once. */
+const RUN_CHECK_CONCURRENCY = 10;
 
 /**
- * Starts each derivation whose attempt failed or never settled; its lease keeps the next sweep from starting it again.
- * An attempt that outlived its lease but is still running (a long translation) is leased again rather than doubled.
+ * Cron sweep. Asks about each run that has held its derivation a while: one still running keeps it however long it
+ * takes, a derivation run that never started is started, and a run that ended without settling (or an acquisition that
+ * is gone) is recorded as failed. Then gives each derivation that waits to a new run and starts it.
  */
-export async function enqueueDueDerivations(db: NodePgDatabase): Promise<void> {
-	const expired = await loadExpiredLeases(db, DERIVATION_SWEEP_BATCH);
-	const limit = pLimit(LEASE_CHECK_CONCURRENCY);
+export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
+	const held = await claimHeldDerivations(db, DERIVATION_SWEEP_BATCH);
+	const limit = pLimit(RUN_CHECK_CONCURRENCY);
+	const restarts: DerivationRun[] = [];
+	let failed = 0;
 	await Promise.all(
-		expired.map((row) =>
+		held.map((run) =>
 			limit(async () => {
-				const { resourceId, inputHash, attempts, ...derivation } = row;
-				const { id } = derivationInstance(resourceId, inputHash, derivation as Derivation, attempts);
-				if (LIVE_WORKFLOW_STATES.has(await workflowStatus(coreExports.ResourceDerivationWorkflow, id))) await extendLease(db, row);
+				const { resourceId, runId, ...derivation } = run;
+				const ownRun = runId.startsWith(DERIVATION_RUN_PREFIX);
+				try {
+					const state = await (ownRun
+						? runState(coreExports.ResourceDerivationWorkflow, runId)
+						: runState(coreExports.ResourceProcessingV2Workflow, runId));
+					if (state === 'absent' && ownRun) restarts.push(run);
+					else if (state !== 'live') {
+						await failDerivation(db, resourceId, derivation as Derivation, runId, `Run ${state} without settling its derivation`);
+						failed++;
+					}
+				} catch (error) {
+					// Unanswered: the run is asked about again on a later sweep.
+					console.warn({ tag: 'DERIVATION', msg: 'Run check failed', run_id: runId, error: String(error) });
+				}
 			}),
 		),
 	);
 	const due = await claimDueDerivations(db, DERIVATION_SWEEP_BATCH);
-	if (!due.length) return;
-	await createInstances(
-		coreExports.ResourceDerivationWorkflow,
-		due.map(({ resourceId, inputHash, attempts, ...derivation }) =>
-			derivationInstance(resourceId, inputHash, derivation as Derivation, attempts),
-		),
-	);
-	console.info({ tag: 'DERIVATION', msg: 'Due derivation sweep', started: due.length });
+	await createInstances(coreExports.ResourceDerivationWorkflow, [...restarts, ...due].map(derivationInstance));
+	if (held.length || due.length)
+		console.info({
+			tag: 'DERIVATION',
+			msg: 'Derivation sweep',
+			checked: held.length,
+			restarted: restarts.length,
+			failed,
+			started: due.length,
+		});
 }
 
 // The summary
