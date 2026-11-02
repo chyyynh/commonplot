@@ -1,4 +1,5 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
+import { sql } from 'drizzle-orm';
 import { stageQuality, stageResourceAcquisition } from '../adapters/acquire';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
@@ -34,6 +35,29 @@ type ResourceProcessingOutput =
 /** What a run's `ingest_run` log line reports beside its step timings; the weekly ingest review reads these lines. */
 type IngestRun = { resourceKind?: string; resourcePlatform?: string | null; chars?: number; quality?: number | null; writtenAt?: number };
 
+/**
+ * Where this run executed and how far that is from the database: the colo Cloudflare reports for an outbound request,
+ * and one query's round trip on an open connection. Each is null when it cannot be read; the log line never waits long.
+ */
+async function measurePlacement(env: CoreEnv): Promise<{ colo: string | null; db_rtt_ms: number | null }> {
+	const [colo, rtt] = await Promise.allSettled([
+		fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(2_000) })
+			.then((response) => response.text())
+			.then((text) => /^colo=(\w+)$/m.exec(text)?.[1] ?? null),
+		withCoreDb(env, async (db) => {
+			// The first query opens the connection; the second is one round trip.
+			await db.execute(sql`SELECT 1`);
+			const startedAt = performance.now();
+			await db.execute(sql`SELECT 1`);
+			return Math.round(performance.now() - startedAt);
+		}),
+	]);
+	return {
+		colo: colo.status === 'fulfilled' ? colo.value : null,
+		db_rtt_ms: rtt.status === 'fulfilled' ? rtt.value : null,
+	};
+}
+
 export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, ResourceProcessingTarget> {
 	async run(event: WorkflowEvent<ResourceProcessingTarget>, step: WorkflowStep): Promise<ResourceProcessingOutput> {
 		const target = ResourceProcessingTargetSchema.parse(event.payload);
@@ -41,6 +65,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const run: IngestRun = {};
 		const record = (outcome: string, error?: string) =>
 			step.do('record-ingest-run-v1', async () => {
+				const placement = await measurePlacement(this.env);
 				console.info({
 					tag: 'INGEST',
 					event: 'ingest_run',
@@ -57,6 +82,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					total_ms: Date.now() - event.timestamp.getTime(),
 					...(error ? { error: error.slice(0, 500) } : {}),
 					steps: timings,
+					...placement,
 				});
 			});
 		try {
