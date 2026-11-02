@@ -75,6 +75,7 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 	};
 	// A monitor and a carrier ask for a URL once: asking again revives only a failed or settled request. Web redispatching
 	// an import finds the request it already recorded.
+	// A revived request waits again: its old workflow is settled, and claimLead gives it a fresh one.
 	const { rows } = await tx.execute<RequestRow>(sql`
 		INSERT INTO resource_requests
 			(id, target_key, url, stored_object_id, hints, requester, monitor_id, parent_resource_id, parent_text_hash, resource_id,
@@ -87,12 +88,12 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 		${
 			request.requester === 'monitor'
 				? sql`ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO UPDATE SET
-					(status, url, hints, error, retry_after, quality_score, updated_at) = ('pending', EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW())
+					(status, workflow_id, url, hints, error, retry_after, quality_score, updated_at) = ('pending', NULL, EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW())
 					WHERE resource_requests.status = 'failed'`
 				: request.requester === 'subject'
 					? sql`ON CONFLICT (parent_resource_id, target_key) WHERE requester = 'subject' DO UPDATE SET
-						(status, parent_text_hash, url, hints, resource_id, error, retry_after, updated_at) =
-						('pending', EXCLUDED.parent_text_hash, EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW())
+						(status, workflow_id, parent_text_hash, url, hints, resource_id, error, retry_after, updated_at) =
+						('pending', NULL, EXCLUDED.parent_text_hash, EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW())
 						WHERE resource_requests.status <> 'pending'`
 					: sql`ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id`
 		}
