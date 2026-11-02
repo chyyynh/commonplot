@@ -116,6 +116,9 @@ export const twitterMonitor: MonitorAdapter<z.infer<typeof TwitterStateSchema>> 
 	concurrency: 3,
 	async poll(env, monitor) {
 		if (!env.KAITO_API_KEY) throw new Error('KAITO_API_KEY is not configured');
+		// An account whose profile has no handle cannot be searched; a check that searched for it would find nothing and
+		// move its window past what it missed.
+		if (!monitor.locator) throw new Error('The X account has no handle');
 		const windowEnd = new Date();
 		const sinceTime = monitor.state.windowEnd
 			? Math.floor(new Date(monitor.state.windowEnd).getTime() / 1000) - WINDOW_OVERLAP_SECONDS

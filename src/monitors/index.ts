@@ -87,15 +87,16 @@ export async function runMonitors(env: CoreEnv, db: NodePgDatabase): Promise<voi
 /** Admits what one check found and logs it; a failed check is returned for `runMonitors` to log. */
 async function checkMonitor(env: CoreEnv, db: NodePgDatabase, monitor: DueMonitor): Promise<Failure | undefined> {
 	const { interval } = MONITORS[monitor.kind];
-	let polled;
+	let polled, admission;
+	// A check whose entries were not admitted failed too: its window stays where it was, and it backs off.
 	try {
 		polled = await MONITORS[monitor.kind].check(env, monitor);
+		admission = await enqueueMonitorDrafts(db, monitor.id, polled.drafts);
 	} catch (error) {
 		const message = errorMessage(error);
 		const checked = await recordMonitorCheck(db, monitor.id, interval, { error: message });
 		return { kind: monitor.kind, name: monitor.name, failures: checked?.failures ?? 0, nextCheckAt: checked?.nextCheckAt, error: message };
 	}
-	const admission = await enqueueMonitorDrafts(db, monitor.id, polled.drafts);
 	const checked = await recordMonitorCheck(db, monitor.id, interval, { state: polled.state });
 	console.info({
 		tag: 'MONITOR',
