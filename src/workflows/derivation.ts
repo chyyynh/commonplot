@@ -1,5 +1,6 @@
 // Derivations of a written original — its card in each summary language, its entities and its content translations.
-// Each is recorded in resource_derivations, so a failure leaves the Resource published and a later sweep runs it again.
+// Each is a row in resource_derivations, so a failure leaves the Resource published and a later attempt runs it again.
+// An attempt that is not the writing Workflow's own is an instance of the one Workflow here, named by its number.
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { z } from 'zod';
@@ -22,7 +23,7 @@ import {
 	failDerivation,
 	loadDerivationSource,
 } from '../store/derivations';
-import { translationInstance } from './translation';
+import { translateResource } from './translation';
 
 /** What this Workflow derives itself; translations run in their own. */
 type DirectDerivation = Exclude<Derivation, { kind: 'translation' }>;
@@ -67,12 +68,23 @@ export async function deriveResource(
 	}
 }
 
-type ResourceDerivationPayload = DirectDerivation & { resourceId: string; inputHash: string };
+type ResourceDerivationPayload = Derivation & { resourceId: string; inputHash: string };
 
-/** A derivation the sweep took over: the attempt that wrote its original failed it or never settled it. */
+/** Attempt `attempt` of a derivation of the text `inputHash` names; its number makes its name new. */
+export function derivationInstance(resourceId: string, inputHash: string, derivation: Derivation, attempt: number) {
+	const { kind, lang } = derivation;
+	return {
+		id: `rd-v2-${kind}${lang ? `-${lang}` : ''}-${resourceId}-${inputHash.slice(0, 16)}-${attempt}`,
+		params: { resourceId, inputHash, ...derivation } satisfies ResourceDerivationPayload,
+	};
+}
+
+/** One attempt at a derivation: a translation, or a card or entities the attempt that wrote the original failed or never settled. */
 export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, ResourceDerivationPayload> {
 	async run(event: WorkflowEvent<ResourceDerivationPayload>, step: WorkflowStep) {
 		const { resourceId, inputHash, ...derivation } = event.payload;
+		if (derivation.kind === 'translation')
+			return { status: (await translateResource(this.env, step, resourceId, inputHash, derivation.lang)) ? 'written' : 'unchanged' };
 		// A failed load counts as an attempt too: the next attempt has a new instance id, and this one would never rerun.
 		const source = await step
 			.do('load-derivation-source-v2', STORAGE_STEP, () => withCoreDb(this.env, (db) => loadDerivationSource(db, resourceId, inputHash)))
@@ -100,34 +112,17 @@ export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, Reso
 // Sized to regenerate every titled Resource's summaries within a day of a summary prompt change.
 const DERIVATION_SWEEP_BATCH = 300;
 
-/**
- * Starts each derivation whose attempt failed or never settled; its lease keeps the next sweep from starting it again.
- * Each attempt's number names its instance, so no two attempts share one.
- */
+/** Starts each derivation whose attempt failed or never settled; its lease keeps the next sweep from starting it again. */
 export async function enqueueDueDerivations(db: NodePgDatabase): Promise<void> {
 	const due = await claimDueDerivations(db, DERIVATION_SWEEP_BATCH);
 	if (!due.length) return;
-	const translations = due.flatMap((derivation) => (derivation.kind === 'translation' ? [derivation] : []));
-	const instances = due
-		.filter(({ kind }) => kind !== 'translation')
-		.map(({ resourceId, kind, lang, inputHash, attempts }) => ({
-			id: `rd-v2-${kind}${lang ? `-${lang}` : ''}-${resourceId}-${inputHash.slice(0, 16)}-${attempts}`,
-			params: { resourceId, inputHash, ...({ kind, lang } as DirectDerivation) },
-		}));
-	const started = await Promise.allSettled([
-		createInstances(coreExports.ResourceDerivationWorkflow, instances),
-		createInstances(
-			coreExports.ResourceTranslationV2Workflow,
-			translations.map(({ resourceId, inputHash, lang, attempts }) => translationInstance(resourceId, inputHash, lang, attempts)),
+	await createInstances(
+		coreExports.ResourceDerivationWorkflow,
+		due.map(({ resourceId, inputHash, attempts, ...derivation }) =>
+			derivationInstance(resourceId, inputHash, derivation as Derivation, attempts),
 		),
-	]);
-	console.info({
-		tag: 'DERIVATION',
-		msg: 'Due derivation sweep',
-		started: instances.length,
-		translations: translations.length,
-		failed: started.filter(({ status }) => status === 'rejected').length,
-	});
+	);
+	console.info({ tag: 'DERIVATION', msg: 'Due derivation sweep', started: due.length });
 }
 
 // The summary

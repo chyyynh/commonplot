@@ -106,14 +106,10 @@ export const coreWorker = defineWorker(({ mode }) => ({
 		ResourceProcessingV2Workflow: exports.workflow({
 			name: named(mode, 'newsence-resource-processing-v2'),
 		}),
-		/** A summary or entity extraction the import that wrote its original failed or never settled. */
+		/** One attempt at a derivation: a content translation, or a card or entities the write that needed it left undone. */
 		ResourceDerivationWorkflow: exports.workflow({
 			name: named(mode, 'newsence-resource-derivation'),
 			defaultRetention: { successRetention: '1 day', errorRetention: '7 days' },
-		}),
-		ResourceTranslationV2Workflow: exports.workflow({
-			name: named(mode, 'newsence-resource-translation-v2'),
-			defaultRetention: { successRetention: '7 days', errorRetention: '7 days' },
 		}),
 		/** Writes every corpus Resource's vectors, a page per step. */
 		CorpusVectorsBackfillWorkflow: exports.workflow({

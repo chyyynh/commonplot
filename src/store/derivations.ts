@@ -1,6 +1,5 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { z } from 'zod';
 import {
 	AUTOMATIC_TRANSLATION_LANGS,
 	CONTENT_TRANSLATION_LANGS,
@@ -280,8 +279,6 @@ export async function listEntityCandidates(
 }
 
 // Translations: which Resources' content translates, and into what
-
-export const TextHashSchema = z.hash('md5').lowercase();
 
 export type ResourceTranslationCandidate = Readonly<{
 	fileType: string | null;

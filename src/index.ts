@@ -16,7 +16,6 @@ import { admitRequests, reconcileRequests } from './workflows/requests';
 import { requestContentTranslation } from './workflows/translation';
 
 export { ZoteroSdt } from './services/zotero-sdt-service';
-export { ResourceTranslationV2Workflow } from './workflows/translation';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
 export { ResourceProcessingV2Workflow } from './workflows/processing';
 export { ResourceDerivationWorkflow } from './workflows/derivation';
