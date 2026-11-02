@@ -182,7 +182,12 @@ async function stageUrlAcquisition(
  * wherever it disagreed with the stored language, and its unsure answers split a language with no prose. What a source
  * declares is not asked: X tags Chinese posts `ja`, and pages often keep a template's `en`.
  */
-async function stageLanguage(env: CoreEnv, step: WorkflowStep, resource: AcquiredResource, processingId: string): Promise<string> {
+export async function stageLanguage(
+	env: CoreEnv,
+	step: WorkflowStep,
+	resource: Readonly<{ title: string | null; content: string }>,
+	processingId: string,
+): Promise<string> {
 	const text = `${resource.title ?? ''}\n\n${resource.content}`.trim();
 	if (!/\p{L}/u.test(text)) return 'zxx';
 	const answer = await stepJson(step, 'identify-language-v1', IDENTIFY_STEP, async () => {
@@ -233,6 +238,7 @@ export async function stageQuality(
 		});
 }
 
+/** The acquired Resource, normalized; its language is identified apart, so its images can be hosted meanwhile. */
 export async function stageResourceAcquisition(env: CoreEnv, step: WorkflowStep, input: AcquisitionInput, processingId: string) {
 	const resource =
 		input.kind === 'url'
@@ -248,6 +254,5 @@ export async function stageResourceAcquisition(env: CoreEnv, step: WorkflowStep,
 					}),
 					processingId,
 				);
-	const originalLang = await stageLanguage(env, step, resource, processingId);
-	return normalizeAcquiredResource(resource, originalLang, input.kind === 'url' ? input.sourceHints : undefined);
+	return normalizeAcquiredResource(resource, input.kind === 'url' ? input.sourceHints : undefined);
 }

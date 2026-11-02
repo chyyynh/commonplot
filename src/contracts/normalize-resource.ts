@@ -21,7 +21,7 @@ function withoutDuplicateResourceTitle(markdown: string, title: string): string 
  * The one normalization every adapter output passes through, before any paid enrichment: trims text, fills source
  * hints, resolves date, URLs, and checks the identity invariants the database also enforces.
  */
-export function normalizeAcquiredResource(resource: AcquiredResource, originalLang: string, hints?: SourceHints) {
+export function normalizeAcquiredResource(resource: AcquiredResource, hints?: SourceHints) {
 	const title = resource.title?.trim() || null;
 	const summary = resource.summary?.trim() || hints?.summary?.trim() || null;
 	if (RESOURCE_KINDS[resource.kind].titled ? !title : title !== null || summary !== null) {
@@ -66,7 +66,6 @@ export function normalizeAcquiredResource(resource: AcquiredResource, originalLa
 		resourceIdentifiers: identifiers,
 		creators: ResourceCreatorsSchema.parse(resource.creators),
 		kindMetadata,
-		originalLang,
 		publishedDate: publishedDate && publishedDate.slice(0, 10) > today ? new Date(today).toISOString() : publishedDate,
 		url: resolvedUrl?.url ?? null,
 		normalizedUrl: resolvedUrl?.normalizedUrl ?? null,
@@ -74,4 +73,5 @@ export function normalizeAcquiredResource(resource: AcquiredResource, originalLa
 	};
 }
 
-export type NormalizedResource = ReturnType<typeof normalizeAcquiredResource>;
+/** A normalized Resource with the language its original is written in. */
+export type NormalizedResource = ReturnType<typeof normalizeAcquiredResource> & Readonly<{ originalLang: string }>;

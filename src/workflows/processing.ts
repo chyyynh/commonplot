@@ -1,6 +1,6 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import { sql } from 'drizzle-orm';
-import { stageQuality, stageResourceAcquisition } from '../adapters/acquire';
+import { stageLanguage, stageQuality, stageResourceAcquisition } from '../adapters/acquire';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
@@ -136,8 +136,15 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			}
 		}
 		// An uploaded PDF identified as a paper publishes that paper, read from the upload.
-		const resource = await stageResourceAcquisition(this.env, step, input, instanceId);
-		// Only a monitor's entry is judged: whoever else asked chose it already.
+		const acquired = await stageResourceAcquisition(this.env, step, input, instanceId);
+		const imageSources = resourceImageSources([acquired]);
+		// A monitor's entry is judged before its images are hosted, so a rejected one stores none. Whoever else asked chose it
+		// already: its images are hosted while its language is identified.
+		const [originalLang, earlyImages] = await Promise.all([
+			stageLanguage(this.env, step, acquired, instanceId),
+			target.requester === 'monitor' ? null : stageResourceImages(this.env, step, instanceId, imageSources),
+		]);
+		const resource = { ...acquired, originalLang };
 		const quality = target.requester === 'monitor' ? await stageQuality(this.env, step, resource, instanceId) : null;
 		Object.assign(run, {
 			resourceKind: resource.kind,
@@ -191,7 +198,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			target_kind: target.kind,
 		});
 		const hosted = {
-			...withHostedImages(resource, await stageResourceImages(this.env, step, instanceId, resourceImageSources([resource]))),
+			...withHostedImages(resource, earlyImages ?? (await stageResourceImages(this.env, step, instanceId, imageSources))),
 			qualityScore: quality,
 		};
 		const persistence = await step.do('persist-resolved-resource-scope-v9', STORAGE_STEP, async () =>
