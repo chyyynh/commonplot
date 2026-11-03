@@ -8,7 +8,7 @@ import { toText } from 'hast-util-to-text';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
-import { normalizedExternalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
+import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { cleanText, htmlToMdast, stringifyMarkdown } from '../contracts/markdown';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -92,7 +92,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 				!/dark/.test(candidate.getAttribute('media') ?? '') &&
 				(candidate.getAttribute('src') || candidate.getAttribute('data-src')),
 		);
-		const src = URL.parse(normalizedExternalMediaUrl(source?.getAttribute('src') || source?.getAttribute('data-src'), url) ?? '');
+		const src = externalMediaUrl(source?.getAttribute('src') || source?.getAttribute('data-src'), url);
 		if (!src || !LOOP_VIDEO_PATH.test(src.pathname)) continue;
 		src.hash = '';
 		const image = document.createElement('img', {});

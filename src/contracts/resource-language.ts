@@ -1,4 +1,4 @@
-import { LANGUAGES, type SummaryLang } from './languages';
+import { LANGUAGES, SUMMARY_LANGS, type SummaryLang } from './languages';
 
 /**
  * What Jev may answer an original's language is: every summary language, so a summary is never rewritten in its own
@@ -17,19 +17,36 @@ export const DETECTED_LANGUAGES = {
 const scriptClass = (scripts: readonly string[]) => scripts.map((script) => `\\p{Script_Extensions=${script}}`).join('');
 
 /**
+ * Each summary language's patterns, built once: a word foreign to it, a letter of its own scripts, and its marks.
+ * The global ones are used only with `match`, which never keeps lastIndex across calls.
+ */
+const SCRIPT_PATTERNS = Object.fromEntries(
+	SUMMARY_LANGS.map((lang) => {
+		const language = LANGUAGES[lang];
+		return [
+			lang,
+			{
+				foreign: new RegExp(`[^${scriptClass([...language.scripts, 'Latin', 'Greek'])}\\P{L}]+`, 'gu'),
+				own: new RegExp(`[${scriptClass(language.scripts)}]`, 'gu'),
+				marks: 'marks' in language ? new RegExp(`[${scriptClass(language.marks)}]`, 'u') : null,
+			},
+		];
+	}),
+) as Record<SummaryLang, { foreign: RegExp; own: RegExp; marks: RegExp | null }>;
+
+/**
  * The words of a text in a script foreign to `lang`: neither its own scripts nor Latin or Greek, which spell names
  * anywhere. Each is one the model left untranslated (a Korean company name in a Chinese summary).
  */
 export function foreignWords(text: string, lang: SummaryLang): string[] {
-	const allowed = scriptClass([...LANGUAGES[lang].scripts, 'Latin', 'Greek']);
-	return [...new Set(text.match(new RegExp(`[^${allowed}\\P{L}]+`, 'gu')))];
+	return [...new Set(text.match(SCRIPT_PATTERNS[lang].foreign))];
 }
 
 /** A text's letters against `lang`: those in its own scripts, and whether any word is foreign to it. */
 function scriptCounts(text: string, lang: SummaryLang) {
 	const { scripts } = LANGUAGES[lang];
 	const letters = text.match(/\p{L}/gu)?.length ?? 0;
-	const own = text.match(new RegExp(`[${scriptClass(scripts)}]`, 'gu'))?.length ?? 0;
+	const own = text.match(SCRIPT_PATTERNS[lang].own)?.length ?? 0;
 	// A model that breaks off mid-reply sometimes spells the rest as `\uXXXX` escapes.
 	const foreign = foreignWords(text, lang).length > 0 || /\\u[\da-f]{4}/iu.test(text);
 	return { letters, own, latinScript: (scripts as readonly string[]).includes('Latin'), foreign };
@@ -42,8 +59,8 @@ function scriptCounts(text: string, lang: SummaryLang) {
 export function isWrittenIn(text: string, lang: SummaryLang): boolean {
 	const { letters, own, latinScript, foreign } = scriptCounts(text, lang);
 	if (!letters || foreign) return false;
-	const language = LANGUAGES[lang];
-	if ('marks' in language && !new RegExp(`[${scriptClass(language.marks)}]`, 'u').test(text)) return false;
+	const { marks } = SCRIPT_PATTERNS[lang];
+	if (marks && !marks.test(text)) return false;
 	if (latinScript) return own > 0;
 	// Latin names count as words, so prose naming products in English still reads as written in `lang`.
 	const nameWords = text.match(/[\p{Script=Latin}\p{Script=Greek}]+/gu)?.length ?? 0;

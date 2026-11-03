@@ -17,11 +17,16 @@ export type HostedResourceImage = Readonly<{
 	width: number | null;
 }>;
 
-export function normalizedExternalMediaUrl(rawUrl: string | null | undefined, baseUrl?: string): string | null {
+/** An external media URL parsed once and moved to https, or null when it is not a public http(s) URL. */
+export function externalMediaUrl(rawUrl: string | null | undefined, baseUrl?: string): URL | null {
 	const url = rawUrl?.trim() ? URL.parse(rawUrl, baseUrl) : null;
 	if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) return null;
 	url.protocol = 'https:';
-	return url.toString();
+	return url;
+}
+
+export function normalizedExternalMediaUrl(rawUrl: string | null | undefined, baseUrl?: string): string | null {
+	return externalMediaUrl(rawUrl, baseUrl)?.toString() ?? null;
 }
 
 function positiveInteger(value: string | null): number | null {
@@ -31,10 +36,9 @@ function positiveInteger(value: string | null): number | null {
 }
 
 export function normalizedResourceImageUrl(rawUrl: string | null | undefined, baseUrl?: string): string | null {
-	const normalized = normalizedExternalMediaUrl(rawUrl, baseUrl);
-	if (!normalized) return null;
-
-	const url = new URL(normalized);
+	const url = externalMediaUrl(rawUrl, baseUrl);
+	if (!url) return null;
+	const normalized = url.toString();
 	if (!WORDPRESS_UPLOAD_PATH.test(url.pathname)) return normalized;
 	const width = positiveInteger(url.searchParams.get('w'));
 	const resizeWidth = positiveInteger(url.searchParams.get('resize')?.split(',')[0] ?? null);

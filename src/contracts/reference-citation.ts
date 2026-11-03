@@ -24,6 +24,19 @@ const SURNAME_FIRST_LIST = new RegExp(
 	'u',
 );
 const SURNAME_FIRST_START = new RegExp(String.raw`^${SURNAME}(?:,\s*|\s+)${INITIALS}`, 'u');
+const SURNAME_START = new RegExp(`^${SURNAME}`, 'u');
+const WHOLE_PARTICLE = new RegExp(`^${PARTICLE}$`, 'u');
+const WHOLE_YEAR = new RegExp(`^${YEAR}$`, 'u');
+const TRAILING_DATE = new RegExp(String.raw`,\s*(?:\p{Lu}\p{Ll}+\.?\s+\d{1,2},\s*)?${YEAR}[a-z]?$`, 'u');
+// Global patterns only for matchAll and replace, which never keep lastIndex across calls.
+const PARENTHESIZED_YEAR = new RegExp(String.raw`\((?:[^()]*\s)?(${YEAR})[a-z]?\)`, 'gu');
+const STANDALONE_YEAR = new RegExp(String.raw`(?<![\d.:/\-–])(${YEAR})[a-z]?(?![\d\-–]|\.\d)`, 'gu');
+const AUTHOR_FILLER = new RegExp(String.raw`\b(?:and|et al\.?|${PARTICLE})(?=\s|$)`, 'gu');
+/** `Authors. 2024. Title` (ACM) or `Authors (2024). Title` (APA, Sage). */
+const LEADING_YEAR = new RegExp(
+	String.raw`^(.{2,600}?)(?:\.\s*|\s+|,\s*)[(\[]?(${YEAR}[a-z]?|in press|n\.\s?d\.)[)\]]?[.,]?\s*(?=\S)`,
+	'iu',
+);
 const PSEUDO_AUTHORS = new Set(['online', 'anonymous', 'n.d', 'unknown', 'website', 'web']);
 const ORGANIZATION =
 	/\b(?:Corporation|Corp|Inc|Ltd|LLC|Team|Collaboration|Research|Institute|University|Foundation|Labs?|Group|Committee|Association|Organi[sz]ation|Council|Project|Systems|Agency|Department|Office|Commission|Consortium|Society|Network)\b/u;
@@ -67,7 +80,7 @@ function authorSummary(
 		.replace(/[,;:]$/u, '')
 		.replace(/(\p{Lu}\.[^]*\s\p{Lu})$/u, '$1.');
 	if (surnameFirst) {
-		const surname = new RegExp(`^${SURNAME}`, 'u').exec(body)?.[0] ?? null;
+		const surname = SURNAME_START.exec(body)?.[0] ?? null;
 		const rest = surname ? body.slice(surname.length) : '';
 		return { authors: printed, leadAuthor: surname, hasCoauthors: hasEtAl || /&|\band\b|;|,\s*\p{Lu}\p{Ll}/u.test(rest) };
 	}
@@ -81,7 +94,7 @@ function authorSummary(
 		return { authors: printed, leadAuthor: first, hasCoauthors };
 	const tokens = first.split(/\s+/u);
 	let start = tokens.length - 1;
-	while (start > 0 && new RegExp(`^${PARTICLE}$`, 'u').test(tokens[start - 1]!)) start -= 1;
+	while (start > 0 && WHOLE_PARTICLE.test(tokens[start - 1]!)) start -= 1;
 	const surname = tokens.slice(start).join(' ');
 	return { authors: printed, leadAuthor: /\p{L}{2}/u.test(surname) ? surname : null, hasCoauthors };
 }
@@ -89,7 +102,7 @@ function authorSummary(
 function normalizeVenue(value: string): string | null {
 	const venue = trimPunctuation(value);
 	if (/\barxiv\b/iu.test(venue)) return 'arXiv';
-	if (venue.length < 2 || venue.length > 160 || /^(?:online|url)\b/iu.test(venue) || new RegExp(`^${YEAR}$`, 'u').test(venue)) return null;
+	if (venue.length < 2 || venue.length > 160 || /^(?:online|url)\b/iu.test(venue) || WHOLE_YEAR.test(venue)) return null;
 	return venue;
 }
 
@@ -97,12 +110,7 @@ function titleAndVenue(rest: string): Pick<ReferenceCitation, 'title' | 'venue'>
 	const body = cleanText(rest.split(LOCATOR_CUT)[0] ?? '');
 	const quoted = /^["“]([^"”]{3,})["”],?\s*/u.exec(body);
 	const end = quoted ? quoted[0].length - 1 : sentenceEnd(body);
-	const title = trimPunctuation(
-		(quoted ? quoted[1]! : end < 0 ? body : body.slice(0, end)).replace(
-			new RegExp(String.raw`,\s*(?:\p{Lu}\p{Ll}+\.?\s+\d{1,2},\s*)?${YEAR}[a-z]?$`, 'u'),
-			'',
-		),
-	);
+	const title = trimPunctuation((quoted ? quoted[1]! : end < 0 ? body : body.slice(0, end)).replace(TRAILING_DATE, ''));
 	const venue =
 		end < 0
 			? null
@@ -122,14 +130,12 @@ function citationYear(text: string): number | null {
 	const body = text
 		.replace(/\b(?:Accessed|Retrieved)\b[^.]*(?:\.|$)/giu, ' ')
 		.replace(/\b(?:https?\s*:\s*\/\/|doi\s*:\s*|arXiv\s*:\s*)\S+/giu, ' ');
-	const parenthesized = new RegExp(String.raw`\((?:[^()]*\s)?(${YEAR})[a-z]?\)`, 'gu');
-	const standalone = new RegExp(String.raw`(?<![\d.:/\-–])(${YEAR})[a-z]?(?![\d\-–]|\.\d)`, 'gu');
-	return parseYear([...body.matchAll(parenthesized)].at(-1)?.[1] ?? [...body.matchAll(standalone)].at(-1)?.[1]);
+	return parseYear([...body.matchAll(PARENTHESIZED_YEAR)].at(-1)?.[1] ?? [...body.matchAll(STANDALONE_YEAR)].at(-1)?.[1]);
 }
 
 /** Author lists have no digits, no sentence break and no run of lowercase words, unlike a title ending in `, 2025.` */
 function looksLikeAuthorList(value: string): boolean {
-	const words = value.replace(new RegExp(String.raw`\b(?:and|et al\.?|${PARTICLE})(?=\s|$)`, 'gu'), ' ');
+	const words = value.replace(AUTHOR_FILLER, ' ');
 	return !/\d/u.test(value) && sentenceEnd(words) < 0 && !/(?:^|\s)\p{Ll}{2,}\s+\p{Ll}{2,}/u.test(words);
 }
 
@@ -169,11 +175,8 @@ function parsePrintedCitation(value: string): ReferenceCitation {
 			venue: venue && !/^(?:\p{Lu}\p{Ll}+\.?\s+)?\d/u.test(venue) ? venue : null,
 		};
 	}
-	// Year right after the author list: `Authors. 2024. Title` (ACM) or `Authors (2024). Title` (APA, Sage).
-	const leadingYear = new RegExp(
-		String.raw`^(.{2,600}?)(?:\.\s*|\s+|,\s*)[(\[]?(${YEAR}[a-z]?|in press|n\.\s?d\.)[)\]]?[.,]?\s*(?=\S)`,
-		'iu',
-	).exec(text);
+	// Year right after the author list.
+	const leadingYear = LEADING_YEAR.exec(text);
 	if (leadingYear && looksLikeAuthorList(leadingYear[1]!)) {
 		return {
 			...authorSummary(leadingYear[1]!),
