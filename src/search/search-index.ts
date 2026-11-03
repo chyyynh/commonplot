@@ -30,7 +30,7 @@ export const SEARCHABLE_RESOURCE_SQL = sql`(
 	${kindWhere(sql`r.kind`, 'searchable')}
 	AND (r.kind <> 'file' OR r.file_type = 'application/pdf')
 	AND (${kindWhere(sql`r.kind`, 'titled', false)} OR BTRIM(COALESCE(r.title, '')) <> '')
-	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = r.id AND BTRIM(body.markdown) <> '')
+	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = r.id AND body.has_text)
 )`;
 
 type SearchableResourceKind = z.infer<typeof SearchableResourceKindSchema>;
@@ -82,7 +82,7 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 		             'lang', translation.lang,
 		             'title', translation.title,
 		             'summary', (
-		               SELECT derivation.output->>'summary' FROM resource_derivations derivation
+		               SELECT derivation.summary FROM resource_derivations derivation
 		               WHERE derivation.resource_id = r.id AND derivation.kind = 'summary'
 		                 AND derivation.lang = translation.lang AND derivation.status = 'done'
 		             ),
@@ -96,7 +96,7 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 		           FROM resource_content body WHERE body.resource_id = r.id
 		           UNION ALL
 		           -- Each other summary language's card: its title, or the original's where the card keeps that.
-		           SELECT card.lang, COALESCE(NULLIF(BTRIM(card.output->>'title'), ''), r.title), NULL
+		           SELECT card.lang, COALESCE(NULLIF(BTRIM(card.title), ''), r.title), NULL
 		           FROM resource_derivations card
 		           WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'
 		             AND card.lang <> r.original_lang AND ${inArray(sql`card.lang`, SUMMARY_LANGS)}

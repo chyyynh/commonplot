@@ -104,7 +104,7 @@ async function lockResourceIfAny(db: NodePgDatabase, resourceId: string): Promis
 		       resource.original_lang AS "originalLang", resource.file_type AS "fileType", resource.resource_platform AS "resourcePlatform",
 		       resource.subject_resource_id::text AS "subjectResourceId",
 		       ${READABLE_ORIGINAL_SQL} AS "hasOriginal",
-		       COALESCE((SELECT CHAR_LENGTH(body.markdown) FROM resource_content body WHERE body.resource_id = resource.id), 0)
+		       COALESCE((SELECT body.characters FROM resource_content body WHERE body.resource_id = resource.id), 0)
 		         AS "originalChars",
 		       resource.committed_seq AS "committedSeq",
 		       resource.text_hash AS "textHash"
