@@ -431,7 +431,7 @@ export async function loadTranslationCandidate(
 	const result = await db.execute<StoredTranslationCandidate>(sql`
 		SELECT ${CANDIDATE_COLUMNS},
 		       BTRIM(COALESCE(original.markdown, '')) <> '' AS "hasContent",
-		       COALESCE(translation.status = 'done' AND translation.output->>'content' IS NOT NULL, false) AS "hasTranslatedContent",
+		       COALESCE(translation.status = 'done' AND translation.output IS NOT NULL, false) AS "hasTranslatedContent",
 		       COALESCE(translation.status = 'done' AND translation.input_hash = resource.text_hash, false) AS settled,
 		       ${(AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang) ? AUTOMATIC_CONTENT_TRANSLATION_SQL : sql`false`} AS automatic,
 		       COALESCE(translation.input_hash = resource.text_hash, false) AS translated
