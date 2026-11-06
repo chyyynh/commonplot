@@ -1,7 +1,7 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
-import type { AcquiredResource, ReadDocument } from '../contracts/acquired-resource';
+import type { AcquiredResource, PaperContentSource, ReadDocument } from '../contracts/acquired-resource';
 import {
 	canonicalPaperUrl,
 	isPaperIdentifierScheme,
@@ -15,6 +15,7 @@ import {
 	type PaperIdentifier,
 } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
+import { PDF_MIME } from '../contracts/storage-keys';
 import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from '../services/crossref';
 import { errorMessage, fetchOk, readBoundedResponseText } from '../services/response';
 import { stepJson } from '../services/workflow-step';
@@ -39,6 +40,7 @@ const OpenAlexLocationSchema = z.object({
 const OpenAlexWorkSchema = z.object({
 	id: z.string(),
 	doi: z.string().nullish(),
+	type: z.string().nullish(),
 	title: z.string().nullish(),
 	publication_year: z.int().nullish(),
 	publication_date: z.string().nullish(),
@@ -116,6 +118,7 @@ function normalizeOpenAlexWork(work: OpenAlexWork, inputIdentifiers: readonly Pa
 	return {
 		contentPdfUrl,
 		identifiers,
+		preprint: work.type === 'preprint',
 		metadata: {
 			title: work.title ?? undefined,
 			authors: work.authorships?.map(({ author }) => author.display_name?.trim()).filter((name): name is string => !!name) ?? [],
@@ -230,7 +233,8 @@ async function stageArxivFullText(step: WorkflowStep, arxivId: string, processin
  * A paper reads as its full text, else its abstract; null when it has neither. Full text is, best source first, the PDF it
  * was identified from (`pdf`), arXiv's HTML, a licensed PDF, then the web page it was identified from (`page`), which may
  * be a mirror or a preview; arXiv's is fetched alongside OpenAlex when the identifiers already name it. Without an OpenAlex record, the work its PDF was identified as describes it. The paper
- * lives at its canonical identifier URL, not at the source it was read from.
+ * lives at its canonical identifier URL, not at the source it was read from: a published paper at its DOI, and a preprint
+ * on arXiv at arXiv, whatever DOIs its copies on other servers carry. A DOI link names no publisher, so its venue does.
  */
 export async function stagePaper(
 	env: CoreEnv,
@@ -254,7 +258,7 @@ export async function stagePaper(
 	const resourceIdentifiers = work?.identifiers ?? identifiers;
 	const identity = paperIdentityFromIdentifiers(resourceIdentifiers);
 	if (!identity) throw new TypeError('A paper requires a DOI, arXiv, or OpenAlex identifier');
-	const url = canonicalPaperUrl(identity);
+	const url = canonicalPaperUrl(work?.preprint && identity.arxivId ? { arxivId: identity.arxivId } : identity);
 	const resolvedArxivId = identity.arxivId && identity.arxivId !== knownArxivId ? identity.arxivId : undefined;
 	const fullText: FullText | null =
 		input.pdf ??
@@ -265,6 +269,15 @@ export async function stagePaper(
 			: null) ??
 		input.page ??
 		null;
+	const contentSource: PaperContentSource = !fullText
+		? 'abstract'
+		: fullText === input.pdf
+			? 'pdf'
+			: fullText === input.page
+				? 'page'
+				: fullText.fileType === PDF_MIME
+					? 'openalex_pdf'
+					: 'arxiv_html';
 	const { candidate } = input;
 	const { abstract, authors, publicationDate, title, ...kindMetadata } = work?.metadata ?? {
 		title: candidate?.title,
@@ -277,12 +290,14 @@ export async function stagePaper(
 	const content = fullText?.content ?? abstract?.trim();
 	if (!content) return null;
 	const publishedDate = publicationDate ? new Date(`${publicationDate}T00:00:00.000Z`) : null;
+	const host = new URL(url).hostname;
 	return {
 		kind: 'paper',
 		resourcePlatform: null,
 		resourceIdentifiers,
 		url,
-		source: new URL(url).hostname,
+		source: (host === 'doi.org' && kindMetadata.venue) || host,
+		contentSource,
 		fileType: fullText?.fileType ?? null,
 		...(fullText?.pdfHash ? { pdfHash: fullText.pdfHash } : {}),
 		title: title?.trim() || fullText?.title || null,

@@ -33,7 +33,14 @@ type ResourceProcessingOutput =
 	| { outcome: 'rejected'; quality: number };
 
 /** What a run's `ingest_run` log line reports beside its step timings; the weekly ingest review reads these lines. */
-type IngestRun = { resourceKind?: string; resourcePlatform?: string | null; chars?: number; quality?: number | null; writtenAt?: number };
+type IngestRun = {
+	resourceKind?: string;
+	resourcePlatform?: string | null;
+	contentSource?: string;
+	chars?: number;
+	quality?: number | null;
+	writtenAt?: number;
+};
 
 /**
  * Where this run executed and how far that is from the database: the colo Cloudflare reports for an outbound request,
@@ -75,6 +82,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					outcome,
 					resource_kind: run.resourceKind ?? null,
 					resource_platform: run.resourcePlatform ?? null,
+					content_source: run.contentSource ?? null,
 					chars: run.chars ?? null,
 					quality: run.quality ?? null,
 					// From the Workflow's creation, so queueing counts: when the import could first show as ready.
@@ -149,6 +157,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		Object.assign(run, {
 			resourceKind: resource.kind,
 			resourcePlatform: resource.resourcePlatform,
+			contentSource: resource.contentSource,
 			chars: resource.content.length,
 			quality,
 		});
