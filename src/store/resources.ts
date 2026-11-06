@@ -562,4 +562,13 @@ async function writeResourceKeys(
 		FROM jsonb_to_recordset(${JSON.stringify(keys)}::jsonb) AS incoming(scheme text, value text, preferred boolean)
 		ON CONFLICT (scheme, value) DO UPDATE SET preferred = EXCLUDED.preferred WHERE stored.resource_id = EXCLUDED.resource_id
 	`);
+	if (!identifiers.length) return;
+	const { rows: held } = await db.execute<{ scheme: string; value: string; holder: string }>(sql`
+		SELECT stored.scheme, stored.value, stored.resource_id::text AS holder
+		FROM resource_keys stored
+		JOIN jsonb_to_recordset(${JSON.stringify(identifiers)}::jsonb) AS incoming(scheme text, value text) USING (scheme, value)
+		WHERE stored.resource_id <> ${resourceId}::uuid
+	`);
+	for (const { scheme, value, holder } of held)
+		console.warn({ tag: 'PERSIST', event: 'resource_duplicate', resource_id: resourceId, holder, scheme, value });
 }

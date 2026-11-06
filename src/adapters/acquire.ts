@@ -16,7 +16,7 @@ import { stepJson } from '../services/workflow-step';
 import { stagePdfDocument } from '../services/zotero-sdt-service.ts';
 import { stageHackerNewsAcquisition } from './hackernews';
 import { stageLessWrongAcquisition } from './lesswrong';
-import { stagePaper, stageWorkCandidates } from './paper';
+import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
 import { stageTwitterAcquisition } from './twitter';
 import { stageWebAcquisition } from './web';
 import { stageYouTubeAcquisition } from './youtube';
@@ -56,18 +56,20 @@ const DOCUMENT_KINDS = {
 type Identification = { kind: AcquiredResource['kind']; work: WorkCandidate | null };
 
 /**
- * One Jev call answers what a document is and, when the PDF names works it may be, which one. A PDF that is not a paper
- * is a file; a web page an article unless it reads as a thread, another kind of page or a paper. Jev failing reads as no answer.
+ * One Jev call answers what a document is and, when the document names works it may be, which one. A PDF that is not a
+ * paper is a file; a web page an article unless it reads as a thread, another kind of page or a paper. Jev failing reads as
+ * no answer. A `printedWork` is already settled, so Jev is not asked to pick and still reads error and blocked pages.
  */
 async function stageIdentify(
 	env: CoreEnv,
 	step: WorkflowStep,
 	document: ReadDocument,
 	candidates: readonly WorkCandidate[],
+	printedWork: WorkCandidate | null,
 	processingId: string,
 ): Promise<Identification> {
 	const pdf = document.fileType === PDF_MIME;
-	const fallback: Identification = { kind: pdf ? 'file' : 'blog', work: null };
+	const fallback: Identification = printedWork ? { kind: 'paper', work: printedWork } : { kind: pdf ? 'file' : 'blog', work: null };
 	const answers = await stepJson(step, 'identify-document-v1', IDENTIFY_STEP, async () => {
 		const questions = {
 			kind: { type: 'choice' as const, instructions: 'What kind of document is this?', criteria: DOCUMENT_KINDS },
@@ -103,7 +105,9 @@ async function stageIdentify(
 	});
 	if (!answers) return fallback;
 	const [picked, workConfidence = 0] = Object.entries(answers.work).sort((a, b) => b[1] - a[1])[0] ?? [];
-	const work = picked && picked !== 'none' && workConfidence >= WORK_CONFIDENCE ? (candidates[Number(picked.slice(1))] ?? null) : null;
+	const work =
+		printedWork ??
+		(picked && picked !== 'none' && workConfidence >= WORK_CONFIDENCE ? (candidates[Number(picked.slice(1))] ?? null) : null);
 	const [answer = 'article', confidence = 0] = Object.entries(answers.kind).sort((a, b) => b[1] - a[1])[0] ?? [];
 	console.info({
 		tag: 'IDENTIFY',
@@ -114,6 +118,7 @@ async function stageIdentify(
 		work: answers.work,
 		candidates: candidates.map(({ doi }) => doi),
 		picked: work?.doi ?? null,
+		printed: printedWork !== null,
 	});
 	// An upload is its owner's file whatever it reads as.
 	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && document.url !== null) {
@@ -127,13 +132,14 @@ async function stageIdentify(
 }
 
 /**
- * A page or PDF is identified as a work when it prints one Jev confirms, and then reads as that paper. Otherwise its
- * kind is what Jev reads it as and its identity is its URL, or for an upload its bytes, which stays its owner's file.
+ * A page or PDF is identified as a work when it prints one whose record carries its title, or one Jev confirms, and then
+ * reads as that paper. Otherwise its kind is what Jev reads it as and its identity is its URL, or for an upload its bytes, which stays its owner's file.
  */
 async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDocument, processingId: string): Promise<AcquiredResource> {
 	const { printed, ...read } = document;
 	const candidates = printed ? await stageWorkCandidates(step, printed, processingId) : [];
-	const { kind, work } = await stageIdentify(env, step, document, candidates, processingId);
+	const printedWork = printed ? printedWorkMatch(printed, candidates) : null;
+	const { kind, work } = await stageIdentify(env, step, document, printedWork ? [] : candidates, printedWork, processingId);
 	if (work) {
 		const identifiers = paperIdentifiersFromIdentity({ doi: work.doi });
 		const source = read.fileType === PDF_MIME ? { pdf: read } : { page: read };

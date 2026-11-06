@@ -5,13 +5,14 @@ import type { AcquiredResource, ReadDocument } from '../contracts/acquired-resou
 import {
 	canonicalPaperUrl,
 	isPaperIdentifierScheme,
+	mergePaperIdentifiers,
 	normalizeArxivId,
+	normalizeBibliographicText,
 	normalizeDoi,
 	normalizeOpenAlexId,
-	mergePaperIdentifiers,
-	type PaperIdentifier,
 	paperIdentifiersFromIdentity,
 	paperIdentityFromIdentifiers,
+	type PaperIdentifier,
 } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
 import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from '../services/crossref';
@@ -307,8 +308,20 @@ const MAX_WORK_CANDIDATES = 6;
  * The works a PDF may be: those whose DOI or arXiv id it prints, as doi.org describes them, and Crossref's matches for the
  * title it prints. Whether it is any of them is Jev's to judge, so a cover page's proceedings DOI is only a candidate.
  */
+function printedDois(printed: NonNullable<ReadDocument['printed']>) {
+	return [printed.doi, printed.arxivId && `10.48550/arxiv.${printed.arxivId}`].filter((doi): doi is string => !!doi);
+}
+
+/** The work a document prints the identifier of, when that identifier's record carries the title it also prints. */
+export function printedWorkMatch(printed: NonNullable<ReadDocument['printed']>, candidates: readonly WorkCandidate[]) {
+	if (!printed.title) return null;
+	const dois = printedDois(printed);
+	const title = normalizeBibliographicText(printed.title);
+	return candidates.find((candidate) => dois.includes(candidate.doi) && normalizeBibliographicText(candidate.title) === title) ?? null;
+}
+
 export async function stageWorkCandidates(step: WorkflowStep, printed: NonNullable<ReadDocument['printed']>, processingId: string) {
-	const dois = [printed.doi, printed.arxivId && `10.48550/arxiv.${printed.arxivId}`].filter((doi): doi is string => !!doi);
+	const dois = printedDois(printed);
 	if (!dois.length && !printed.title) return [];
 	return stepJson(step, 'find-work-candidates-v1', PAPER_METADATA_STEP, async () => {
 		const found = await Promise.allSettled([
