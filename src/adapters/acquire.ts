@@ -136,7 +136,8 @@ async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDoc
 	const { kind, work } = await stageIdentify(env, step, document, candidates, processingId);
 	if (work) {
 		const identifiers = paperIdentifiersFromIdentity({ doi: work.doi });
-		const paper = await stagePaper(env, step, { identifiers, pdf: read, candidate: work, processingId });
+		const source = read.fileType === PDF_MIME ? { pdf: read } : { page: read };
+		const paper = await stagePaper(env, step, { identifiers, ...source, candidate: work, processingId });
 		if (paper) return paper;
 	}
 	const resourceKind = read.url === null ? 'file' : kind;

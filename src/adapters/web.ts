@@ -10,6 +10,7 @@ import type { FootnoteDefinition } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
 import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { cleanText, htmlToMdast, stringifyMarkdown } from '../contracts/markdown';
+import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { rehostInlineImages } from '../services/image-rehosting';
@@ -57,6 +58,16 @@ function htmlDocument(html: string, url: string) {
 	base.setAttribute('href', url);
 	document.head.prepend(base);
 	return document;
+}
+
+/** The work a page declares itself to be, in the `citation_*` tags publishers and preprint sites write for Google Scholar. */
+function printedWork(document: ReturnType<typeof htmlDocument>): ReadDocument['printed'] {
+	const meta = (name: string) => document.querySelector(`meta[name="${name}"]`)?.getAttribute('content')?.trim() || null;
+	const doi = normalizeDoi(meta('citation_doi'));
+	const arxivId = normalizeArxivId(meta('citation_arxiv_id'));
+	const title = meta('citation_title');
+	if (!doi && !arxivId && !title) return undefined;
+	return { ...(doi ? { doi } : {}), ...(arxivId ? { arxivId } : {}), title };
 }
 
 async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocument> {
@@ -124,6 +135,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 		for (const source of picture?.querySelectorAll('source') ?? []) source.remove();
 	}
 
+	const printed = printedWork(document);
 	// Pull quotes repeat a sentence of the body as decoration.
 	for (const quote of document.querySelectorAll('.pullquote, .pull-quote')) quote.remove();
 	const article = new Defuddle(document as unknown as ConstructorParameters<typeof Defuddle>[0], { url }).parse();
@@ -198,6 +210,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 	}
 	return {
 		url,
+		...(printed ? { printed } : {}),
 		fileType: null,
 		title,
 		content,

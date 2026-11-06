@@ -227,14 +227,20 @@ async function stageArxivFullText(step: WorkflowStep, arxivId: string, processin
 
 /**
  * A paper reads as its full text, else its abstract; null when it has neither. Full text is, best source first, the PDF it
- * was identified from (`pdf`), arXiv's HTML, then a licensed PDF; arXiv's is fetched alongside OpenAlex when the
- * identifiers already name it. Without an OpenAlex record, the work its PDF was identified as describes it. The paper
+ * was identified from (`pdf`), arXiv's HTML, a licensed PDF, then the web page it was identified from (`page`), which may
+ * be a mirror or a preview; arXiv's is fetched alongside OpenAlex when the identifiers already name it. Without an OpenAlex record, the work its PDF was identified as describes it. The paper
  * lives at its canonical identifier URL, not at the source it was read from.
  */
 export async function stagePaper(
 	env: CoreEnv,
 	step: WorkflowStep,
-	input: { identifiers: readonly ResourceIdentifier[]; pdf?: ReadDocument; candidate?: WorkCandidate; processingId: string },
+	input: {
+		identifiers: readonly ResourceIdentifier[];
+		pdf?: ReadDocument;
+		page?: ReadDocument;
+		candidate?: WorkCandidate;
+		processingId: string;
+	},
 ): Promise<(AcquiredResource & { kind: 'paper'; resourcePlatform: null }) | null> {
 	const identifiers = mergePaperIdentifiers(
 		input.identifiers.filter((identifier): identifier is PaperIdentifier => isPaperIdentifierScheme(identifier.scheme)),
@@ -255,7 +261,9 @@ export async function stagePaper(
 		(resolvedArxivId ? await stageArxivFullText(step, resolvedArxivId, input.processingId) : null) ??
 		(work?.contentPdfUrl
 			? await stagePaperPdfContent(env, step, { contentPdfUrl: work.contentPdfUrl, processingId: input.processingId })
-			: null);
+			: null) ??
+		input.page ??
+		null;
 	const { candidate } = input;
 	const { abstract, authors, publicationDate, title, ...kindMetadata } = work?.metadata ?? {
 		title: candidate?.title,

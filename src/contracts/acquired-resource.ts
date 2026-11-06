@@ -51,7 +51,7 @@ export type PlatformResource = Omit<AcquiredResource, 'resourcePlatform' | 'reso
 
 /** A web page or a PDF as read, before acquisition decides what it is and which work it is. */
 export type ReadDocument = Omit<AcquiredResource, 'kind' | 'resourcePlatform' | 'resourceIdentifiers'> & {
-	/** What a PDF prints on its first page: the DOI or arXiv id and title its work is looked up by. */
+	/** What a PDF prints on its first page, or a page in its `citation_*` tags: the DOI or arXiv id and title its work is looked up by. */
 	printed?: Pick<PaperIdentity, 'doi' | 'arxivId'> & { title: string | null };
 };
 
