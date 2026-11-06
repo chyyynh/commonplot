@@ -180,6 +180,24 @@ async function writeResourceCreators(db: NodePgDatabase, resourceId: string, cre
 	`);
 }
 
+/** The account a monitor's entries are credited to. */
+const CURATOR_USERNAME = 'curator';
+
+/**
+ * Who a new Resource is credited to, from the request that leads its write: the curator for a monitor's entry, the
+ * user who imported a link, or the carrier's adder for its subject. An upload identified as a paper credits nobody.
+ */
+function addedBySql(requestId: string) {
+	return sql`(
+		SELECT CASE
+			WHEN request.requester = 'monitor' THEN (SELECT curator.id FROM "user" curator WHERE curator.username = ${CURATOR_USERNAME})
+			WHEN request.requester = 'user' AND request.stored_object_id IS NULL THEN request.user_id
+			WHEN request.requester = 'subject' THEN (SELECT carrier.added_by_user_id FROM resources carrier WHERE carrier.id = request.parent_resource_id)
+		END
+		FROM resource_requests request WHERE request.id = ${requestId}::uuid
+	)`;
+}
+
 async function writeCanonicalResource(
 	db: NodePgDatabase,
 	resourceId: string,
@@ -188,6 +206,7 @@ async function writeCanonicalResource(
 	subjectResourceId: string | null,
 	fence: number | null,
 	privateObjectId: string | null,
+	requestId: string,
 ) {
 	const columns = sql`
 		kind, resource_platform, source_name, title, description, url, file_type, pdf_hash, original_lang, published_date,
@@ -210,8 +229,8 @@ async function writeCanonicalResource(
 		), written_resource AS (
 			${
 				!existing
-					? sql`INSERT INTO resources (id, scope, stored_object_id, ${columns})
-					      VALUES (${resourceId}::uuid, ${privateObjectId ? 'private' : 'corpus'}, ${privateObjectId}::uuid, ${values})`
+					? sql`INSERT INTO resources (id, scope, stored_object_id, added_by_user_id, ${columns})
+					      VALUES (${resourceId}::uuid, ${privateObjectId ? 'private' : 'corpus'}, ${privateObjectId}::uuid, ${addedBySql(requestId)}, ${values})`
 					: sql`UPDATE resources SET (${columns}) = (${values}), committed_seq = COALESCE(${fence}::integer, committed_seq)
 					      WHERE id = ${resourceId}::uuid`
 			}
@@ -299,7 +318,7 @@ export async function persistResolvedResource(
 		const claim = await claimRow(tx, resource, target, blobExists);
 		// A newer attempt that already committed did what these requests asked.
 		if (claim.settled) return { ...claim.settled, derivations: [], ...(await fulfillRequests(tx, requestId, claim.resourceId)) };
-		const required = await writeOriginal(tx, resource, target, claim);
+		const required = await writeOriginal(tx, resource, target, claim, requestId);
 		if (resource.hackerNewsId && target.kind !== 'upload')
 			await tx.execute(sql`
 				INSERT INTO resource_keys AS stored (resource_id, scheme, value) VALUES (${claim.resourceId}::uuid, 'hackernews', ${resource.hackerNewsId})
@@ -410,6 +429,7 @@ async function writeOriginal(
 	resource: HostedResource,
 	target: ResourcePersistenceTarget,
 	claim: RowClaim,
+	requestId: string,
 ): Promise<Derivation[] | null> {
 	const { resourceId, root, outcome, subjectCandidates } = claim;
 	if (outcome === 'written') {
@@ -423,6 +443,7 @@ async function writeOriginal(
 			subjectResourceId,
 			target.kind === 'existing' ? target.fence : null,
 			target.kind === 'upload' ? target.objectId : null,
+			requestId,
 		);
 	}
 	if (target.kind === 'existing')
