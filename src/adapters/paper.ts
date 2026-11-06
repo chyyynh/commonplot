@@ -282,7 +282,8 @@ export async function stagePaper(
 		references: fullText?.references ?? [],
 		publishedDate: publishedDate && !Number.isNaN(publishedDate.getTime()) ? publishedDate.toISOString() : null,
 		creators: authors?.length ? authors.map((literal) => ({ role: 'author', literal })) : (fullText?.creators ?? []),
-		kindMetadata,
+		// arXiv keeps every PDF it hosts, and most carry no license OpenAlex can report; this only links to it.
+		kindMetadata: identity.arxivId ? { pdfUrl: `https://arxiv.org/pdf/${identity.arxivId}`, ...kindMetadata } : kindMetadata,
 		previewImageUrl: null,
 		subjectUrl: null,
 	};

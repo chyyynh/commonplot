@@ -29,6 +29,9 @@ const REMOVED_SELECTORS = [
 	'.ltx_bibliography',
 	'.ltx_pagination',
 	'.ltx_rule',
+	// linkedom writes an empty <span> inside <svg> as self-closing, which HTML parsers read as open: the <svg> never
+	// ends, and every section after it would vanish with the figure.
+	'svg',
 	'script',
 	'style',
 	'button',
