@@ -97,6 +97,16 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return leads[0]?.workflowId ?? null;
 	}
 
+	/**
+	 * Folds one corpus Resource into another: Web moves what people did with it, then both leave or update search with
+	 * the carriers that named it. Merging the same pair again finds nothing to do.
+	 */
+	async mergeResources(fromId: string, intoId: string) {
+		const changed = await this.env.APP.mergeResources({ fromId, intoId });
+		if (changed.length) await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch(changed.map((resourceId) => ({ body: { resourceId } })));
+		return changed;
+	}
+
 	/** A reader's full translation into `lang`. The app Worker checks entitlement and bills an admitted request. */
 	requestResourceTranslation(resourceId: string, lang: string) {
 		const id = z.uuid().parse(resourceId);

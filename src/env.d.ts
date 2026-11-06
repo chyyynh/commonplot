@@ -11,6 +11,7 @@ declare global {
 	type CoreEnv = Omit<CoreBindings, 'APP' | 'CORPUS_VECTORS'> & {
 		APP: CoreBindings['APP'] &
 			Rpc.Provider<{
+				mergeResources(input: { fromId: string; intoId: string }): Promise<string[]>;
 				saveImportedResources(requestIds: string[]): Promise<void>;
 				verifyStoredBlobProcessing(objectId: string, workflowId: string): Promise<StoredPdf | null>;
 			}>;
