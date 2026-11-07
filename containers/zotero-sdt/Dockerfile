@@ -1,6 +1,8 @@
+ARG DOCUMENT_WORKER_COMMIT=a8bab24c82a41435f125a17a4865951b74518117
+
 FROM docker.io/library/node:24-bookworm-slim AS builder
 
-ARG DOCUMENT_WORKER_COMMIT=021004463ff1f2d535c59ec21b08b2855e1c672f
+ARG DOCUMENT_WORKER_COMMIT
 
 RUN apt-get update
 RUN apt-get install --yes --no-install-recommends ca-certificates git rsync
@@ -28,8 +30,10 @@ RUN node --eval "const { cpSync, mkdirSync } = require('node:fs'); const { dirna
 
 FROM docker.io/library/node:24-bookworm-slim
 
+ARG DOCUMENT_WORKER_COMMIT
+
 LABEL org.opencontainers.image.source="https://github.com/zotero/document-worker"
-LABEL org.opencontainers.image.revision="021004463ff1f2d535c59ec21b08b2855e1c672f"
+LABEL org.opencontainers.image.revision="${DOCUMENT_WORKER_COMMIT}"
 LABEL org.opencontainers.image.licenses="AGPL-3.0"
 
 ENV NODE_ENV=production
