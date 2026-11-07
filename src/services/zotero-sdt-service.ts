@@ -136,7 +136,7 @@ export async function renderPdfArea(
 	throw new Error('Zotero crop batch returned nothing');
 }
 
-/** Materialize Zotero Reading Mode source crops beside the private PDF. */
+/** Materialize Zotero Reading Mode source crops beside the stored PDF. */
 async function ensureStructuredPdfSourceCrops(
 	env: CoreEnv,
 	input: Readonly<{

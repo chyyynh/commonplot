@@ -387,8 +387,8 @@ async function claimRow(
 	}
 	const uploadId = target.kind === 'upload' ? target.objectId : target.kind === 'draft' ? target.uploadId : undefined;
 	if (uploadId) {
-		// Core's one read of Web's stored_objects: every Web path that ends ownership (file deletion, unsaving,
-		// account purge) marks the object `deleting` in the same transaction, so a ready, locked row is still owned.
+		// Core's one read of Web's stored_objects: every Web path that ends a file (a generated file's deletion, an
+		// account purge) marks the object `deleting` in the same transaction, so a ready, locked row is still there.
 		const owned = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${uploadId}::uuid AND status = 'ready' FOR UPDATE`);
 		if (!owned.rows.length) throw new NonRetryableError('Uploaded PDF ownership was deleted');
 	}

@@ -63,7 +63,7 @@ export type ReadDocument = Omit<AcquiredResource, 'kind' | 'resourcePlatform' | 
 /** Hints a source monitor or a subject carrier already resolved for a draft. */
 export type SourceHints = Readonly<{ summary?: string; publishedDate?: string }>;
 
-/** An owned PDF upload as Web describes it; its bytes live under `blobKey(contentHash)`. */
+/** A PDF upload as Web describes it; its bytes live under `blobKey(contentHash)`. */
 export type StoredPdf = Readonly<{ contentHash: string; fileName: string | null }>;
 
 /** Everything acquisition needs, resolved before any adapter runs. */

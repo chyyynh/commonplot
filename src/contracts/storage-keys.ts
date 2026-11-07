@@ -1,6 +1,6 @@
 /**
  * The R2 key layout, which Web imports too: nothing else builds a key. Bytes are stored once by content, so every
- * owner of the same bytes, and the public paper an upload became, share one object; `stored_objects` records owners.
+ * owner of the same bytes, and the paper an upload was read as, share one object; `stored_objects` records owners.
  */
 export const BLOB_KEY_PREFIX = 'blobs/';
 export const STRUCTURED_DOCUMENT_SUFFIX = '.structured-document.json';
@@ -25,7 +25,7 @@ export function structuredPdfCropKey(pdfKey: string, contentHash: string, cropId
 	return `${structuredPdfCropPrefix(pdfKey)}${contentHash}/${cropId}.png`;
 }
 
-/** Web serves a stored PDF and its crops by content hash, to its owners or, once a public paper reads it, to everyone. */
+/** Web serves a stored PDF and its crops by content hash, to everyone once a Resource reads it. */
 export function storedPdfCropUrlPrefix(contentHash: string): string {
 	return `/api/media/files/${contentHash}?crop=`;
 }
