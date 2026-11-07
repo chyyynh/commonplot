@@ -70,7 +70,7 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 		summary: null,
 		// A submitter is a byline name, not an account: few submit twice, and nobody follows one.
 		creators: submitter ? [{ role: 'submitter', literal: submitter }] : [],
-		kindMetadata: {},
+		kindMetadata: null,
 		fileType: null,
 		previewImageUrl: null,
 		subjectUrl: null,

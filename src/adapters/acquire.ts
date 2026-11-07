@@ -144,8 +144,7 @@ async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDoc
 		const paper = await stagePaper(env, step, { identifiers, ...source, candidate: work, processingId });
 		if (paper) return paper;
 	}
-	// A thread's metadata is empty; an article's and a file's is null.
-	return { ...read, kind, kindMetadata: kind === 'forum' ? {} : null, resourcePlatform: null, resourceIdentifiers: [] };
+	return { ...read, kind, kindMetadata: null, resourcePlatform: null, resourceIdentifiers: [] };
 }
 
 /** The page a paper's link opens, when it opens one; the page failing or being a redirect only means this source has nothing. */
