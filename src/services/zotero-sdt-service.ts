@@ -9,7 +9,6 @@ import { coreExports } from '../exports.ts';
 import { errorMessage, limitByteStream, readBoundedResponseText, statusError } from './response.ts';
 import { stepJson } from './workflow-step.ts';
 
-export const MAX_PDF_BYTES = 25 * 1024 * 1024;
 import {
 	normalizeStructuredPdf,
 	parseStructuredPdfDocumentJson,
@@ -18,6 +17,7 @@ import {
 	ZOTERO_SDT_ARTIFACT_VERSION,
 } from './zotero-sdt.ts';
 
+export const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4_096;
 const SOURCE_CROP_ARTIFACT_VERSION = 'commonplot-zotero-source-crop-v2';
 const ZOTERO_SDT_CONTAINER_NAME = 'structured-pdf-v1';
@@ -101,24 +101,38 @@ function cropPng(row: Record<string, unknown>): Buffer {
 	return png;
 }
 
+/** Streams one row per crop from the container; a row carries the crop's PNG or why it failed. */
+async function requestCropRows(
+	input: ReadableStream<Uint8Array>,
+	byteLength: number,
+	crops: readonly Readonly<{ id: string; pageIndex: number; rect: readonly number[] }>[],
+) {
+	const response = await coreExports.ZoteroSdt.getByName(ZOTERO_SDT_CONTAINER_NAME).request('render-areas', input, byteLength, {
+		'x-pdf-crops': JSON.stringify(crops),
+	});
+	if (!response.ok) {
+		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'Zotero source crop error');
+		throw statusError(response.status, [400, 413, 415, 422], `Zotero source crop failed with ${response.status}: ${body}`);
+	}
+	return cropResponseRows(response);
+}
+
+function cropRowPng(row: Record<string, unknown>): Buffer {
+	if (typeof row.error === 'string') {
+		const ErrorType = row.retryable === false ? NonRetryableError : Error;
+		throw new ErrorType(row.error.slice(0, MAX_ERROR_BODY_BYTES));
+	}
+	return cropPng(row);
+}
+
 /** One area of a PDF's page as a PNG, from a stream of exactly `byteLength` bytes. */
 export async function renderPdfArea(
 	input: ReadableStream<Uint8Array>,
 	byteLength: number,
 	area: Readonly<{ pageIndex: number; rect: readonly number[] }>,
 ): Promise<Buffer> {
-	const response = await coreExports.ZoteroSdt.getByName(ZOTERO_SDT_CONTAINER_NAME).request('render-areas', input, byteLength, {
-		'x-pdf-crops': JSON.stringify([{ id: 'area', ...area }]),
-	});
-	if (!response.ok) {
-		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'Zotero source crop error');
-		throw statusError(response.status, [400, 413, 415, 422], `Zotero source crop failed with ${response.status}: ${body}`);
-	}
-	for await (const value of cropResponseRows(response)) {
-		const row = value as Record<string, unknown>;
-		if (typeof row.error === 'string') throw new Error(row.error.slice(0, MAX_ERROR_BODY_BYTES));
-		return cropPng(row);
-	}
+	for await (const row of await requestCropRows(input, byteLength, [{ id: 'area', ...area }]))
+		return cropRowPng(row as Record<string, unknown>);
 	throw new Error('Zotero crop batch returned nothing');
 }
 
@@ -152,26 +166,20 @@ async function ensureStructuredPdfSourceCrops(
 		try {
 			const pdf = await env.R2.get(input.pdfStorageKey);
 			if (!pdf) throw new NonRetryableError('PDF source object is missing');
-			const response = await coreExports.ZoteroSdt.getByName(ZOTERO_SDT_CONTAINER_NAME).request('render-areas', pdf.body, pdf.size, {
-				'x-pdf-crops': JSON.stringify(batch.map(({ id, pageIndex, rect }) => ({ id, pageIndex, rect }))),
-			});
-			if (!response.ok) {
-				const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'Zotero source crop error');
-				throw statusError(response.status, [400, 413, 415, 422], `Zotero source crop failed with ${response.status}: ${body}`);
-			}
+			const rows = await requestCropRows(
+				pdf.body,
+				pdf.size,
+				batch.map(({ id, pageIndex, rect }) => ({ id, pageIndex, rect })),
+			);
 			const expected = new Set(batch.map(({ id }) => id));
-			for await (const value of cropResponseRows(response)) {
+			for await (const value of rows) {
 				if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string' || !expected.delete(value.id)) {
 					throw new Error('Zotero crop batch returned an unexpected or duplicate ID');
 				}
 				const row = value as Record<string, unknown>;
 				const id = value.id;
 				try {
-					if (typeof row.error === 'string') {
-						const ErrorType = row.retryable === false ? NonRetryableError : Error;
-						throw new ErrorType(row.error.slice(0, MAX_ERROR_BODY_BYTES));
-					}
-					await putPdfDerivative(env, input.pdfStorageKey, cropKey(id), cropPng(row), {
+					await putPdfDerivative(env, input.pdfStorageKey, cropKey(id), cropRowPng(row), {
 						customMetadata: { artifactVersion: SOURCE_CROP_ARTIFACT_VERSION },
 						httpMetadata: { contentType: 'image/png' },
 					});

@@ -7,23 +7,15 @@ const { inflateRawSync } = require('node:zlib');
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-const PORT = Number.parseInt(process.env.PORT ?? '8080', 10);
-const MAX_PDF_BYTES = Number.parseInt(process.env.MAX_PDF_BYTES ?? String(25 * 1024 * 1024), 10);
-const MAX_DOCUMENT_BYTES = Number.parseInt(process.env.MAX_DOCUMENT_BYTES ?? String(32 * 1024 * 1024), 10);
-const MAX_CROP_BYTES = Number.parseInt(process.env.MAX_CROP_BYTES ?? String(8 * 1024 * 1024), 10);
-const WORKER_REQUEST_TIMEOUT_MS = Number.parseInt(process.env.WORKER_REQUEST_TIMEOUT_MS ?? String(5 * 60 * 1000), 10);
+const PORT = 8080;
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES = 32 * 1024 * 1024;
+const MAX_CROP_BYTES = 8 * 1024 * 1024;
+const WORKER_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_PENDING_REQUESTS = 4;
 const MAX_CROPS_PER_BATCH = 8;
 const WORKER_QUEUE_TIMEOUT_MS = 30_000;
-const BUILD_DIR = resolve(process.env.DOCUMENT_WORKER_BUILD_DIR ?? '/app/document-worker');
-
-if (!Number.isInteger(WORKER_REQUEST_TIMEOUT_MS) || WORKER_REQUEST_TIMEOUT_MS < 1_000 || WORKER_REQUEST_TIMEOUT_MS > 15 * 60 * 1000) {
-	throw new Error('WORKER_REQUEST_TIMEOUT_MS must be an integer between 1000 and 900000.');
-}
-
-if (!Number.isSafeInteger(MAX_CROP_BYTES) || MAX_CROP_BYTES < 1 || MAX_CROP_BYTES > 8 * 1024 * 1024) {
-	throw new Error('MAX_CROP_BYTES must be an integer between 1 and 8388608.');
-}
+const BUILD_DIR = '/app/document-worker';
 
 class DocumentWorkerClient {
 	constructor() {
@@ -222,21 +214,8 @@ const server = createServer(async (request, response) => {
 			return response.writeHead(200, { 'content-type': 'application/vnd.commonplot.structured-document+json' }).end(json);
 		} catch (parseError) {
 			if (parseError?.statusCode === 503 || client.failure) throw parseError;
-			let totalPages = null;
-			try {
-				const inspection = await client.request('pdf.getFulltext', pdfBuffer, { maxPages: 1 });
-				if (Number.isInteger(inspection?.totalPages) && inspection.totalPages > 0) totalPages = inspection.totalPages;
-			} catch (inspectionError) {
-				console.warn({
-					error: inspectionError instanceof Error ? inspectionError.message : String(inspectionError),
-					event: 'zotero_sdt_page_count_failed',
-				});
-			}
 			console.error({ error: parseError instanceof Error ? parseError.message : String(parseError), event: 'zotero_sdt_parse_failed' });
-			return sendJson(response, 422, {
-				error: parseError instanceof Error ? parseError.message : 'Parse failed.',
-				totalPages,
-			});
+			return sendJson(response, 422, { error: parseError instanceof Error ? parseError.message : 'Parse failed.' });
 		}
 	} catch (error) {
 		console.error({ error: error instanceof Error ? error.message : String(error), event: 'zotero_sdt_request_failed' });
