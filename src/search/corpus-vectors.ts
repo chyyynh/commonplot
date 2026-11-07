@@ -2,9 +2,8 @@ import { RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { coreGatewayOptions } from '../services/ai-model';
 import type { SearchDocument } from './search-index';
 
-// Postgres is canonical; CORPUS_VECTORS is its derived index. Every searchable corpus Resource has one document
-// vector `<id>:d` (title, source, summaries) and its original text as chunk vectors `<id>:<n>`; a private one has
-// only its document vector, which every query but its owner's interests leaves out.
+// Postgres is canonical; CORPUS_VECTORS is its derived index. Every searchable Resource has one document vector
+// `<id>:d` (title, source, summaries) and its original text as chunk vectors `<id>:<n>`.
 const EMBEDDING_MODEL = '@cf/baai/bge-m3';
 const EMBEDDING_BATCH = 50;
 /** bge-m3 reads 512 tokens; a document vector's text and a chunk's stored passage stay inside that. */
@@ -108,15 +107,9 @@ function documentText(document: SearchDocument) {
 	return { text, head, titled, content };
 }
 
-/**
- * A corpus Resource's document vector and chunks, which open with the title so each knows its Resource. A private
- * Resource has only its document vector, as `role: 'private'` without its text: it shapes its owner's interests and
- * no search or recommendation reads it.
- */
+/** A Resource's document vector and chunks, which open with the title so each knows its Resource. */
 function corpusVectors(document: SearchDocument): CorpusVector[] {
 	const { text, head, titled, content } = documentText(document);
-	if (document.scope === 'private')
-		return [{ id: documentVectorId(document.id), text, metadata: { kind: document.kind, role: 'private', chunks: 0 } }];
 	const metadata = {
 		kind: document.kind,
 		// Unix seconds: Vectorize filters ranges on numbers only.
@@ -228,7 +221,7 @@ export async function queryCorpusVectors(
 	filters: { kinds?: readonly string[]; publishedAfter?: Date },
 ): Promise<CorpusHit[]> {
 	const [vector] = await embedTexts(env, [query], 'corpus-search');
-	const filter: VectorizeVectorMetadataFilter = { role: { $ne: 'private' } };
+	const filter: VectorizeVectorMetadataFilter = {};
 	if (filters.kinds) filter.kind = { $in: [...filters.kinds] };
 	if (filters.publishedAfter) filter.published_at = { $gte: Math.floor(filters.publishedAfter.getTime() / 1000) };
 	const { matches } = await env.CORPUS_VECTORS.query(vector!, {

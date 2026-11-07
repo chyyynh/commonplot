@@ -10,7 +10,7 @@ import { linkedResourceUrls, resourceLinks } from '../contracts/resource-links';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey } from '../contracts/storage-keys';
 import { lockKeys } from './db';
-import { type Derivation, replaceResourceEntities, requireDerivations, requiredTranslations } from './derivations';
+import { type Derivation, requireDerivations, requiredTranslations } from './derivations';
 import { kindWhere, READABLE_ORIGINAL_SQL } from './kind-sql';
 import { fulfillRequests } from './requests';
 
@@ -26,7 +26,7 @@ export type ResourcePersistenceTarget =
 	/** `uploadId` is the stored object of an upload that identified this draft. */
 	| Readonly<{ kind: 'draft'; uploadId?: string }>
 	| Readonly<{ kind: 'existing'; resourceId: string; fence: number; force?: boolean }>
-	/** An unidentified upload's private file, which shares its stored object's id. */
+	/** An unidentified upload's file, which shares its stored object's id. */
 	| Readonly<{ kind: 'upload'; objectId: string }>;
 
 /** A reacquired original this much shorter than the stored one is kept out unless forced (error or challenge pages). */
@@ -44,7 +44,6 @@ type StoredResource = Readonly<{
 	fileType: string | null;
 	resourcePlatform: ResourcePlatform | null;
 	originalLang: string;
-	scope: 'corpus' | 'private';
 	url: string | null;
 }>;
 
@@ -58,11 +57,10 @@ async function findResourceCandidates(
 ) {
 	if (!identities.length) return [];
 	const { rows } = await db.execute<{
-		owners: { id: string; scope: 'corpus' | 'private'; hasOriginal: boolean }[];
+		owners: { id: string; hasOriginal: boolean }[];
 	}>(sql`
 		SELECT COALESCE(jsonb_agg(jsonb_build_object(
-		  'id', resource.id, 'scope', resource.scope,
-		  'hasOriginal', ${READABLE_ORIGINAL_SQL}))
+		  'id', resource.id, 'hasOriginal', ${READABLE_ORIGINAL_SQL}))
 		  FILTER (WHERE resource.id IS NOT NULL), '[]'::jsonb) AS owners
 		FROM jsonb_array_elements(${JSON.stringify(identities.map(({ normalizedUrl, identifiers }) => ({ normalizedUrl, identifiers })))}::jsonb) WITH ORDINALITY AS input(value, ordinal)
 		LEFT JOIN LATERAL (
@@ -77,17 +75,16 @@ async function findResourceCandidates(
 	return rows.map(({ owners }) => owners);
 }
 
-/** The one corpus Resource an identity names; none when it names no corpus Resource or several. Private ones are ignored. */
-function soleCorpusOwner<T extends Readonly<{ scope: 'corpus' | 'private' }>>(candidates: readonly T[]): T | null {
-	const owners = candidates.filter(({ scope }) => scope === 'corpus');
-	return owners.length === 1 ? owners[0]! : null;
+/** The one Resource an identity names; none when it names none or several. */
+function soleOwner<T>(candidates: readonly T[]): T | null {
+	return candidates.length === 1 ? candidates[0]! : null;
 }
 
 /** Admission only reuses an unambiguous public identity with a readable original. */
 export async function findResourcesByUrls(db: NodePgDatabase, urls: readonly ResolvedResourceUrl[]) {
 	const candidates = await findResourceCandidates(db, urls);
 	return urls.map(({ url, normalizedUrl }, index) => {
-		const owner = soleCorpusOwner(candidates[index]!);
+		const owner = soleOwner(candidates[index]!);
 		return { url, normalizedUrl, resourceId: owner?.hasOriginal ? owner.id : null };
 	});
 }
@@ -100,7 +97,7 @@ async function lockResource(db: NodePgDatabase, resourceId: string): Promise<Sto
 
 async function lockResourceIfAny(db: NodePgDatabase, resourceId: string): Promise<StoredResource | null> {
 	const result = await db.execute<StoredResource>(sql`
-		SELECT resource.id::text, resource.scope, resource.kind, resource.url,
+		SELECT resource.id::text, resource.kind, resource.url,
 		       resource.original_lang AS "originalLang", resource.file_type AS "fileType", resource.resource_platform AS "resourcePlatform",
 		       resource.subject_resource_id::text AS "subjectResourceId",
 		       ${READABLE_ORIGINAL_SQL} AS "hasOriginal",
@@ -205,7 +202,7 @@ async function writeCanonicalResource(
 	existing: boolean,
 	subjectResourceId: string | null,
 	fence: number | null,
-	privateObjectId: string | null,
+	storedObjectId: string | null,
 	requestId: string,
 ) {
 	const columns = sql`
@@ -213,13 +210,19 @@ async function writeCanonicalResource(
 		og_image_url, og_image_width, og_image_height, kind_metadata, subject_resource_id, text_hash, quality_score,
 		scraped_date, updated_at
 	`;
-	// A paper's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
-	const keepsImage = existing && resource.kind === 'paper';
 	const preview = await articlePreview(db, resourceId, resource);
+	// A paper's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
+	const keepsImage = resource.kind === 'paper';
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${resource.url},
 		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
-		${keepsImage ? sql`og_image_url, og_image_width, og_image_height` : sql`${preview.url}, ${preview.width}, ${preview.height}`},
+		${
+			existing
+				? sql`CASE WHEN ${keepsImage}::boolean THEN og_image_url ELSE ${preview.url} END,
+				      CASE WHEN ${keepsImage}::boolean THEN og_image_width ELSE ${preview.width}::integer END,
+				      CASE WHEN ${keepsImage}::boolean THEN og_image_height ELSE ${preview.height}::integer END`
+				: sql`${preview.url}, ${preview.width}, ${preview.height}`
+		},
 		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${subjectResourceId}::uuid,
 		(SELECT MD5(jsonb_build_array(lang, title, content)::text) FROM incoming),
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
@@ -231,8 +234,8 @@ async function writeCanonicalResource(
 		), written_resource AS (
 			${
 				!existing
-					? sql`INSERT INTO resources (id, scope, stored_object_id, added_by_user_id, ${columns})
-					      VALUES (${resourceId}::uuid, ${privateObjectId ? 'private' : 'corpus'}, ${privateObjectId}::uuid, ${addedBySql(requestId)}, ${values})`
+					? sql`INSERT INTO resources (id, stored_object_id, added_by_user_id, ${columns})
+					      VALUES (${resourceId}::uuid, ${storedObjectId}::uuid, ${addedBySql(requestId)}, ${values})`
 					: sql`UPDATE resources SET (${columns}) = (${values}), committed_seq = COALESCE(${fence}::integer, committed_seq)
 					      WHERE id = ${resourceId}::uuid`
 			}
@@ -265,12 +268,11 @@ async function writeCanonicalResource(
 			WITH ORDINALITY AS incoming(value, ordinal)
 		`);
 	}
-	// Only corpus originals link; a private file's links are its owner's alone.
-	const links = privateObjectId ? [] : resourceLinks(resource.content, [resource.normalizedUrl, resource.subject?.normalizedUrl ?? null]);
+	const links = resourceLinks(resource.content, [resource.normalizedUrl, resource.subject?.normalizedUrl ?? null]);
 	if (links.length) {
 		const candidates = await findResourceCandidates(db, links);
 		const rows = links.map(({ url, normalizedUrl }, index) => {
-			const owner = soleCorpusOwner(candidates[index]!);
+			const owner = soleOwner(candidates[index]!);
 			return { url, normalizedUrl, target: owner && owner.id !== resourceId ? owner.id : null };
 		});
 		await db.execute(sql`
@@ -279,8 +281,6 @@ async function writeCanonicalResource(
 			FROM jsonb_array_elements(${JSON.stringify(rows)}::jsonb) WITH ORDINALITY AS incoming(value, ordinal)
 		`);
 	}
-	// Only corpus originals relate through entities, like links; theirs are derived after this write.
-	if (privateObjectId) await replaceResourceEntities(db, resourceId, []);
 	if (resource.youtube) {
 		const transcript = resource.youtube;
 		// SQL NULL records captions YouTube withheld.
@@ -298,7 +298,7 @@ async function writeCanonicalResource(
 	// Every titled Resource is summarized in each reader language, whatever its source said about itself.
 	return [
 		...(RESOURCE_KINDS[resource.kind].titled ? SUMMARY_LANGS.map((lang) => ({ kind: 'summary' as const, lang })) : []),
-		...(privateObjectId ? [] : [{ kind: 'entities' as const, lang: '' as const }]),
+		{ kind: 'entities' as const, lang: '' as const },
 	] satisfies Derivation[];
 }
 
@@ -387,13 +387,11 @@ async function claimRow(
 	const rootCandidates = target.kind === 'draft' ? candidates.shift()! : [];
 	const subjectCandidates = candidates[0] ?? [];
 	// Each candidate is already committed; another attempt finds the same ones.
-	if (target.kind === 'draft' && (rootCandidates.length > 1 || rootCandidates[0]?.scope === 'private'))
-		throw new NonRetryableError('Resolved identity is ambiguous or belongs to a private Resource');
-	// A private file that an earlier attempt removed, when its upload became a paper, is written again.
+	if (target.kind === 'draft' && rootCandidates.length > 1) throw new NonRetryableError('Resolved identity is ambiguous');
+	// An upload's file that an earlier attempt removed, when the upload became a paper, is written again.
 	const existingId = target.kind === 'existing' ? target.resourceId : target.kind === 'upload' ? target.objectId : rootCandidates[0]?.id;
 	const root = existingId ? await lockResourceIfAny(tx, existingId) : null;
 	if (target.kind === 'existing' && !root) throw new Error(`Resource ${target.resourceId} was not found`);
-	if (target.kind === 'upload' && root && root.scope !== 'private') throw new NonRetryableError('Uploaded file Resource is not private');
 	const resourceId = root?.id ?? existingId ?? crypto.randomUUID();
 	const fence = target.kind === 'existing' ? target.fence : null;
 	if (root && fence !== null && root.committedSeq > fence) {
@@ -435,7 +433,7 @@ async function writeOriginal(
 ): Promise<Derivation[] | null> {
 	const { resourceId, root, outcome, subjectCandidates } = claim;
 	if (outcome === 'written') {
-		const subject = subjectCandidates.length === 1 && subjectCandidates[0]?.scope === 'corpus' ? subjectCandidates[0] : null;
+		const subject = soleOwner(subjectCandidates);
 		const subjectResourceId = subject && subject.id !== resourceId && (await lockResource(tx, subject.id)).hasOriginal ? subject.id : null;
 		return writeCanonicalResource(
 			tx,
@@ -499,11 +497,11 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	return { url, identifiers: ResourceIdentifiersSchema.parse(rows[0].identifiers) };
 }
 
-/** Where a corpus paper's PDF is: stored by its bytes, or only linked. */
+/** Where a paper's PDF is: stored by its bytes, or only linked. */
 export async function loadPaperPageSource(db: NodePgDatabase, resourceId: string) {
 	const { rows } = await db.execute<{ pdfHash: string | null; pdfUrl: string | null; hasImage: boolean }>(sql`
 		SELECT pdf_hash AS "pdfHash", kind_metadata->>'pdfUrl' AS "pdfUrl", og_image_url IS NOT NULL AS "hasImage"
-		FROM resources WHERE id = ${resourceId}::uuid AND kind = 'paper' AND scope = 'corpus'
+		FROM resources WHERE id = ${resourceId}::uuid AND kind = 'paper'
 	`);
 	return rows[0] ?? null;
 }
@@ -540,7 +538,7 @@ async function articlePreview(db: NodePgDatabase, resourceId: string, resource: 
 	if (known.rows.length) return NO_PREVIEW;
 	const holders = sql`
 		SELECT id FROM resources
-		WHERE og_image_url = ${url} AND id <> ${resourceId}::uuid AND scope = 'corpus'
+		WHERE og_image_url = ${url} AND id <> ${resourceId}::uuid
 		  AND ${kindWhere(sql`kind`, 'sitePreview')} AND ${HOST_SQL(sql`url`)} = ${host}
 	`;
 	const recorded = await db.execute(sql`

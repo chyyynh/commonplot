@@ -184,8 +184,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			}
 		}
 		// Where this attempt writes. Reacquiring an existing Resource claims a fencing token, so it commits only if no newer
-		// attempt has committed first. An upload runs one attempt at a time: an identified one is a draft of its public paper,
-		// and any other stays the uploader's private file.
+		// attempt has committed first. An upload runs one attempt at a time: an identified one is a draft of its paper, and
+		// any other stays the uploader's file.
 		const persistenceTarget: ResourcePersistenceTarget =
 			target.kind === 'draft'
 				? { kind: 'draft' }
@@ -214,7 +214,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			...withHostedImages(resource, earlyImages ?? (await stageResourceImages(this.env, step, instanceId, imageSources))),
 			qualityScore: quality,
 		};
-		const persistence = await step.do('persist-resolved-resource-scope-v9', STORAGE_STEP, async () =>
+		const persistence = await step.do('persist-resolved-resource-v10', STORAGE_STEP, async () =>
 			withCoreDb(this.env, (db) =>
 				persistResolvedResource(
 					db,
@@ -228,7 +228,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		);
 		if (persistence.outcome === 'superseded') return { outcome: 'superseded' };
 		run.writtenAt = Date.now();
-		const { id: resourceId, scope, subjectResourceId, textHash, outcome, carriers, imports } = persistence;
+		const { id: resourceId, subjectResourceId, textHash, outcome, carriers, imports } = persistence;
 		// The Resource is published; its summary and entities are derived from what was written, and each handoff waits
 		// only for the derivations it reads.
 		const derivations = persistence.derivations
@@ -249,17 +249,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const subjectUrl = resource.subjectUrl;
 		// Crossref enrichment runs beside the handoffs; the import settles only after it, since the Workflow returns last.
 		const references =
-			scope === 'corpus' &&
-			persistence.kind === 'paper' &&
-			outcome === 'written' &&
-			hosted.references?.some(({ doi, arxivId }) => !doi && !arxivId)
+			persistence.kind === 'paper' && outcome === 'written' && hosted.references?.some(({ doi, arxivId }) => !doi && !arxivId)
 				? stageResourceReferences(this.env, step, resourceId).catch((error: unknown) => {
 						console.error({ tag: 'WORKFLOW', msg: 'Reference enrichment failed', resource_id: resourceId, error: errorMessage(error) });
 					})
 				: undefined;
 		// A paper's card shows its first page; one that already has an image keeps it.
 		const paperPage =
-			scope === 'corpus' && persistence.kind === 'paper' && outcome === 'written'
+			persistence.kind === 'paper' && outcome === 'written'
 				? step
 						.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
 							await stagePaperPage(this.env, resourceId, { replace: false });
@@ -268,8 +265,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 							console.error({ tag: 'WORKFLOW', msg: 'Paper page failed', resource_id: resourceId, error: errorMessage(error) });
 						})
 				: undefined;
-		// A private Resource keeps a document vector for its owner's interests. Attaching a subject rewrote its
-		// carrier's search document, so the carrier syncs too.
+		// Attaching a subject rewrote its carrier's search document, so the carrier syncs too.
 		const searchSyncIds = [resourceId, ...carriers];
 		// Every handoff runs to completion even when an independent one fails.
 		const followups = await Promise.allSettled([

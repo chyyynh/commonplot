@@ -22,10 +22,7 @@ const RESULT_LIMIT_MAX = 50;
 const PASSAGES_PER_RESULT = 3;
 const SearchableResourceKindSchema = z.enum(resourceKindsWhere('searchable') as [ResourceKind, ...ResourceKind[]]);
 
-/**
- * A Resource `r` that has a searchable document. A corpus one is indexed; a private one only keeps its document
- * vector in Postgres, for its owner's interests.
- */
+/** A Resource `r` that has a searchable document. */
 export const SEARCHABLE_RESOURCE_SQL = sql`(
 	${kindWhere(sql`r.kind`, 'searchable')}
 	AND (r.kind <> 'file' OR r.file_type = 'application/pdf')
@@ -57,7 +54,6 @@ type CorpusTranslationRow = {
 
 export type SearchDocument = {
 	id: string;
-	scope: 'corpus' | 'private';
 	kind: SearchableResourceKind;
 	original_lang: string;
 	published_at: string | null;
@@ -70,7 +66,6 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 	if (!resourceIds.length) return [];
 	const result = await db.execute<SearchDocument>(sql`
 		SELECT r.id::text,
-		       r.scope,
 		       r.kind,
 		       r.original_lang,
 		       r.published_date AS published_at,
@@ -142,7 +137,7 @@ async function collapseCarriers(env: CoreEnv, hits: CorpusHit[], kinds?: readonl
 		FROM resources carrier
 		JOIN resources r ON r.id = carrier.subject_resource_id
 		WHERE ${inArray(sql`carrier.id`, carrierIds)}
-		  AND r.scope = 'corpus' AND ${SEARCHABLE_RESOURCE_SQL}
+		  AND ${SEARCHABLE_RESOURCE_SQL}
 		  ${kinds ? sql`AND ${inArray(sql`r.kind`, kinds)}` : sql``}
 	`),
 	);
@@ -238,8 +233,8 @@ const InterestInputSchema = z.strictObject({
 const INTEREST_TOP_K = 50;
 
 /**
- * Corpus publications since `publishedAfter` nearest the weighted mean of the items' document vectors, a private
- * item's included, nearest first with their cosine similarity; the items themselves are not listed.
+ * Publications since `publishedAfter` nearest the weighted mean of the items' document vectors, nearest first with
+ * their cosine similarity; the items themselves are not listed.
  */
 export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestInputSchema>) {
 	const { items, publishedAfter } = InterestInputSchema.parse(input);
@@ -255,7 +250,7 @@ export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestI
 		for (const [index, value] of vector.entries()) mean[index] = (mean[index] ?? 0) + (weight * value) / length;
 	}
 	if (!mean.length) return [];
-	// Scored as a raw query, a match's score is its cosine similarity; document vectors only, so private ones stay out.
+	// Scored as a raw query, a match's score is its cosine similarity; document vectors only.
 	const { matches } = await env.CORPUS_VECTORS.query(mean, {
 		topK: INTEREST_TOP_K,
 		filter: { role: 'doc', published_at: { $gte: Math.floor(publishedAfter.getTime() / 1000) } },

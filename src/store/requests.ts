@@ -212,7 +212,7 @@ export async function fulfillRequests(tx: NodePgDatabase, requestId: string, res
 	await tx.execute(sql`
 		INSERT INTO resource_keys (resource_id, scheme, value, preferred)
 		SELECT resource.id, 'url', substr(lead.target_key, 5), false
-		FROM resource_requests lead JOIN resources resource ON resource.id = ${resourceId}::uuid AND resource.scope = 'corpus'
+		FROM resource_requests lead JOIN resources resource ON resource.id = ${resourceId}::uuid
 		WHERE lead.id = ${requestId}::uuid AND lead.target_key LIKE 'url:%'
 		ON CONFLICT (scheme, value) DO NOTHING
 	`);
@@ -225,7 +225,7 @@ export async function fulfillRequests(tx: NodePgDatabase, requestId: string, res
 					FROM jsonb_to_recordset(${JSON.stringify(subjects.map(({ parentResourceId, parentTextHash }) => ({ id: parentResourceId, hash: parentTextHash })))}::jsonb)
 					     AS parent(id uuid, hash text)
 					WHERE resource.id = parent.id AND resource.text_hash = parent.hash
-					  AND resource.scope = 'corpus' AND ${READABLE_ORIGINAL_SQL}
+					  AND ${READABLE_ORIGINAL_SQL}
 					  AND resource.id <> ${resourceId}::uuid
 					RETURNING resource.id::text
 				`)

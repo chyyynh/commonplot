@@ -4,7 +4,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 export type StoredReference = { ordinal: number; text: string };
 export type ReferenceDoi = StoredReference & { doi: string };
 
-/** A corpus paper's publisher DOI (not an arXiv DOI) and its bibliography entries that have no DOI or arXiv id yet. */
+/** A paper's publisher DOI (not an arXiv DOI) and its bibliography entries that have no DOI or arXiv id yet. */
 export async function loadUnresolvedReferences(db: NodePgDatabase, resourceId: string) {
 	const result = await db.execute<{ doi: string | null; references: StoredReference[] }>(sql`
 		SELECT (
@@ -17,7 +17,7 @@ export async function loadUnresolvedReferences(db: NodePgDatabase, resourceId: s
 			WHERE reference.resource_id = resource.id AND reference.doi IS NULL AND reference.arxiv_id IS NULL
 		), '[]'::jsonb) AS references
 		FROM resources resource
-		WHERE resource.id = ${resourceId}::uuid AND resource.scope = 'corpus' AND resource.kind = 'paper'
+		WHERE resource.id = ${resourceId}::uuid AND resource.kind = 'paper'
 	`);
 	return result.rows[0] ?? { doi: null, references: [] };
 }
@@ -28,7 +28,7 @@ export async function persistReferenceDois(db: NodePgDatabase, resourceId: strin
 		WITH target AS (
 			SELECT resource.id
 			FROM resources resource
-			WHERE resource.id = ${resourceId}::uuid AND resource.scope = 'corpus' AND resource.kind = 'paper'
+			WHERE resource.id = ${resourceId}::uuid AND resource.kind = 'paper'
 			FOR UPDATE
 		)
 		UPDATE resource_references AS reference

@@ -93,14 +93,13 @@ export async function translateResource(
 			translated_characters: content.length,
 		});
 		// The translation is published, so a lost index handoff is logged rather than failing it.
-		if (resource.scope === 'corpus')
-			await step
-				.do('enqueue-translated-ai-search-sync-v1', STORAGE_STEP, async () => {
-					await env.RESOURCE_SEARCH_SYNC_QUEUE.send({ resourceId });
-				})
-				.catch((error: unknown) => {
-					console.error({ tag: 'RESOURCE_TRANSLATION', event: 'followup_dispatch_failed', error, resource_id: resourceId });
-				});
+		await step
+			.do('enqueue-translated-ai-search-sync-v1', STORAGE_STEP, async () => {
+				await env.RESOURCE_SEARCH_SYNC_QUEUE.send({ resourceId });
+			})
+			.catch((error: unknown) => {
+				console.error({ tag: 'RESOURCE_TRANSLATION', event: 'followup_dispatch_failed', error, resource_id: resourceId });
+			});
 		return true;
 	} catch (error) {
 		console.error({

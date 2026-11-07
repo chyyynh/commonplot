@@ -77,10 +77,10 @@ export async function requireDerivations(tx: NodePgDatabase, resourceId: string,
 
 /** Locks the Resource while its text is still the one a derivation read; null once it was replaced. */
 async function lockDerivedText(tx: NodePgDatabase, resourceId: string, inputHash: string) {
-	const { rows } = await tx.execute<{ scope: 'corpus' | 'private' }>(sql`
-		SELECT scope FROM resources WHERE id = ${resourceId}::uuid AND text_hash = ${inputHash} FOR UPDATE
+	const { rows } = await tx.execute(sql`
+		SELECT 1 FROM resources WHERE id = ${resourceId}::uuid AND text_hash = ${inputHash} FOR UPDATE
 	`);
-	return rows[0] ?? null;
+	return rows.length > 0;
 }
 
 /** What a derivation wrote: a card's title and summary, or a translation's content. */
@@ -122,7 +122,7 @@ export async function completeSummary(
 	});
 }
 
-/** Replaces what a corpus Resource is about; false when its text was replaced or run `runId` no longer holds it. */
+/** Replaces what a Resource is about; false when its text was replaced or run `runId` no longer holds it. */
 export async function completeEntities(
 	db: NodePgDatabase,
 	resourceId: string,
@@ -131,8 +131,7 @@ export async function completeEntities(
 	entities: readonly ResourceEntity[],
 ) {
 	return db.transaction(async (tx) => {
-		const resource = await lockDerivedText(tx, resourceId, inputHash);
-		if (resource?.scope !== 'corpus') return false;
+		if (!(await lockDerivedText(tx, resourceId, inputHash))) return false;
 		if (!(await settleDerivation(tx, resourceId, { kind: 'entities', lang: '' }, runId))) return false;
 		await replaceResourceEntities(tx, resourceId, entities);
 		return true;
@@ -338,25 +337,21 @@ export type ResourceTranslationCandidate = Readonly<{
 	kind: ResourceKind;
 	originalLang: string;
 	resourcePlatform: ResourcePlatform | null;
-	scope: 'corpus' | 'private';
 	url: string | null;
 }>;
 
 /** The one translation policy: whose content may be translated into `lang`. */
 export function isTranslatable(candidate: ResourceTranslationCandidate, lang: ContentTranslationLang): boolean {
 	if (isWrittenInOriginal(candidate.originalLang, lang)) return false;
-	// A private file Resource exists only while its upload is in the owner's library: Web deletes it with the upload.
-	if (candidate.scope === 'private') {
-		return candidate.kind === 'file' && candidate.fileType === PDF_MIME && candidate.resourcePlatform === null && candidate.url === null;
-	}
+	// Without a URL it is an upload, and of uploads only a PDF file has text to translate.
+	if (candidate.url === null) return candidate.kind === 'file' && candidate.fileType === PDF_MIME && candidate.resourcePlatform === null;
 	return (
-		Boolean(candidate.url) &&
 		RESOURCE_KINDS[candidate.kind].translatable &&
 		(candidate.fileType !== PDF_MIME || (candidate.kind === 'paper' && candidate.resourcePlatform === null))
 	);
 }
 
-const CANDIDATE_COLUMNS = sql`resource.id::text, resource.text_hash AS "textHash", resource.kind, resource.scope, resource.url,
+const CANDIDATE_COLUMNS = sql`resource.id::text, resource.text_hash AS "textHash", resource.kind, resource.url,
 	resource.file_type AS "fileType", resource.resource_platform AS "resourcePlatform", resource.original_lang AS "originalLang"`;
 
 /** Longer automatic translations wait for a reader to request and pay for them. */
