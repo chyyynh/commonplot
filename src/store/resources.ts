@@ -182,13 +182,13 @@ const CURATOR_USERNAME = 'curator';
 
 /**
  * Who a new Resource is credited to, from the request that leads its write: the curator for a monitor's entry, the
- * user who imported a link, or the carrier's adder for its subject. An upload identified as a paper credits nobody.
+ * user who imported a link or uploaded the file a paper was read from, or the carrier's adder for its subject.
  */
 function addedBySql(requestId: string) {
 	return sql`(
 		SELECT CASE
 			WHEN request.requester = 'monitor' THEN (SELECT curator.id FROM "user" curator WHERE curator.username = ${CURATOR_USERNAME})
-			WHEN request.requester = 'user' AND request.stored_object_id IS NULL THEN request.user_id
+			WHEN request.requester = 'user' THEN request.user_id
 			WHEN request.requester = 'subject' THEN (SELECT carrier.added_by_user_id FROM resources carrier WHERE carrier.id = request.parent_resource_id)
 		END
 		FROM resource_requests request WHERE request.id = ${requestId}::uuid
@@ -335,6 +335,15 @@ export async function persistResolvedResource(
 				  AND target_resource_id IS NULL AND source_resource_id <> ${claim.resourceId}::uuid
 			`);
 		const fulfilled = await fulfillRequests(tx, requestId, claim.resourceId);
+		// An upload read as a paper stays its uploader's file, which carries the paper as its subject.
+		if (target.kind === 'draft' && target.uploadId) {
+			const { rows } = await tx.execute<{ id: string }>(sql`
+				UPDATE resources SET subject_resource_id = ${claim.resourceId}::uuid, updated_at = NOW()
+				WHERE id = ${target.uploadId}::uuid AND subject_resource_id IS DISTINCT FROM ${claim.resourceId}::uuid
+				RETURNING id::text
+			`);
+			fulfilled.carriers.push(...rows.map(({ id }) => id));
+		}
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
 		const derivations = required
 			? await requireDerivations(tx, claim.resourceId, runId, [...required, ...(await requiredTranslations(tx, claim.resourceId))])
@@ -388,7 +397,7 @@ async function claimRow(
 	const subjectCandidates = candidates[0] ?? [];
 	// Each candidate is already committed; another attempt finds the same ones.
 	if (target.kind === 'draft' && rootCandidates.length > 1) throw new NonRetryableError('Resolved identity is ambiguous');
-	// An upload's file that an earlier attempt removed, when the upload became a paper, is written again.
+	// An upload's file is the row Web created with the upload.
 	const existingId = target.kind === 'existing' ? target.resourceId : target.kind === 'upload' ? target.objectId : rootCandidates[0]?.id;
 	const root = existingId ? await lockResourceIfAny(tx, existingId) : null;
 	if (target.kind === 'existing' && !root) throw new Error(`Resource ${target.resourceId} was not found`);

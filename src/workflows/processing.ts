@@ -184,8 +184,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			}
 		}
 		// Where this attempt writes. Reacquiring an existing Resource claims a fencing token, so it commits only if no newer
-		// attempt has committed first. An upload runs one attempt at a time: an identified one is a draft of its paper, and
-		// any other stays the uploader's file.
+		// attempt has committed first. An upload runs one attempt at a time: an identified one writes its paper, which the
+		// uploader's file then carries, and any other writes that file.
 		const persistenceTarget: ResourcePersistenceTarget =
 			target.kind === 'draft'
 				? { kind: 'draft' }
