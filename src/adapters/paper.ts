@@ -28,6 +28,7 @@ const OPENALEX_BASE = 'https://api.openalex.org';
 const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_OPENALEX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const CONTENT_REQUEST_TIMEOUT_MS = 90_000;
+const TITLE_CHECK_CHARS = 6_000;
 
 const OpenAlexLocationSchema = z.object({
 	is_oa: z.boolean().nullish(),
@@ -154,8 +155,30 @@ async function resolveOpenAlexPaper(input: { apiKey?: string; identifiers: reado
 	return normalizeOpenAlexWork(work, input.identifiers);
 }
 
-/** OpenAlex's hosted copy of a licensed PDF; publisher servers often refuse automated downloads. */
-async function stagePaperPdfContent(env: CoreEnv, step: WorkflowStep, input: { contentPdfUrl: string; processingId: string }) {
+const titleWords = (text: string) =>
+	new Set(
+		text
+			.normalize('NFKC')
+			.toLowerCase()
+			.match(/[\p{L}\p{N}]+/gu),
+	);
+
+/** Whether the start of a text has at least half of a title's longer words. */
+function startsWithTitle(text: string, title: string) {
+	const start = titleWords(text.slice(0, TITLE_CHECK_CHARS));
+	const words = [...titleWords(title)].filter((word) => word.length >= 4);
+	return words.filter((word) => start.has(word)).length * 2 >= words.length;
+}
+
+/**
+ * OpenAlex's hosted copy of a licensed PDF; publisher servers often refuse automated downloads. OpenAlex can have
+ * crawled a PDF the work only links to, such as a cited issue, so a copy that does not open with the title is dropped.
+ */
+async function stagePaperPdfContent(
+	env: CoreEnv,
+	step: WorkflowStep,
+	input: { contentPdfUrl: string; title: string | undefined; processingId: string },
+) {
 	try {
 		const source = await step.do(
 			'download-paper-openalex-pdf-v1',
@@ -175,6 +198,10 @@ async function stagePaperPdfContent(env: CoreEnv, step: WorkflowStep, input: { c
 			},
 		);
 		const resource = await stagePdfDocument(env, step, source);
+		if (input.title && !startsWithTitle(resource.content, input.title)) {
+			console.warn({ tag: 'PAPER_CONTENT', event: 'pdf_is_another_document', processing_id: input.processingId, pdf: input.contentPdfUrl });
+			return null;
+		}
 		console.info({ tag: 'PAPER_CONTENT', event: 'pdf_acquired', processing_id: input.processingId, chars: resource.content.length });
 		return resource;
 	} catch (error) {
@@ -265,7 +292,11 @@ export async function stagePaper(
 		knownArxivHtml ??
 		(resolvedArxivId ? await stageArxivFullText(step, resolvedArxivId, input.processingId) : null) ??
 		(work?.contentPdfUrl
-			? await stagePaperPdfContent(env, step, { contentPdfUrl: work.contentPdfUrl, processingId: input.processingId })
+			? await stagePaperPdfContent(env, step, {
+					contentPdfUrl: work.contentPdfUrl,
+					title: work.metadata.title,
+					processingId: input.processingId,
+				})
 			: null) ??
 		input.page ??
 		null;
