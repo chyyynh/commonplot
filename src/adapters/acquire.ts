@@ -24,10 +24,6 @@ import { stageYouTubeAcquisition } from './youtube';
 const MAX_REDIRECTS = 3;
 const JEV_TEXT_CHARS = 3_000;
 const IDENTIFY_STEP = { retries: { limit: 2, delay: '5 seconds', backoff: 'exponential' }, timeout: '60 seconds' } as const;
-/** Jev calls a document a paper from this probability; on 41 PDFs no non-paper scored above 0.62. */
-const PAPER_CONFIDENCE = 0.7;
-/** An uploaded PDF with less text than this is not taken for the paper it names. */
-const MIN_UPLOADED_PAPER_CHARS = 2_000;
 /** An error or bot-check page fails its acquisition only when Jev is this sure; a wrong guess would fail a real page. */
 const ERROR_PAGE_CONFIDENCE = 0.8;
 /** Jev picks a candidate work from this probability; on 41 PDFs every pick it made was right. */
@@ -55,12 +51,13 @@ const DOCUMENT_KINDS = {
 	blocked: 'A blocked page: a login wall, paywall, captcha or bot check instead of the content',
 } as const;
 
-type Identification = { kind: AcquiredResource['kind']; work: WorkCandidate | null };
+type Identification = { kind: 'blog' | 'file' | 'forum' | 'page'; work: WorkCandidate | null };
 
 /**
- * One Jev call answers what a document is and, when the document names works it may be, which one. A PDF that is not a
- * paper is a file; a web page an article unless it reads as a thread, another kind of page or a paper. Jev failing reads as
- * no answer. A `printedWork` is already settled, so Jev is not asked to pick and still reads error and blocked pages.
+ * One Jev call answers what a document is and, when the document names works it may be, which one. A kind is what the
+ * document is without a work: a PDF is a file; a web page an article unless it reads as a thread or another kind of page.
+ * Jev failing reads as no answer. A `printedWork` is already settled, so Jev is not asked to pick and still reads error and
+ * blocked pages.
  */
 async function stageIdentify(
 	env: CoreEnv,
@@ -70,8 +67,8 @@ async function stageIdentify(
 	printedWork: WorkCandidate | null,
 	processingId: string,
 ): Promise<Identification> {
-	const pdf = document.fileType === PDF_MIME;
-	const fallback: Identification = printedWork ? { kind: 'paper', work: printedWork } : { kind: pdf ? 'file' : 'blog', work: null };
+	const kindOf = (answer?: string): Identification['kind'] =>
+		document.fileType === PDF_MIME ? 'file' : answer === 'thread' ? 'forum' : answer === 'page' ? 'page' : 'blog';
 	const answers = await stepJson(step, 'identify-document-v1', IDENTIFY_STEP, async () => {
 		const questions = {
 			kind: { type: 'choice' as const, instructions: 'What kind of document is this?', criteria: DOCUMENT_KINDS },
@@ -105,7 +102,7 @@ async function stageIdentify(
 		console.error({ tag: 'IDENTIFY', event: 'identify_failed', processing_id: processingId, error: errorMessage(error) });
 		return null;
 	});
-	if (!answers) return fallback;
+	if (!answers) return { kind: kindOf(), work: printedWork };
 	const [picked, workConfidence = 0] = Object.entries(answers.work).sort((a, b) => b[1] - a[1])[0] ?? [];
 	const work =
 		printedWork ??
@@ -128,31 +125,38 @@ async function stageIdentify(
 			`${answer === 'error' ? 'gone' : 'blocked'}: the page reads as ${answer === 'error' ? 'an error' : 'a blocked'} page (${confidence.toFixed(2)})`,
 		);
 	}
-	if (work || (answers.kind.paper ?? 0) >= PAPER_CONFIDENCE) return { kind: 'paper', work };
-	if (pdf) return fallback;
-	return { kind: answer === 'thread' ? 'forum' : answer === 'page' ? 'page' : 'blog', work: null };
+	return { kind: kindOf(answer), work };
 }
 
 /**
- * A page or PDF is identified as a work when it prints one whose record carries its title, or one Jev confirms, and then
- * reads as that paper. Otherwise its kind is what Jev reads it as and its identity is its URL, or for an upload its bytes, which stays its owner's file.
+ * A page or PDF is a paper only when it is the full text of a work it names: one it prints whose record carries its title,
+ * or one Jev confirms. Otherwise its kind is what Jev reads it as and its identity is its URL, or for an upload its bytes,
+ * which stays its owner's file.
  */
 async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDocument, processingId: string): Promise<AcquiredResource> {
 	const { printed, ...read } = document;
 	const candidates = printed ? await stageWorkCandidates(step, printed, processingId) : [];
 	const printedWork = printed ? printedWorkMatch(printed, candidates) : null;
 	const { kind, work } = await stageIdentify(env, step, document, printedWork ? [] : candidates, printedWork, processingId);
-	// What becomes a paper is public, and a few lines can name a paper without being one: they stay a private file.
-	if (work && (read.url !== null || read.content.length >= MIN_UPLOADED_PAPER_CHARS)) {
+	if (work) {
 		const identifiers = paperIdentifiersFromIdentity({ doi: work.doi });
-		const source = read.fileType === PDF_MIME ? { pdf: read } : { page: read };
+		const source = read.fileType === PDF_MIME ? { pdf: read } : { readPage: async () => read };
 		const paper = await stagePaper(env, step, { identifiers, ...source, candidate: work, processingId });
 		if (paper) return paper;
 	}
-	const resourceKind = read.url === null ? 'file' : kind;
-	// A thread's or an unidentified paper's metadata is empty; an article's and a file's is null.
-	const kindMetadata = resourceKind === 'forum' || resourceKind === 'paper' ? {} : null;
-	return { ...read, kind: resourceKind, kindMetadata, resourcePlatform: null, resourceIdentifiers: [] };
+	// A thread's metadata is empty; an article's and a file's is null.
+	return { ...read, kind, kindMetadata: kind === 'forum' ? {} : null, resourcePlatform: null, resourceIdentifiers: [] };
+}
+
+/** The page a paper's link opens, when it opens one; the page failing or being a redirect only means this source has nothing. */
+async function readPaperPage(env: CoreEnv, step: WorkflowStep, url: string, processingId: string) {
+	try {
+		const page = await stageWebAcquisition(env, step, url);
+		return 'redirect' in page ? null : page;
+	} catch (error) {
+		console.error({ tag: 'PAPER_CONTENT', event: 'page_failed', processing_id: processingId, error: errorMessage(error) });
+		return null;
+	}
 }
 
 async function stageUrlAcquisition(
@@ -177,9 +181,13 @@ async function stageUrlAcquisition(
 	}
 	const paperIdentifiers = [...(input.identifiers ?? []), ...identifiers];
 	if (paperIdentifiers.length) {
-		const paper = await stagePaper(env, step, { identifiers: paperIdentifiers, processingId: input.processingId });
-		if (paper) return paper;
-		// With no full text or abstract on record, its own page is what can still be read.
+		const paper = await stagePaper(env, step, {
+			identifiers: paperIdentifiers,
+			readPage: () => readPaperPage(env, step, detected.url, input.processingId),
+			processingId: input.processingId,
+		});
+		if (!paper) throw new NonRetryableError(`No full text found for ${detected.url}`);
+		return paper;
 	}
 	const page = await stageWebAcquisition(env, step, detected.url);
 	if ('redirect' in page) return redirect(page.redirect);
@@ -218,17 +226,13 @@ export async function stageLanguage(
 	return picked === 'other' ? 'und' : picked === 'none' ? 'zxx' : picked;
 }
 
-/**
- * How likely a thoughtful reader is to save the Resource, judged on its full text up to Jev's limit: null for a private
- * file, and when Jev fails, so a failure never keeps an entry out.
- */
+/** How likely a thoughtful reader is to save the Resource, judged on its full text up to Jev's limit: null when Jev fails, so a failure never keeps an entry out. */
 export async function stageQuality(
 	env: CoreEnv,
 	step: WorkflowStep,
 	resource: NormalizedResource,
 	processingId: string,
 ): Promise<number | null> {
-	if (resource.url === null) return null;
 	return step
 		.do('judge-quality-v1', IDENTIFY_STEP, async () => {
 			const { answers } = await askJev(

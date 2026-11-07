@@ -14,8 +14,8 @@ export type YouTubeTranscript = Readonly<{
 	chapters: YouTubeChapter[];
 }>;
 
-/** Where a paper's text came from; `abstract` means no full text was found. */
-export type PaperContentSource = 'pdf' | 'arxiv_html' | 'openalex_pdf' | 'page' | 'abstract';
+/** Where a paper's full text came from. */
+export type PaperContentSource = 'pdf' | 'arxiv_html' | 'openalex_pdf' | 'page';
 
 // Adapters share an output contract; each adapter owns its mapping and identity.
 export type AcquiredResource = {

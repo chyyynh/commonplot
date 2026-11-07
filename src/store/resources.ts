@@ -251,7 +251,7 @@ async function writeCanonicalResource(
 		SELECT 1 FROM written_resource
 	`);
 	if (!written.rows.length) throw new Error(`Resource ${resourceId} was not written`);
-	await writeResourceKeys(db, resourceId, privateObjectId ? null : resource.normalizedUrl, resource.resourceIdentifiers, existing);
+	await writeResourceKeys(db, resourceId, resource.normalizedUrl, resource.resourceIdentifiers, existing);
 	await writeResourceCreators(db, resourceId, resource.creators, existing);
 	if (resource.references?.length) {
 		// These references describe exactly the original written in this transaction.
@@ -321,7 +321,7 @@ export async function persistResolvedResource(
 		// A newer attempt that already committed did what these requests asked.
 		if (claim.settled) return { ...claim.settled, derivations: [], ...(await fulfillRequests(tx, requestId, claim.resourceId)) };
 		const required = await writeOriginal(tx, resource, target, claim, requestId);
-		if (resource.hackerNewsId && target.kind !== 'upload')
+		if (resource.hackerNewsId)
 			await tx.execute(sql`
 				INSERT INTO resource_keys AS stored (resource_id, scheme, value) VALUES (${claim.resourceId}::uuid, 'hackernews', ${resource.hackerNewsId})
 				-- A thread Resource reacquired as its linked page no longer has the thread as its own id.

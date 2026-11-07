@@ -15,8 +15,8 @@ import {
 	type PaperIdentifier,
 } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
-import { PDF_MIME } from '../contracts/storage-keys';
 import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from '../services/crossref';
+import { askJev } from '../services/entities';
 import { errorMessage, fetchOk, readBoundedResponseText } from '../services/response';
 import { stepJson } from '../services/workflow-step';
 import { stagePdfDocument, storePublicPdfResponse } from '../services/zotero-sdt-service.ts';
@@ -29,6 +29,22 @@ const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_OPENALEX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const CONTENT_REQUEST_TIMEOUT_MS = 90_000;
 const TITLE_CHECK_CHARS = 6_000;
+/** Less text than this is an abstract or a stub, whatever it names. */
+const MIN_FULL_TEXT_CHARS = 2_000;
+const FULL_TEXT_CHECK_HEAD_CHARS = 4_000;
+const FULL_TEXT_CHECK_TAIL_CHARS = 1_500;
+/** What a text fetched as a work may really be, in the wording `stageFullTextCheck`'s numbers were measured with. */
+const FULL_TEXT_QUESTION = {
+	type: 'choice' as const,
+	instructions:
+		'A library fetched this document as the text of the expected work, and shows you its start and end. Going by what the text is, not by how much of it you see, what is the document?',
+	criteria: {
+		work: 'The expected work itself, or a copy or version of it',
+		other: 'A different work: another paper or book, even on a related subject',
+		about: 'Something about the expected work: a blog post, news story, review, discussion or summary',
+		junk: 'Not a work: an error, login, paywall, bot check, cookie notice, listing or table of contents',
+	},
+};
 
 const OpenAlexLocationSchema = z.object({
 	is_oa: z.boolean().nullish(),
@@ -170,15 +186,8 @@ function startsWithTitle(text: string, title: string) {
 	return words.filter((word) => start.has(word)).length * 2 >= words.length;
 }
 
-/**
- * OpenAlex's hosted copy of a licensed PDF; publisher servers often refuse automated downloads. OpenAlex can have
- * crawled a PDF the work only links to, such as a cited issue, so a copy that does not open with the title is dropped.
- */
-async function stagePaperPdfContent(
-	env: CoreEnv,
-	step: WorkflowStep,
-	input: { contentPdfUrl: string; title: string | undefined; processingId: string },
-) {
+/** OpenAlex's hosted copy of a licensed PDF; publisher servers often refuse automated downloads. */
+async function stagePaperPdfContent(env: CoreEnv, step: WorkflowStep, input: { contentPdfUrl: string; processingId: string }) {
 	try {
 		const source = await step.do(
 			'download-paper-openalex-pdf-v1',
@@ -198,10 +207,6 @@ async function stagePaperPdfContent(
 			},
 		);
 		const resource = await stagePdfDocument(env, step, source);
-		if (input.title && !startsWithTitle(resource.content, input.title)) {
-			console.warn({ tag: 'PAPER_CONTENT', event: 'pdf_is_another_document', processing_id: input.processingId, pdf: input.contentPdfUrl });
-			return null;
-		}
 		console.info({ tag: 'PAPER_CONTENT', event: 'pdf_acquired', processing_id: input.processingId, chars: resource.content.length });
 		return resource;
 	} catch (error) {
@@ -256,12 +261,52 @@ async function stageArxivFullText(step: WorkflowStep, arxivId: string, processin
 	}
 }
 
+/** What a paper's full text gives it, from its PDF or arXiv's HTML. */
+type FullText = Pick<AcquiredResource, 'title' | 'content' | 'creators'> &
+	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'pdfHash'>>;
+
 /**
- * A paper reads as its full text, else its abstract; null when it has neither. Full text is, best source first, the PDF it
- * was identified from (`pdf`), arXiv's HTML, a licensed PDF, then the web page it was identified from (`page`), which may
- * be a mirror or a preview; arXiv's is fetched alongside OpenAlex when the identifiers already name it. Without an OpenAlex record, the work its PDF was identified as describes it. The paper
- * lives at its canonical identifier URL, not at the source it was read from: a published paper at its DOI, and a preprint
- * on arXiv at arXiv, whatever DOIs its copies on other servers carry. A DOI link names no publisher, so its venue does.
+ * Whether a text fetched for a work is that work's full text: long enough, opening with its title, and not what Jev reads as
+ * about the work or as no work at all. Jev failing reads as no answer. On 652 stored and constructed texts this let through
+ * 95 of 101 real papers, 8 of 47 discussions and none of 102 error pages; the title catches the wrong papers Jev misses.
+ */
+async function stageFullTextCheck(
+	env: CoreEnv,
+	step: WorkflowStep,
+	input: { text: FullText; title: string; source: PaperContentSource; processingId: string },
+) {
+	const { content } = input.text;
+	const { processingId, source, title } = input;
+	const log = { tag: 'PAPER_CONTENT', processing_id: processingId, source, chars: content.length };
+	if (content.length < MIN_FULL_TEXT_CHARS || !startsWithTitle(content, title)) {
+		console.warn({ ...log, event: 'full_text_rejected', reason: 'title_or_length' });
+		return false;
+	}
+	const answer = await stepJson(step, `check-paper-text-v1-${source}`, PAPER_METADATA_STEP, async () => {
+		const start = content.slice(0, FULL_TEXT_CHECK_HEAD_CHARS);
+		const end = content.length > FULL_TEXT_CHECK_HEAD_CHARS + FULL_TEXT_CHECK_TAIL_CHARS ? content.slice(-FULL_TEXT_CHECK_TAIL_CHARS) : '';
+		const state = `Expected work: ${title}\nLength: ${content.length} characters\n\nDocument start:\n${start}${end ? `\n\nDocument end:\n${end}` : ''}`;
+		const { answers } = await askJev(env, { feature: 'paper-full-text', processing_id: processingId }, state, {
+			identity: FULL_TEXT_QUESTION,
+		});
+		const identity = answers.identity;
+		const [picked = null] =
+			identity && 'probabilities' in identity ? Object.entries(identity.probabilities).sort((a, b) => b[1] - a[1])[0]! : [];
+		return { picked };
+	}).catch((error: unknown) => {
+		console.error({ ...log, event: 'full_text_check_failed', error: errorMessage(error) });
+		return { picked: null };
+	});
+	const passed = answer.picked !== 'about' && answer.picked !== 'junk';
+	console.info({ ...log, event: passed ? 'full_text_accepted' : 'full_text_rejected', reason: answer.picked });
+	return passed;
+}
+
+/**
+ * A paper is its full text; null when no source holds one that passes its check. Without an OpenAlex record, the work its
+ * PDF was identified as describes it. The paper lives at its canonical identifier URL, not at the source it was read from:
+ * a published paper at its DOI, and a preprint on arXiv at arXiv, whatever DOIs its copies on other servers carry. A DOI
+ * link names no publisher, so its venue does.
  */
 export async function stagePaper(
 	env: CoreEnv,
@@ -269,47 +314,38 @@ export async function stagePaper(
 	input: {
 		identifiers: readonly ResourceIdentifier[];
 		pdf?: ReadDocument;
-		page?: ReadDocument;
+		readPage?: () => Promise<ReadDocument | null>;
 		candidate?: WorkCandidate;
 		processingId: string;
 	},
 ): Promise<(AcquiredResource & { kind: 'paper'; resourcePlatform: null }) | null> {
+	const { candidate, processingId } = input;
 	const identifiers = mergePaperIdentifiers(
 		input.identifiers.filter((identifier): identifier is PaperIdentifier => isPaperIdentifierScheme(identifier.scheme)),
 	);
-	const knownArxivId = input.pdf ? undefined : paperIdentityFromIdentifiers(identifiers)?.arxivId;
-	const [work, knownArxivHtml] = await Promise.all([
-		stagePaperMetadata(env, step, { identifiers, processingId: input.processingId }),
-		knownArxivId ? stageArxivFullText(step, knownArxivId, input.processingId) : null,
-	]);
+	const work = await stagePaperMetadata(env, step, { identifiers, processingId });
 	const resourceIdentifiers = work?.identifiers ?? identifiers;
 	const identity = paperIdentityFromIdentifiers(resourceIdentifiers);
 	if (!identity) throw new TypeError('A paper requires a DOI, arXiv, or OpenAlex identifier');
 	const url = canonicalPaperUrl(work?.preprint && identity.arxivId ? { arxivId: identity.arxivId } : identity);
-	const resolvedArxivId = identity.arxivId && identity.arxivId !== knownArxivId ? identity.arxivId : undefined;
-	const fullText: FullText | null =
-		input.pdf ??
-		knownArxivHtml ??
-		(resolvedArxivId ? await stageArxivFullText(step, resolvedArxivId, input.processingId) : null) ??
-		(work?.contentPdfUrl
-			? await stagePaperPdfContent(env, step, {
-					contentPdfUrl: work.contentPdfUrl,
-					title: work.metadata.title,
-					processingId: input.processingId,
-				})
-			: null) ??
-		input.page ??
-		null;
-	const contentSource: PaperContentSource = !fullText
-		? 'abstract'
-		: fullText === input.pdf
-			? 'pdf'
-			: fullText === input.page
-				? 'page'
-				: fullText.fileType === PDF_MIME
-					? 'openalex_pdf'
-					: 'arxiv_html';
-	const { candidate } = input;
+	const expectedTitle = work?.metadata.title ?? candidate?.title;
+	const checked = async (text: FullText | null, source: PaperContentSource) =>
+		text && (await stageFullTextCheck(env, step, { text, title: expectedTitle ?? text.title ?? '', source, processingId }))
+			? { text, source }
+			: null;
+	// A PDF in hand is the only source: an upload is that paper or stays a file. Otherwise, best first, arXiv's HTML, which its
+	// identifier makes that paper's own, a licensed PDF, then the paper's web page.
+	const readFullText = async () => {
+		if (input.pdf) return checked(input.pdf, 'pdf');
+		const html = identity.arxivId ? await stageArxivFullText(step, identity.arxivId, processingId) : null;
+		if (html) return { text: html as FullText, source: 'arxiv_html' as const };
+		const contentPdfUrl = work?.contentPdfUrl;
+		const pdf = contentPdfUrl ? await stagePaperPdfContent(env, step, { contentPdfUrl, processingId }) : null;
+		return (await checked(pdf, 'openalex_pdf')) ?? checked((await input.readPage?.()) ?? null, 'page');
+	};
+	const fullText = await readFullText();
+	if (!fullText) return null;
+	const { text, source: contentSource } = fullText;
 	const { abstract, authors, publicationDate, title, ...kindMetadata } = work?.metadata ?? {
 		title: candidate?.title,
 		authors: candidate?.authors,
@@ -318,8 +354,6 @@ export async function stagePaper(
 		...(candidate?.venue ? { venue: candidate.venue } : {}),
 		...(candidate?.year ? { year: candidate.year } : {}),
 	};
-	const content = fullText?.content ?? abstract?.trim();
-	if (!content) return null;
 	const publishedDate = publicationDate ? new Date(`${publicationDate}T00:00:00.000Z`) : null;
 	const host = new URL(url).hostname;
 	return {
@@ -329,24 +363,20 @@ export async function stagePaper(
 		url,
 		source: (host === 'doi.org' && kindMetadata.venue) || host,
 		contentSource,
-		fileType: fullText?.fileType ?? null,
-		...(fullText?.pdfHash ? { pdfHash: fullText.pdfHash } : {}),
-		title: title?.trim() || fullText?.title || null,
+		fileType: text.fileType ?? null,
+		...(text.pdfHash ? { pdfHash: text.pdfHash } : {}),
+		title: title?.trim() || text.title || null,
 		summary: abstract?.trim() || null,
-		content,
-		references: fullText?.references ?? [],
+		content: text.content,
+		references: text.references ?? [],
 		publishedDate: publishedDate && !Number.isNaN(publishedDate.getTime()) ? publishedDate.toISOString() : null,
-		creators: authors?.length ? authors.map((literal) => ({ role: 'author', literal })) : (fullText?.creators ?? []),
+		creators: authors?.length ? authors.map((literal) => ({ role: 'author', literal })) : text.creators,
 		// arXiv keeps every PDF it hosts, and most carry no license OpenAlex can report; this only links to it.
 		kindMetadata: identity.arxivId ? { pdfUrl: `https://arxiv.org/pdf/${identity.arxivId}`, ...kindMetadata } : kindMetadata,
 		previewImageUrl: null,
 		subjectUrl: null,
 	};
 }
-
-/** What a paper's full text gives it, from its PDF or arXiv's HTML. */
-type FullText = Pick<AcquiredResource, 'title' | 'content' | 'creators'> &
-	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'pdfHash'>>;
 
 const MAX_WORK_CANDIDATES = 6;
 
