@@ -125,9 +125,9 @@ async function storedImage(images: ImagesBinding, imageId: string, load: () => P
 /** A paper card's image: about the top half of a first page, large enough for a card on a dense screen. */
 export const PAPER_PAGE_SIZE = { width: 640, height: 414 } as const;
 
-/** One stored page per paper; `render` runs only when it is missing. */
-export async function hostedPaperPage(images: ImagesBinding, resourceId: string, render: () => Promise<ArrayBuffer>) {
-	const image = await storedImage(images, `resource-${hash('sha256', `paper-page-v1:${resourceId}`, 'hex')}`, async () => ({
+/** One stored page per paper and PDF, so another PDF renders anew; `render` runs only when it is missing. */
+export async function hostedPaperPage(images: ImagesBinding, resourceId: string, pdf: string, render: () => Promise<ArrayBuffer>) {
+	const image = await storedImage(images, `resource-${hash('sha256', `paper-page-v2:${resourceId}:${pdf}`, 'hex')}`, async () => ({
 		bytes: await render(),
 		filename: 'paper-page.png',
 		metadata: { resourceId, ...PAPER_PAGE_SIZE },

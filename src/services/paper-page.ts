@@ -46,8 +46,9 @@ async function firstPageTop(env: CoreEnv, pdfHash: string | null, pdfUrl: string
  */
 export async function stagePaperPage(env: CoreEnv, resourceId: string, { replace }: { replace: boolean }) {
 	const paper = await withCoreDb(env, (db) => loadPaperPageSource(db, resourceId));
-	if (!paper || (!paper.pdfHash && !paper.pdfUrl) || (paper.hasImage && !replace)) return null;
-	const image = await hostedPaperPage(env.IMAGES, resourceId, () => firstPageTop(env, paper.pdfHash, paper.pdfUrl));
+	const pdf = paper?.pdfHash ?? paper?.pdfUrl;
+	if (!paper || !pdf || (paper.hasImage && !replace)) return null;
+	const image = await hostedPaperPage(env.IMAGES, resourceId, pdf, () => firstPageTop(env, paper.pdfHash, paper.pdfUrl));
 	await withCoreDb(env, (db) => writePaperPage(db, resourceId, image));
 	return image;
 }
