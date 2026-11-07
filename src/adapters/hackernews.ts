@@ -62,7 +62,7 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 	const heading = stringifyMarkdown({ type: 'heading', depth: 1, children: [{ type: 'text', value: title }] });
 	const submitter = item.by?.trim();
 	return {
-		kind: 'forum',
+		kind: 'blog',
 		title: title.trim(),
 		content: [heading, hnText].filter(Boolean).join('\n\n'),
 		source: 'Hacker News',

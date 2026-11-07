@@ -343,8 +343,8 @@ export type ResourceTranslationCandidate = Readonly<{
 /** The one translation policy: whose content may be translated into `lang`. */
 export function isTranslatable(candidate: ResourceTranslationCandidate, lang: ContentTranslationLang): boolean {
 	if (isWrittenInOriginal(candidate.originalLang, lang)) return false;
-	// Without a URL it is an upload, and of uploads only a PDF file has text to translate.
-	if (candidate.url === null) return candidate.kind === 'file' && candidate.fileType === PDF_MIME && candidate.resourcePlatform === null;
+	// Without a URL it is an upload, and of uploads only a document has text to translate.
+	if (candidate.url === null) return candidate.kind === 'document';
 	return (
 		RESOURCE_KINDS[candidate.kind].translatable &&
 		(candidate.fileType !== PDF_MIME || (candidate.kind === 'paper' && candidate.resourcePlatform === null))

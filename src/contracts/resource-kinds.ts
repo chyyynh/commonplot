@@ -45,20 +45,23 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
 });
 
 /**
- * Every rule that depends on what a Resource is lives here, not in `kind === …` checks.
+ * Every rule that depends on what a Resource is lives here, not in `kind === …` checks. A kind is what the Resource is;
+ * where it came from is its platform, and what it discusses its subject.
  * - `metadata`: the stable attributes stored in `kind_metadata`.
+ * - `medium`: what its content is, which picks how it is read.
  * - `titled`: the original has its own title; a post is only its text.
  * - `translatable`: gets automatic zh-Hant and English localization.
  * - `sitePreview`: may borrow its site's preview image.
  * - `searchable`: may enter the search corpus.
  */
 export const RESOURCE_KINDS = {
-	blog: { metadata: z.null(), titled: true, translatable: true, sitePreview: true, searchable: true },
-	forum: { metadata: z.null(), titled: true, translatable: true, sitePreview: true, searchable: true },
+	/** An article or a discussion thread on the web. */
+	blog: { metadata: z.null(), medium: 'text', titled: true, translatable: true, sitePreview: true, searchable: true },
 	/** A web page that is not an article: a repository, documentation, a reference entry, a product page or a listing. */
-	page: { metadata: z.null(), titled: true, translatable: true, sitePreview: true, searchable: true },
+	page: { metadata: z.null(), medium: 'text', titled: true, translatable: true, sitePreview: true, searchable: true },
 	post: {
 		metadata: z.strictObject({ attachments: z.array(ResourceMediaAttachmentSchema).max(16) }),
+		medium: 'text',
 		titled: false,
 		translatable: true,
 		sitePreview: false,
@@ -66,6 +69,7 @@ export const RESOURCE_KINDS = {
 	},
 	video: {
 		metadata: z.strictObject({ durationSeconds: z.int().positive().optional() }),
+		medium: 'video',
 		titled: true,
 		translatable: true,
 		sitePreview: false,
@@ -79,19 +83,31 @@ export const RESOURCE_KINDS = {
 			referenceCount: z.int().nonnegative().optional(),
 			pdfUrl: optionalHttpUrl.optional(),
 		}),
+		medium: 'text',
 		titled: true,
 		translatable: true,
 		sitePreview: true,
 		searchable: true,
 	},
-	image: { metadata: z.null(), titled: true, translatable: false, sitePreview: false, searchable: false },
-	file: { metadata: z.null(), titled: true, translatable: false, sitePreview: false, searchable: true },
+	/** A PDF that is not a paper: fetched from a URL, or uploaded. */
+	document: { metadata: z.null(), medium: 'text', titled: true, translatable: false, sitePreview: false, searchable: true },
+	/** A generated audio file, such as a podcast. */
+	audio: { metadata: z.null(), medium: 'audio', titled: true, translatable: false, sitePreview: false, searchable: false },
+	image: { metadata: z.null(), medium: 'image', titled: true, translatable: false, sitePreview: false, searchable: false },
 } as const satisfies Record<
 	string,
-	{ metadata: z.ZodType; titled: boolean; translatable: boolean; sitePreview: boolean; searchable: boolean }
+	{
+		metadata: z.ZodType;
+		medium: ResourceMedium;
+		titled: boolean;
+		translatable: boolean;
+		sitePreview: boolean;
+		searchable: boolean;
+	}
 >;
 
 export type ResourceKind = keyof typeof RESOURCE_KINDS;
+export type ResourceMedium = 'text' | 'video' | 'audio' | 'image';
 export type ResourceKindMetadata = z.infer<(typeof RESOURCE_KINDS)[ResourceKind]['metadata']>;
 export const RESOURCE_KIND_NAMES = Object.keys(RESOURCE_KINDS) as ResourceKind[];
 
@@ -114,7 +130,7 @@ export function kindHas<R extends ResourceKindRule>(kind: ResourceKind, rule: R)
 /** The platforms a Resource is recognised on, and the kinds each hosts. A tweet is a post, or a blog when it publishes an X Article. */
 export const RESOURCE_PLATFORM_KINDS = {
 	lesswrong: ['blog'],
-	hackernews: ['forum'],
+	hackernews: ['blog'],
 	twitter: ['post', 'blog'],
 	youtube: ['video'],
 } as const satisfies Record<string, readonly ResourceKind[]>;

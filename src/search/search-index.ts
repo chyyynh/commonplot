@@ -25,7 +25,6 @@ const SearchableResourceKindSchema = z.enum(resourceKindsWhere('searchable') as 
 /** A Resource `r` that has a searchable document. */
 export const SEARCHABLE_RESOURCE_SQL = sql`(
 	${kindWhere(sql`r.kind`, 'searchable')}
-	AND (r.kind <> 'file' OR r.file_type = 'application/pdf')
 	AND (${kindWhere(sql`r.kind`, 'titled', false)} OR BTRIM(COALESCE(r.title, '')) <> '')
 	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = r.id AND body.has_text)
 )`;

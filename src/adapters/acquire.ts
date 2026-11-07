@@ -51,11 +51,11 @@ const DOCUMENT_KINDS = {
 	blocked: 'A blocked page: a login wall, paywall, captcha or bot check instead of the content',
 } as const;
 
-type Identification = { kind: 'blog' | 'file' | 'forum' | 'page'; work: WorkCandidate | null };
+type Identification = { kind: 'blog' | 'document' | 'page'; work: WorkCandidate | null };
 
 /**
  * One Jev call answers what a document is and, when the document names works it may be, which one. A kind is what the
- * document is without a work: a PDF is a file; a web page an article unless it reads as a thread or another kind of page.
+ * document is without a work: a PDF is a document; a web page an article, a thread among them, unless it reads as another kind of page.
  * Jev failing reads as no answer. A `printedWork` is already settled, so Jev is not asked to pick and still reads error and
  * blocked pages.
  */
@@ -68,7 +68,7 @@ async function stageIdentify(
 	processingId: string,
 ): Promise<Identification> {
 	const kindOf = (answer?: string): Identification['kind'] =>
-		document.fileType === PDF_MIME ? 'file' : answer === 'thread' ? 'forum' : answer === 'page' ? 'page' : 'blog';
+		document.fileType === PDF_MIME ? 'document' : answer === 'page' ? 'page' : 'blog';
 	const answers = await stepJson(step, 'identify-document-v1', IDENTIFY_STEP, async () => {
 		const questions = {
 			kind: { type: 'choice' as const, instructions: 'What kind of document is this?', criteria: DOCUMENT_KINDS },
