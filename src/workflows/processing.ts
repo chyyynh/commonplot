@@ -257,9 +257,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						console.error({ tag: 'WORKFLOW', msg: 'Reference enrichment failed', resource_id: resourceId, error: errorMessage(error) });
 					})
 				: undefined;
-		// A new paper's card shows its first page. Reacquiring leaves that alone, so a page taken down stays down.
+		// A paper's card shows its first page; one that already has an image keeps it.
 		const paperPage =
-			scope === 'corpus' && persistence.kind === 'paper' && outcome === 'written' && target.kind !== 'reacquire'
+			scope === 'corpus' && persistence.kind === 'paper' && outcome === 'written'
 				? step
 						.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
 							await stagePaperPage(this.env, resourceId, { replace: false });
