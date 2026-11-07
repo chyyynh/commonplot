@@ -1,9 +1,10 @@
+import { NonRetryableError } from 'cloudflare:workflows';
 import { PAPER_PAGE_SIZE } from '../contracts/image-mapping';
 import { blobKey } from '../contracts/storage-keys';
 import { withCoreDb } from '../store/db';
 import { loadPaperPageSource, writePaperPage } from '../store/resources';
 import { hostedPaperPage } from './image-rehosting';
-import { crawlerUserAgent, fetchOk, limitByteStream } from './response';
+import { crawlerUserAgent, errorMessage, fetchOk, limitByteStream } from './response';
 import { MAX_PDF_BYTES, renderPdfArea } from './zotero-sdt-service';
 
 const PDF_REQUEST_TIMEOUT_MS = 60_000;
@@ -43,13 +44,20 @@ async function firstPageTop(env: CoreEnv, pdfHash: string | null, pdfUrl: string
 
 /**
  * Hosts a corpus paper's first page as its image, the one a card shows. `replace` renders over the image a paper
- * already has; otherwise such a paper is left alone. Null when there is nothing to do or no PDF to read.
+ * already has; otherwise such a paper is left alone. Null when there is nothing to do, no PDF, or a publisher refuses it.
  */
 export async function stagePaperPage(env: CoreEnv, resourceId: string, { replace }: { replace: boolean }) {
 	const paper = await withCoreDb(env, (db) => loadPaperPageSource(db, resourceId));
 	const pdf = paper?.pdfHash ?? paper?.pdfUrl;
 	if (!paper || !pdf || (paper.hasImage && !replace)) return null;
-	const image = await hostedPaperPage(env.IMAGES, resourceId, pdf, () => firstPageTop(env, paper.pdfHash, paper.pdfUrl));
+	const image = await hostedPaperPage(env.IMAGES, resourceId, pdf, () => firstPageTop(env, paper.pdfHash, paper.pdfUrl)).catch(
+		(error: unknown) => {
+			if (!(error instanceof NonRetryableError)) throw error;
+			console.warn({ tag: 'PAPER_PAGE', event: 'pdf_refused', resource_id: resourceId, error: errorMessage(error) });
+			return null;
+		},
+	);
+	if (!image) return null;
 	await withCoreDb(env, (db) => writePaperPage(db, resourceId, image));
 	return image;
 }
