@@ -1,7 +1,8 @@
+import { PAPER_PAGE_SIZE } from '../contracts/image-mapping';
 import { blobKey } from '../contracts/storage-keys';
 import { withCoreDb } from '../store/db';
 import { loadPaperPageSource, writePaperPage } from '../store/resources';
-import { hostedPaperPage, PAPER_PAGE_SIZE } from './image-rehosting';
+import { hostedPaperPage } from './image-rehosting';
 import { crawlerUserAgent, fetchOk, limitByteStream } from './response';
 import { MAX_PDF_BYTES, renderPdfArea } from './zotero-sdt-service';
 

@@ -4,7 +4,7 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { Image, Nodes } from 'mdast';
 import pLimit from 'p-limit';
-import type { HostedResourceImage, ResourceImageSources } from '../contracts/image-mapping';
+import { type HostedResourceImage, PAPER_PAGE_SIZE, type ResourceImageSources } from '../contracts/image-mapping';
 import { parseMarkdown } from '../contracts/markdown';
 import { crawlerUserAgent, errorMessage, fetchOk, limitByteStream } from './response';
 
@@ -121,9 +121,6 @@ async function storedImage(images: ImagesBinding, imageId: string, load: () => P
 		throw new Error(`images_write_error: ${errorMessage(error)}`);
 	}
 }
-
-/** A paper card's image: about the top half of a first page, large enough for a card on a dense screen. */
-export const PAPER_PAGE_SIZE = { width: 640, height: 414 } as const;
 
 /** One stored page per paper and PDF, so another PDF renders anew; `render` runs only when it is missing. */
 export async function hostedPaperPage(images: ImagesBinding, resourceId: string, pdf: string, render: () => Promise<ArrayBuffer>) {

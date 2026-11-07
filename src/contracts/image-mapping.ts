@@ -108,3 +108,6 @@ export function withHostedImages<T extends ResourceImageFields>(resource: T, ima
 		previewImageHeight: preview?.height ?? null,
 	};
 }
+
+/** A paper card's image: about the top half of a first page, large enough for a card on a dense screen. */
+export const PAPER_PAGE_SIZE = { width: 640, height: 414 } as const;
