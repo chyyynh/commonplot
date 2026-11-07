@@ -29,6 +29,7 @@ import { mergeTextNodes } from 'structured-document-text/src/text.js';
 import { cleanText, markdownHtmlContent, stringifyMarkdown } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
+import { referenceFootnoteId } from '../contracts/reference-footnote';
 
 const MAX_DOCUMENT_NODES = 100_000;
 const MAX_DOCUMENT_TEXT_CHARS = 2_000_000;
@@ -509,7 +510,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 		const parsed = referenceLabelAndText(
 			chain.length ? getLogicalBlockText(document, chain[0]!.ref, { include: includeReferencePart }) : nodeText(node),
 		);
-		const key = `sdt-${references.length + 1}`;
+		const key = referenceFootnoteId('sdt', references.length + 1);
 		for (const part of parts) {
 			const partKey = refKey(part.ref);
 			visitedReferencePaths.add(partKey);
@@ -591,7 +592,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 				citationMarkers++;
 				identifiers = [...new Set(targetKeys)].map((key) => {
 					citedKeys.add(key);
-					return `paper-${key}`;
+					return key;
 				});
 			}
 			const url = safeHttpUrl(node.target?.url);
@@ -789,7 +790,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 		if (!citedKeys.has(reference.key)) continue;
 		tree.children.push({
 			type: 'footnoteDefinition',
-			identifier: `paper-${reference.key}`,
+			identifier: reference.key,
 			children: [{ type: 'paragraph', children: [{ type: 'text', value: reference.text }] }],
 		});
 	}

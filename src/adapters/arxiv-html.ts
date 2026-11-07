@@ -6,6 +6,7 @@ import type { FootnoteDefinition, Root } from 'mdast';
 import { cleanText, htmlToMdast, stringifyMarkdown } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
+import { referenceFootnoteId } from '../contracts/reference-footnote';
 import { crawlerUserAgent } from '../services/response';
 import { fetchOk, limitByteStream } from '../services/response';
 import { stepJson } from '../services/workflow-step';
@@ -87,8 +88,7 @@ function bibliography(document: Dom) {
 		})
 		.map((reference, index) => ({
 			...reference,
-			// The persisted reference ordinal, which the reader resolves to its parsed citation.
-			key: `arxiv-${index + 1}`,
+			key: referenceFootnoteId('arxiv', index + 1),
 		}));
 }
 
@@ -98,8 +98,7 @@ function arxivMdast(html: string): Root {
 			span(state, node: HastElement) {
 				const { dataMath, dataDisplay, dataCites, dataNote } = node.properties;
 				if (typeof dataMath === 'string') return { type: dataDisplay === 'block' ? 'math' : 'inlineMath', value: dataMath };
-				if (typeof dataCites === 'string')
-					return dataCites.split(' ').map((key) => ({ type: 'footnoteReference', identifier: `paper-${key}` }));
+				if (typeof dataCites === 'string') return dataCites.split(' ').map((key) => ({ type: 'footnoteReference', identifier: key }));
 				if (typeof dataNote === 'string') return { type: 'footnoteReference', identifier: dataNote };
 				return state.all(node);
 			},
@@ -233,7 +232,7 @@ function arxivHtmlDocument(html: string, url: string) {
 			.filter(({ key }) => citedKeys.has(key))
 			.map(({ key, text }) => ({
 				type: 'footnoteDefinition' as const,
-				identifier: `paper-${key}`,
+				identifier: key,
 				children: [{ type: 'paragraph' as const, children: [{ type: 'text' as const, value: text }] }],
 			})),
 	];
