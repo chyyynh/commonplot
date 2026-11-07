@@ -175,8 +175,8 @@ async function stageUrlAcquisition(
 	const paperIdentifiers = [...(input.identifiers ?? []), ...identifiers];
 	if (paperIdentifiers.length) {
 		const paper = await stagePaper(env, step, { identifiers: paperIdentifiers, processingId: input.processingId });
-		if (!paper) throw new NonRetryableError(`Paper ${input.url} has no readable full text or abstract`);
-		return paper;
+		if (paper) return paper;
+		// With no full text or abstract on record, its own page is what can still be read.
 	}
 	const page = await stageWebAcquisition(env, step, detected.url);
 	if ('redirect' in page) return redirect(page.redirect);
