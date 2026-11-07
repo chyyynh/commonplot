@@ -202,7 +202,6 @@ async function writeCanonicalResource(
 	existing: boolean,
 	subjectResourceId: string | null,
 	fence: number | null,
-	storedObjectId: string | null,
 	requestId: string,
 ) {
 	const columns = sql`
@@ -234,8 +233,8 @@ async function writeCanonicalResource(
 		), written_resource AS (
 			${
 				!existing
-					? sql`INSERT INTO resources (id, stored_object_id, added_by_user_id, ${columns})
-					      VALUES (${resourceId}::uuid, ${storedObjectId}::uuid, ${addedBySql(requestId)}, ${values})`
+					? sql`INSERT INTO resources (id, added_by_user_id, ${columns})
+					      VALUES (${resourceId}::uuid, ${addedBySql(requestId)}, ${values})`
 					: sql`UPDATE resources SET (${columns}) = (${values}), committed_seq = COALESCE(${fence}::integer, committed_seq)
 					      WHERE id = ${resourceId}::uuid`
 			}
@@ -387,8 +386,8 @@ async function claimRow(
 	}
 	const uploadId = target.kind === 'upload' ? target.objectId : target.kind === 'draft' ? target.uploadId : undefined;
 	if (uploadId) {
-		// Core's one read of Web's stored_objects: every Web path that ends a file (a generated file's deletion, an
-		// account purge) marks the object `deleting` in the same transaction, so a ready, locked row is still there.
+		// Core's one read of Web's stored_objects: an account purge, the only way an upload ends, marks its object
+		// `deleting` in the same transaction as it drops the file's Resource, so a ready, locked row still has it.
 		const owned = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${uploadId}::uuid AND status = 'ready' FOR UPDATE`);
 		if (!owned.rows.length) throw new NonRetryableError('Uploaded PDF ownership was deleted');
 	}
@@ -451,7 +450,6 @@ async function writeOriginal(
 			root !== null,
 			subjectResourceId,
 			target.kind === 'existing' ? target.fence : null,
-			target.kind === 'upload' ? target.objectId : null,
 			requestId,
 		);
 	}
