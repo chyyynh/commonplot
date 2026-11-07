@@ -26,7 +26,7 @@ export type ResourcePersistenceTarget =
 	/** `uploadId` is the stored object of an upload that identified this draft. */
 	| Readonly<{ kind: 'draft'; uploadId?: string }>
 	| Readonly<{ kind: 'existing'; resourceId: string; fence: number; force?: boolean }>
-	/** An unidentified upload's file, which shares its stored object's id. */
+	/** An unidentified upload's file Resource, which Core writes with its stored object's id. */
 	| Readonly<{ kind: 'upload'; objectId: string }>;
 
 /** A reacquired original this much shorter than the stored one is kept out unless forced (error or challenge pages). */
@@ -203,6 +203,7 @@ async function writeCanonicalResource(
 	subjectResourceId: string | null,
 	fence: number | null,
 	requestId: string,
+	storedObjectId: string | null,
 ) {
 	const columns = sql`
 		kind, resource_platform, source_name, title, description, url, file_type, pdf_hash, original_lang, published_date,
@@ -233,8 +234,8 @@ async function writeCanonicalResource(
 		), written_resource AS (
 			${
 				!existing
-					? sql`INSERT INTO resources (id, added_by_user_id, ${columns})
-					      VALUES (${resourceId}::uuid, ${addedBySql(requestId)}, ${values})`
+					? sql`INSERT INTO resources (id, added_by_user_id, stored_object_id, ${columns})
+					      VALUES (${resourceId}::uuid, ${addedBySql(requestId)}, ${storedObjectId}::uuid, ${values})`
 					: sql`UPDATE resources SET (${columns}) = (${values}), committed_seq = COALESCE(${fence}::integer, committed_seq)
 					      WHERE id = ${resourceId}::uuid`
 			}
@@ -334,13 +335,12 @@ export async function persistResolvedResource(
 				  AND target_resource_id IS NULL AND source_resource_id <> ${claim.resourceId}::uuid
 			`);
 		const fulfilled = await fulfillRequests(tx, requestId, claim.resourceId);
-		// An upload read as a paper stays its uploader's file, which carries the paper as its subject.
+		// An upload read as a paper is that paper: a file Resource an earlier, unidentified attempt wrote for it goes, and
+		// its search document with it.
 		if (target.kind === 'draft' && target.uploadId) {
-			const { rows } = await tx.execute<{ id: string }>(sql`
-				UPDATE resources SET subject_resource_id = ${claim.resourceId}::uuid, updated_at = NOW()
-				WHERE id = ${target.uploadId}::uuid AND subject_resource_id IS DISTINCT FROM ${claim.resourceId}::uuid
-				RETURNING id::text
-			`);
+			const { rows } = await tx.execute<{ id: string }>(
+				sql`DELETE FROM resources WHERE id = ${target.uploadId}::uuid AND stored_object_id = ${target.uploadId}::uuid RETURNING id::text`,
+			);
 			fulfilled.carriers.push(...rows.map(({ id }) => id));
 		}
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
@@ -387,7 +387,7 @@ async function claimRow(
 	const uploadId = target.kind === 'upload' ? target.objectId : target.kind === 'draft' ? target.uploadId : undefined;
 	if (uploadId) {
 		// Core's one read of Web's stored_objects: an account purge, the only way an upload ends, marks its object
-		// `deleting` in the same transaction as it drops the file's Resource, so a ready, locked row still has it.
+		// `deleting` in the same transaction as it drops the file's Resource, so a ready, locked row still has its owner.
 		const owned = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${uploadId}::uuid AND status = 'ready' FOR UPDATE`);
 		if (!owned.rows.length) throw new NonRetryableError('Uploaded PDF ownership was deleted');
 	}
@@ -396,7 +396,7 @@ async function claimRow(
 	const subjectCandidates = candidates[0] ?? [];
 	// Each candidate is already committed; another attempt finds the same ones.
 	if (target.kind === 'draft' && rootCandidates.length > 1) throw new NonRetryableError('Resolved identity is ambiguous');
-	// An upload's file is the row Web created with the upload.
+	// An unidentified upload's file Resource has its object's id, written by its first attempt.
 	const existingId = target.kind === 'existing' ? target.resourceId : target.kind === 'upload' ? target.objectId : rootCandidates[0]?.id;
 	const root = existingId ? await lockResourceIfAny(tx, existingId) : null;
 	if (target.kind === 'existing' && !root) throw new Error(`Resource ${target.resourceId} was not found`);
@@ -451,6 +451,7 @@ async function writeOriginal(
 			subjectResourceId,
 			target.kind === 'existing' ? target.fence : null,
 			requestId,
+			target.kind === 'upload' ? target.objectId : null,
 		);
 	}
 	if (target.kind === 'existing')

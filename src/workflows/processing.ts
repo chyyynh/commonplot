@@ -184,8 +184,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			}
 		}
 		// Where this attempt writes. Reacquiring an existing Resource claims a fencing token, so it commits only if no newer
-		// attempt has committed first. An upload runs one attempt at a time: an identified one writes its paper, which the
-		// uploader's file then carries, and any other writes that file.
+		// attempt has committed first. An upload runs one attempt at a time: an identified one writes its paper, and any
+		// other writes the upload's file Resource. Web then files whichever it is, as for a link.
 		const persistenceTarget: ResourcePersistenceTarget =
 			target.kind === 'draft'
 				? { kind: 'draft' }
@@ -265,7 +265,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 							console.error({ tag: 'WORKFLOW', msg: 'Paper page failed', resource_id: resourceId, error: errorMessage(error) });
 						})
 				: undefined;
-		// Attaching a subject rewrote its carrier's search document, so the carrier syncs too.
+		// Attaching a subject rewrote its carrier's search document, and a replaced upload file's goes, so those sync too.
 		const searchSyncIds = [resourceId, ...carriers];
 		// Every handoff runs to completion even when an independent one fails.
 		const followups = await Promise.allSettled([
