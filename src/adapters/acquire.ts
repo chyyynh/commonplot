@@ -135,7 +135,7 @@ async function stageIdentify(
  */
 async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDocument, processingId: string): Promise<AcquiredResource> {
 	const { printed, ...read } = document;
-	const candidates = printed ? await stageWorkCandidates(step, printed, processingId) : [];
+	const candidates = printed ? await stageWorkCandidates(step, printed, read.content, processingId) : [];
 	const printedWork = printed ? printedWorkMatch(printed, candidates) : null;
 	const { kind, work } = await stageIdentify(env, step, document, printedWork ? [] : candidates, printedWork, processingId);
 	if (work) {

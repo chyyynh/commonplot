@@ -379,6 +379,7 @@ export async function stagePaper(
 }
 
 const MAX_WORK_CANDIDATES = 6;
+const DOCUMENT_LEAD_CHARS = 400;
 
 /**
  * The works a PDF may be: those whose DOI or arXiv id it prints, as doi.org describes them, and Crossref's matches for the
@@ -396,13 +397,33 @@ export function printedWorkMatch(printed: NonNullable<ReadDocument['printed']>, 
 	return candidates.find((candidate) => dois.includes(candidate.doi) && normalizeBibliographicText(candidate.title) === title) ?? null;
 }
 
-export async function stageWorkCandidates(step: WorkflowStep, printed: NonNullable<ReadDocument['printed']>, processingId: string) {
+/** A document's opening as plain text: its byline, affiliation and venue line tell a generic title's work apart. */
+function documentLead(content: string) {
+	return content
+		.replace(/<[^>]*>|[*_#`>|[\]()]/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim()
+		.slice(0, DOCUMENT_LEAD_CHARS);
+}
+
+/**
+ * Crossref's matches are searched by the printed title alone and again with the document's opening: the opening finds a
+ * generic title's work ("Complexity and Self-organization" in an encyclopedia), and it pushes other titles' works down.
+ */
+export async function stageWorkCandidates(
+	step: WorkflowStep,
+	printed: NonNullable<ReadDocument['printed']>,
+	content: string,
+	processingId: string,
+) {
 	const dois = printedDois(printed);
 	if (!dois.length && !printed.title) return [];
-	return stepJson(step, 'find-work-candidates-v1', PAPER_METADATA_STEP, async () => {
+	return stepJson(step, 'find-work-candidates-v2', PAPER_METADATA_STEP, async () => {
+		const lead = documentLead(content);
 		const found = await Promise.allSettled([
 			...dois.map((doi) => lookupDoiWork(doi)),
 			printed.title ? searchCrossrefWorks(printed.title) : [],
+			printed.title && lead ? searchCrossrefWorks(`${printed.title} ${lead}`) : [],
 		]);
 		const candidates = new Map<string, WorkCandidate>();
 		for (const result of found) {
