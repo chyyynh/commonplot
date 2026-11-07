@@ -8,6 +8,7 @@ import { runMonitors } from './monitors';
 import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
 import { consumeSearchSyncBatch } from './search/sync-consumer';
 import { matchEntities } from './services/entities';
+import { stagePaperPage } from './services/paper-page';
 import { withCoreDb } from './store/db';
 import { importProgress } from './store/derivations';
 import { findResourcesByUrls } from './store/resources';
@@ -95,6 +96,11 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 			admitRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: id, ...(forced ? { force: true } : {}) } }]),
 		);
 		return leads[0]?.workflowId ?? null;
+	}
+
+	/** Renders a corpus paper's first page over its image, for papers that arrived before this and after a design change. */
+	renderPaperPage(resourceId: string) {
+		return stagePaperPage(this.env, z.uuid().parse(resourceId), { replace: true });
 	}
 
 	/** A reader's full translation into `lang`. The app Worker checks entitlement and bills an admitted request. */

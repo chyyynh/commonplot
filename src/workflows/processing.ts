@@ -10,6 +10,7 @@ import { creatorName } from '../contracts/resource-kinds';
 import { blobKey } from '../contracts/storage-keys';
 import { enqueueMonitorDrafts } from '../monitors/admission';
 import { stageResourceImages } from '../services/image-rehosting';
+import { stagePaperPage } from '../services/paper-page';
 import { errorMessage, namedErrorMessage } from '../services/response';
 import { STORAGE_STEP, timedStep } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
@@ -25,6 +26,9 @@ import { deriveResource } from './derivation';
 import { stageResourceReferences } from './references';
 import { admitRequests } from './requests';
 import { admitTranslation } from './translation';
+
+/** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
+const PAPER_PAGE_STEP = { retries: { limit: 1, delay: '30 seconds', backoff: 'constant' }, timeout: '5 minutes' } as const;
 
 /** The published Resource, or a run a newer attempt replaced. */
 type ResourceProcessingOutput =
@@ -253,6 +257,17 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						console.error({ tag: 'WORKFLOW', msg: 'Reference enrichment failed', resource_id: resourceId, error: errorMessage(error) });
 					})
 				: undefined;
+		// A new paper's card shows its first page. Reacquiring leaves that alone, so a page taken down stays down.
+		const paperPage =
+			scope === 'corpus' && persistence.kind === 'paper' && outcome === 'written' && target.kind !== 'reacquire'
+				? step
+						.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
+							await stagePaperPage(this.env, resourceId, { replace: false });
+						})
+						.catch((error: unknown) => {
+							console.error({ tag: 'WORKFLOW', msg: 'Paper page failed', resource_id: resourceId, error: errorMessage(error) });
+						})
+				: undefined;
 		// A private Resource keeps a document vector for its owner's interests. Attaching a subject rewrote its
 		// carrier's search document, so the carrier syncs too.
 		const searchSyncIds = [resourceId, ...carriers];
@@ -305,7 +320,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				: undefined,
 		]);
 		await Promise.all(derivations.map(({ done }) => done));
-		await references;
+		await Promise.all([references, paperPage]);
 		// The Resource is published, so a lost handoff is logged rather than failing the import that already landed.
 		const failures = followups.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []));
 		if (failures.length) console.error({ tag: 'WORKFLOW', msg: 'Follow-up dispatch failed', resource_id: resourceId, errors: failures });

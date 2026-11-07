@@ -9,7 +9,7 @@ import { coreExports } from '../exports.ts';
 import { errorMessage, limitByteStream, readBoundedResponseText, statusError } from './response.ts';
 import { stepJson } from './workflow-step.ts';
 
-const MAX_PDF_BYTES = 25 * 1024 * 1024;
+export const MAX_PDF_BYTES = 25 * 1024 * 1024;
 import {
 	normalizeStructuredPdf,
 	parseStructuredPdfDocumentJson,
@@ -99,6 +99,27 @@ function cropPng(row: Record<string, unknown>): Buffer {
 		throw new Error('Zotero crop response is not a bounded PNG');
 	}
 	return png;
+}
+
+/** One area of a PDF's page as a PNG, from a stream of exactly `byteLength` bytes. */
+export async function renderPdfArea(
+	input: ReadableStream<Uint8Array>,
+	byteLength: number,
+	area: Readonly<{ pageIndex: number; rect: readonly number[] }>,
+): Promise<Buffer> {
+	const response = await coreExports.ZoteroSdt.getByName(ZOTERO_SDT_CONTAINER_NAME).request('render-areas', input, byteLength, {
+		'x-pdf-crops': JSON.stringify([{ id: 'area', ...area }]),
+	});
+	if (!response.ok) {
+		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'Zotero source crop error');
+		throw statusError(response.status, [400, 413, 415, 422], `Zotero source crop failed with ${response.status}: ${body}`);
+	}
+	for await (const value of cropResponseRows(response)) {
+		const row = value as Record<string, unknown>;
+		if (typeof row.error === 'string') throw new Error(row.error.slice(0, MAX_ERROR_BODY_BYTES));
+		return cropPng(row);
+	}
+	throw new Error('Zotero crop batch returned nothing');
 }
 
 /** Materialize Zotero Reading Mode source crops beside the private PDF. */

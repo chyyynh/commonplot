@@ -213,11 +213,13 @@ async function writeCanonicalResource(
 		og_image_url, og_image_width, og_image_height, kind_metadata, subject_resource_id, text_hash, quality_score,
 		scraped_date, updated_at
 	`;
+	// A paper's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
+	const keepsImage = existing && resource.kind === 'paper';
 	const preview = await articlePreview(db, resourceId, resource);
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${resource.url},
 		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
-		${preview.url}, ${preview.width}, ${preview.height},
+		${keepsImage ? sql`og_image_url, og_image_width, og_image_height` : sql`${preview.url}, ${preview.width}, ${preview.height}`},
 		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${subjectResourceId}::uuid,
 		(SELECT MD5(jsonb_build_array(lang, title, content)::text) FROM incoming),
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
@@ -495,6 +497,27 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	const url = ResourceUrlSchema.safeParse(rows[0].url).data;
 	if (!url) throw new NonRetryableError(`Resource ${resourceId} has no valid external HTTP URL and cannot be reacquired`);
 	return { url, identifiers: ResourceIdentifiersSchema.parse(rows[0].identifiers) };
+}
+
+/** Where a corpus paper's PDF is: stored by its bytes, or only linked. */
+export async function loadPaperPageSource(db: NodePgDatabase, resourceId: string) {
+	const { rows } = await db.execute<{ pdfHash: string | null; pdfUrl: string | null; hasImage: boolean }>(sql`
+		SELECT pdf_hash AS "pdfHash", kind_metadata->>'pdfUrl' AS "pdfUrl", og_image_url IS NOT NULL AS "hasImage"
+		FROM resources WHERE id = ${resourceId}::uuid AND kind = 'paper' AND scope = 'corpus'
+	`);
+	return rows[0] ?? null;
+}
+
+export async function writePaperPage(
+	db: NodePgDatabase,
+	resourceId: string,
+	image: Readonly<{ deliveryUrl: string; width: number; height: number }>,
+) {
+	await db.execute(sql`
+		UPDATE resources SET og_image_url = ${image.deliveryUrl}, og_image_width = ${image.width}, og_image_height = ${image.height},
+			updated_at = NOW()
+		WHERE id = ${resourceId}::uuid
+	`);
 }
 
 const NO_PREVIEW = { url: null, width: null, height: null } as const;
