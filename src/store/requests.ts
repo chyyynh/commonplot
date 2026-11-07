@@ -189,11 +189,26 @@ export async function recordFulfilledMonitorRequests(
 }
 
 /**
+ * Settling takes the lead's key lock, as joining does: a request recorded meanwhile either sees the lead pending and is
+ * settled with it here, or sees it settled and leads its own acquisition. Without it a joiner could commit after this
+ * settle read the waiting rows, and wait with no lead.
+ */
+async function lockLeadKey(tx: NodePgDatabase, requestId: string) {
+	const { rows } = await tx.execute<{ key: string }>(sql`SELECT target_key AS key FROM resource_requests WHERE id = ${requestId}::uuid`);
+	await lockKeys(
+		tx,
+		'commonplot:request:',
+		rows.map(({ key }) => key),
+	);
+}
+
+/**
  * In the transaction that wrote or kept the Resource: settles every request waiting on the lead's key; a fulfilled monitor
  * request records where the Resource was discovered. A carrier whose text is unchanged gains it as its subject. Returns
  * the carriers that gained the subject, and the user imports Web saves next.
  */
 export async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string) {
+	await lockLeadKey(tx, requestId);
 	const { rows } = await tx.execute<{
 		id: string;
 		requester: Requester['requester'];
@@ -248,14 +263,17 @@ export async function fulfillRequests(tx: NodePgDatabase, requestId: string, res
  * already written is fulfilled instead. A monitor request retries after a doubling wait; any other gives up.
  */
 export async function failRequests(db: NodePgDatabase, requestId: string, error: string, alone = false) {
-	await db.execute(sql`
+	await db.transaction(async (tx) => {
+		await lockLeadKey(tx, requestId);
+		await tx.execute(sql`
 		UPDATE resource_requests SET
 			status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
 			attempts = attempts + 1, error = LEFT(${error}, 500), updated_at = NOW(),
 			retry_after = CASE WHEN requester = 'monitor' THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
 		WHERE status = 'pending'
 		  AND (id = ${requestId}::uuid OR (${!alone} AND target_key = (SELECT target_key FROM resource_requests WHERE id = ${requestId}::uuid)))
-	`);
+		`);
+	});
 }
 
 /**
