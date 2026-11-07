@@ -461,8 +461,8 @@ async function writeOriginal(
 				FROM jsonb_to_recordset(${JSON.stringify(resource.resourceIdentifiers)}::jsonb) AS incoming(scheme text, value text, preferred boolean)
 				ON CONFLICT (scheme, value) DO NOTHING
 			`);
-		// A kept full text without a PDF of its own, such as arXiv HTML, still gains the copy for the PDF view.
-		if (resource.pdfHash)
+		// A kept full text without a PDF of its own, such as arXiv HTML, still gains a copy of about its length for the PDF view.
+		if (resource.pdfHash && resource.content.length >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO)
 			await tx.execute(sql`UPDATE resources SET pdf_hash = ${resource.pdfHash} WHERE id = ${resourceId}::uuid AND pdf_hash IS NULL`);
 	}
 	return null;

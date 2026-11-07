@@ -26,6 +26,8 @@ const JEV_TEXT_CHARS = 3_000;
 const IDENTIFY_STEP = { retries: { limit: 2, delay: '5 seconds', backoff: 'exponential' }, timeout: '60 seconds' } as const;
 /** Jev calls a document a paper from this probability; on 41 PDFs no non-paper scored above 0.62. */
 const PAPER_CONFIDENCE = 0.7;
+/** An uploaded PDF with less text than this is not taken for the paper it names. */
+const MIN_UPLOADED_PAPER_CHARS = 2_000;
 /** An error or bot-check page fails its acquisition only when Jev is this sure; a wrong guess would fail a real page. */
 const ERROR_PAGE_CONFIDENCE = 0.8;
 /** Jev picks a candidate work from this probability; on 41 PDFs every pick it made was right. */
@@ -140,7 +142,8 @@ async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDoc
 	const candidates = printed ? await stageWorkCandidates(step, printed, processingId) : [];
 	const printedWork = printed ? printedWorkMatch(printed, candidates) : null;
 	const { kind, work } = await stageIdentify(env, step, document, printedWork ? [] : candidates, printedWork, processingId);
-	if (work) {
+	// What becomes a paper is public, and a few lines can name a paper without being one: they stay a private file.
+	if (work && (read.url !== null || read.content.length >= MIN_UPLOADED_PAPER_CHARS)) {
 		const identifiers = paperIdentifiersFromIdentity({ doi: work.doi });
 		const source = read.fileType === PDF_MIME ? { pdf: read } : { page: read };
 		const paper = await stagePaper(env, step, { identifiers, ...source, candidate: work, processingId });
