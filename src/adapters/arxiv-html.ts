@@ -141,7 +141,6 @@ function arxivHtmlDocument(html: string, url: string) {
 	});
 	const references = bibliography(document);
 	const referenceKeys = new Map(references.map(({ id, key }) => [id, key]));
-	const citedKeys = new Set<string>();
 	const notes: { id: string; html: string }[] = [];
 
 	for (const element of article.querySelectorAll(REMOVED_SELECTORS)) element.remove();
@@ -170,7 +169,6 @@ function arxivHtmlDocument(html: string, url: string) {
 		const anchors = [...cite.querySelectorAll('a[href^="#bib."]')];
 		const keys = anchors.flatMap((anchor) => referenceKeys.get(anchor.getAttribute('href')!.slice(1)) ?? []);
 		if (!keys.length) continue;
-		for (const key of keys) citedKeys.add(key);
 		const words = cleanText(cite.textContent)
 			.replace(/[\d\s[\](),;–-]/gu, '')
 			.trim();
@@ -222,20 +220,12 @@ function arxivHtmlDocument(html: string, url: string) {
 	}
 
 	const tree = arxivMdast(article.innerHTML);
-	const definitions: FootnoteDefinition[] = [
-		...notes.map(({ id, html }) => ({
-			type: 'footnoteDefinition' as const,
-			identifier: id,
-			children: arxivMdast(`<p>${html}</p>`).children as FootnoteDefinition['children'],
-		})),
-		...references
-			.filter(({ key }) => citedKeys.has(key))
-			.map(({ key, text }) => ({
-				type: 'footnoteDefinition' as const,
-				identifier: key,
-				children: [{ type: 'paragraph' as const, children: [{ type: 'text' as const, value: text }] }],
-			})),
-	];
+	// A citation's entry lives in `references`, not the body: readers add it back beside the text.
+	const definitions: FootnoteDefinition[] = notes.map(({ id, html }) => ({
+		type: 'footnoteDefinition' as const,
+		identifier: id,
+		children: arxivMdast(`<p>${html}</p>`).children as FootnoteDefinition['children'],
+	}));
 	tree.children.push(...definitions);
 	const content = stringifyMarkdown(tree).trim();
 	if (!title || content.length < MIN_ARXIV_BODY_CHARS) return null;

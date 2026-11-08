@@ -1,7 +1,9 @@
 /**
- * A cited bibliography entry is a Markdown footnote whose identifier names its `resource_references` row:
+ * A citation is a Markdown footnote reference whose identifier names its `resource_references` row:
  * `[^paper-arxiv-12]` is the paper's 12th reference, read from arXiv's HTML (`sdt` from its PDF).
- * The identifiers are stored in Resource bodies and their translations, so the format never changes.
+ * The body stores only the marker; readers add the entry from that row (bodies stored before
+ * 2026-11-08 also carry it as the footnote's definition). The identifiers are stored in Resource
+ * bodies and their translations, so the format never changes.
  */
 export type ReferenceSource = 'arxiv' | 'sdt';
 

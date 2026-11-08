@@ -552,7 +552,6 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 	}
 	const renderedPartPaths = new Set<string>();
 	let citationMarkers = 0;
-	const citedKeys = new Set<string>();
 	function inline(nodes: readonly SdtNode[], inheritedItalic = false): PhrasingContent[] {
 		const children: PhrasingContent[] = [];
 		const ignoredReferences = statisticalReferenceNodes(nodes, referenceKeyByPath);
@@ -590,10 +589,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 				citationMarkers < MAX_CITATION_MARKERS
 			) {
 				citationMarkers++;
-				identifiers = [...new Set(targetKeys)].map((key) => {
-					citedKeys.add(key);
-					return key;
-				});
+				identifiers = [...new Set(targetKeys)];
 			}
 			const url = safeHttpUrl(node.target?.url);
 			const text = (part: string) => ({
@@ -784,16 +780,8 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 		}
 		tree.children.push({ type: 'footnoteDefinition', identifier: noteFootnoteId(key), children });
 	}
-	// Citation identity is native Markdown, so removing images or translating prose
-	// never requires remapping character offsets. The printed bibliography stays intact.
-	for (const reference of references) {
-		if (!citedKeys.has(reference.key)) continue;
-		tree.children.push({
-			type: 'footnoteDefinition',
-			identifier: reference.key,
-			children: [{ type: 'paragraph', children: [{ type: 'text', value: reference.text }] }],
-		});
-	}
+	// A citation is its native Markdown marker, so removing images or translating prose never remaps
+	// offsets; its entry lives in `references`, and readers add it back beside the text.
 	const markdown = stringifyMarkdown(tree);
 	const visual = {
 		planned: visualPlan.crops.length,
