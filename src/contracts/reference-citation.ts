@@ -6,8 +6,6 @@ export type ReferenceCitation = {
 	year: number | null;
 	/** The entry's author list as printed, for readers that show the full citation. */
 	authors: string | null;
-	leadAuthor: string | null;
-	hasCoauthors: boolean;
 	venue: string | null;
 };
 
@@ -23,9 +21,6 @@ const SURNAME_FIRST_LIST = new RegExp(
 	String.raw`^${SURNAME}(?:,\s*|\s+)${INITIALS}(?:${AUTHOR_SEPARATOR}${SURNAME}(?:,\s*|\s+)${INITIALS})*(?:,?\s*et\s+al\.)?`,
 	'u',
 );
-const SURNAME_FIRST_START = new RegExp(String.raw`^${SURNAME}(?:,\s*|\s+)${INITIALS}`, 'u');
-const SURNAME_START = new RegExp(`^${SURNAME}`, 'u');
-const WHOLE_PARTICLE = new RegExp(`^${PARTICLE}$`, 'u');
 const WHOLE_YEAR = new RegExp(`^${YEAR}$`, 'u');
 const TRAILING_DATE = new RegExp(String.raw`,\s*(?:\p{Lu}\p{Ll}+\.?\s+\d{1,2},\s*)?${YEAR}[a-z]?$`, 'u');
 // Global patterns only for matchAll and replace, which never keep lastIndex across calls.
@@ -38,8 +33,6 @@ const LEADING_YEAR = new RegExp(
 	'iu',
 );
 const PSEUDO_AUTHORS = new Set(['online', 'anonymous', 'n.d', 'unknown', 'website', 'web']);
-const ORGANIZATION =
-	/\b(?:Corporation|Corp|Inc|Ltd|LLC|Team|Collaboration|Research|Institute|University|Foundation|Labs?|Group|Committee|Association|Organi[sz]ation|Council|Project|Systems|Agency|Department|Office|Commission|Consortium|Society|Network)\b/u;
 
 function trimPunctuation(value: string): string {
 	return cleanText(value)
@@ -68,35 +61,14 @@ function sentenceEnd(value: string): number {
 	return Number.isFinite(question) ? question + 1 : -1;
 }
 
-function authorSummary(
-	authors: string,
-	surnameFirst = SURNAME_FIRST_START.test(authors),
-): Pick<ReferenceCitation, 'authors' | 'leadAuthor' | 'hasCoauthors'> {
-	const hasEtAl = /\bet\s+al\b/u.test(authors);
+/** The author list as printed, or null for a placeholder such as `Anonymous`. */
+function printedAuthors(authors: string): string | null {
 	const body = cleanText(authors.replace(/,?\s*\bet\s+al\b\.?/gu, '')).replace(/[.,;]$/u, '');
-	if (!body || PSEUDO_AUTHORS.has(body.toLowerCase())) return { authors: null, leadAuthor: null, hasCoauthors: false };
+	if (!body || PSEUDO_AUTHORS.has(body.toLowerCase())) return null;
 	// The year split can take the final initial's period: `Cai, J. (2024)` → `Cai, J`.
-	const printed = cleanText(authors)
+	return cleanText(authors)
 		.replace(/[,;:]$/u, '')
 		.replace(/(\p{Lu}\.[^]*\s\p{Lu})$/u, '$1.');
-	if (surnameFirst) {
-		const surname = SURNAME_START.exec(body)?.[0] ?? null;
-		const rest = surname ? body.slice(surname.length) : '';
-		return { authors: printed, leadAuthor: surname, hasCoauthors: hasEtAl || /&|\band\b|;|,\s*\p{Lu}\p{Ll}/u.test(rest) };
-	}
-	const entries = body
-		.split(/\s*(?:,\s*and\s+|,\s+|\s+and\s+|\s*&\s*)\s*/u)
-		.map((entry) => entry.trim())
-		.filter(Boolean);
-	const first = entries[0] ?? body;
-	const hasCoauthors = hasEtAl || entries.length > 1;
-	if (entries.length === 1 && (ORGANIZATION.test(first) || !/\s/u.test(first)))
-		return { authors: printed, leadAuthor: first, hasCoauthors };
-	const tokens = first.split(/\s+/u);
-	let start = tokens.length - 1;
-	while (start > 0 && WHOLE_PARTICLE.test(tokens[start - 1]!)) start -= 1;
-	const surname = tokens.slice(start).join(' ');
-	return { authors: printed, leadAuthor: /\p{L}{2}/u.test(surname) ? surname : null, hasCoauthors };
 }
 
 function normalizeVenue(value: string): string | null {
@@ -154,7 +126,7 @@ export function parseReferenceCitation(
 	const year = marked.year === undefined ? null : citationYear(cleanText(marked.year));
 	return {
 		...parsed,
-		...(authors ? authorSummary(authors) : {}),
+		...(authors ? { authors: printedAuthors(authors) } : {}),
 		...(title ? { title } : {}),
 		...(year ? { year } : {}),
 	};
@@ -169,7 +141,7 @@ function parsePrintedCitation(value: string): ReferenceCitation {
 			(ieee[3]!.split(LOCATOR_CUT)[0] ?? '').split(/,\s*(?:vol\.|no\.|pp\.|\p{Lu}\p{Ll}+\.?\s+\d|\d)/u)[0] ?? '',
 		);
 		return {
-			...authorSummary(ieee[1]!),
+			authors: printedAuthors(ieee[1]!),
 			year: citationYear(text),
 			title: trimPunctuation(ieee[2]!) || null,
 			venue: venue && !/^(?:\p{Lu}\p{Ll}+\.?\s+)?\d/u.test(venue) ? venue : null,
@@ -179,7 +151,7 @@ function parsePrintedCitation(value: string): ReferenceCitation {
 	const leadingYear = LEADING_YEAR.exec(text);
 	if (leadingYear && looksLikeAuthorList(leadingYear[1]!)) {
 		return {
-			...authorSummary(leadingYear[1]!),
+			authors: printedAuthors(leadingYear[1]!),
 			year: parseYear(leadingYear[2]),
 			...titleAndVenue(text.slice(leadingYear[0].length)),
 		};
@@ -197,7 +169,7 @@ function parsePrintedCitation(value: string): ReferenceCitation {
 	const parsed = titleAndVenue(authors ? text.slice(authorEnd).replace(/^[.\s]+/u, '') : text);
 	const year = citationYear(text);
 	return {
-		...(authors ? authorSummary(authors, surnameFirst.length >= 4) : { authors: null, leadAuthor: null, hasCoauthors: false }),
+		authors: authors ? printedAuthors(authors) : null,
 		year,
 		...parsed,
 	};
