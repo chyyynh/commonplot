@@ -29,7 +29,6 @@ export type SummaryCard = Readonly<{ title?: string; summary: string }>;
 /** In a re-opened derivation's upsert: the text it has stays only while it read the same input. */
 const KEEP_TEXT_OF_SAME_INPUT = sql`title = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.title END,
 			summary = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.summary END,
-			content = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.content END,
 			tree = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.tree END`;
 
 /**
