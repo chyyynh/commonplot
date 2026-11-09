@@ -11,7 +11,7 @@ import { parseMarkdown as parseDialect, stringifyMarkdown } from '../contracts/m
 import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from './ai-model';
 import { errorMessage } from './response';
 
-// Batches are sized by source length (about 1k source tokens) so a response, reasoning included, stays far below its cap.
+// Batches are sized by source length (about 1k source tokens) so a response stays far below its cap.
 // Fewer, larger calls: the output budget for a full batch still fits the model's cap.
 const MAX_BATCH_CHARACTERS = 7_000;
 const MAX_BATCH_SEGMENTS = 40;
@@ -664,7 +664,7 @@ async function translateMarkdownBatch(
 		? `${target.system}\n\nThe previous translation of this segment broke the format contract. Keep every tag and placeholder exactly once.`
 		: target.system;
 	const resourceId = document.id;
-	// Room for a complete translation of this batch plus low-effort reasoning. A degenerate, repeating response stops
+	// Room for a complete translation of this batch. A degenerate, repeating response stops
 	// here and its segments retry alone instead of running to the global cap.
 	const characters = batch.segments.reduce((total, segment) => total + segment.text.length, 0);
 	// A capped or malformed reply throws AiOutputError, which retries the batch's segments alone.

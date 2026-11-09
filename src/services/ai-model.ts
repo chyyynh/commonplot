@@ -1,11 +1,11 @@
 import type { WorkflowDynamicDelayContext } from 'cloudflare:workers';
 import { z } from 'zod';
 
-export const CORE_TEXT_MODEL = '@cf/zai-org/glm-5.3-flash';
+export const CORE_TEXT_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1017';
 
-// GLM on Workers AI ignores `reasoning_effort: null` and `enable_thinking: false`: unbounded thinking spends the whole
-// output budget and leaves no answer. Low effort keeps the thinking to a few sentences.
-export const CORE_TEXT_REASONING = 'low';
+// DeepSeek defaults to high effort, and even `low` can think through a whole batch's output budget and leave no
+// answer. Translation needs no reasoning, so it is off.
+export const CORE_TEXT_REASONING = 'none';
 
 export type GatewayMetadata = NonNullable<GatewayOptions['metadata']>;
 type AiEnv = Pick<CoreEnv, 'AI' | 'AI_GATEWAY_ENVIRONMENT'>;
