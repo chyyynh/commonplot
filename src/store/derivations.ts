@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { bodyTree } from '../contracts/body';
+import type { Root } from 'mdast';
 import {
 	AUTOMATIC_TRANSLATION_LANGS,
 	CONTENT_TRANSLATION_LANGS,
@@ -85,8 +85,11 @@ async function lockDerivedText(tx: NodePgDatabase, resourceId: string, inputHash
 	return rows.length > 0;
 }
 
-/** What a derivation wrote: a card's title and summary, or a translation's content. */
-type DerivedText = Readonly<{ title?: string; summary?: string; content?: string }>;
+/** What a derivation wrote: a card's title and summary, or a translation's tree and the Markdown made from it. */
+type DerivedText = Readonly<{ title?: string; summary?: string; translation?: TranslatedContent }>;
+
+/** A content translation: its mdast tree, and `content`, the Markdown generated from it. */
+export type TranslatedContent = Readonly<{ tree: Root; content: string }>;
 
 /** Settles a derivation as done, if run `runId` still holds it; without `text` it keeps the text it has. */
 export async function settleDerivation(
@@ -97,13 +100,12 @@ export async function settleDerivation(
 	text: DerivedText | null = null,
 ) {
 	const writes = text !== null;
-	// Present exactly when `content` is, as `resource_derivations_tree_check` requires.
-	const tree = text?.content == null ? null : JSON.stringify(bodyTree(text.content));
+	const tree = text?.translation ? JSON.stringify(text.translation.tree) : null;
 	const { rows } = await tx.execute<{ kind: string }>(sql`
 		UPDATE resource_derivations SET status = 'done',
 			title = CASE WHEN ${writes}::boolean THEN ${text?.title ?? null} ELSE title END,
 			summary = CASE WHEN ${writes}::boolean THEN ${text?.summary ?? null} ELSE summary END,
-			content = CASE WHEN ${writes}::boolean THEN ${text?.content ?? null} ELSE content END,
+			content = CASE WHEN ${writes}::boolean THEN ${text?.translation?.content ?? null} ELSE content END,
 			tree = CASE WHEN ${writes}::boolean THEN ${tree}::jsonb ELSE tree END,
 			run_id = NULL, retry_at = NULL, error = NULL, updated_at = NOW()
 		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND run_id = ${runId}
@@ -368,7 +370,8 @@ type ResourceTranslationInput = ResourceTranslationCandidate & {
 	title: string;
 	/** The card's summary in the target language, when derived already. */
 	summary: string | null;
-	content: string;
+	/** The original's body, null without one. */
+	tree: Root | null;
 };
 
 /** What a translation of the text `inputHash` names reads; null once that text is replaced or it is not translatable. */
@@ -383,7 +386,7 @@ export async function loadResourceTranslationInput(
 			${CANDIDATE_COLUMNS},
 			COALESCE(NULLIF(BTRIM(card.title), ''), resource.title, '') AS title,
 			card.summary,
-			COALESCE(original.markdown, '') AS content
+			original.tree
 		FROM resources resource
 		LEFT JOIN resource_content original ON original.resource_id = resource.id
 		LEFT JOIN resource_derivations card
@@ -400,9 +403,9 @@ export async function persistMachineTranslation(
 	resourceId: string,
 	lang: ContentTranslationLang,
 	runId: string,
-	content: string,
+	translation: TranslatedContent,
 ): Promise<boolean> {
-	return settleDerivation(db, resourceId, { kind: 'translation', lang }, runId, { content });
+	return settleDerivation(db, resourceId, { kind: 'translation', lang }, runId, { translation });
 }
 
 /**

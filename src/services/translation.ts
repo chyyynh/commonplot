@@ -1,13 +1,14 @@
-// Translation, knowing nothing of what it translates: a Markdown document into a content translation language.
-// A document is split into prose segments whose formatting becomes numbered tags and whose code, math and links become
-// placeholders the model keeps; each translated segment must give back every tag and placeholder, and the document is
-// rebuilt from the source tree, so the model never changes its structure.
+// Translation, knowing nothing of what it translates: a document's mdast tree into a content translation language.
+// A document is split into prose segments whose formatting becomes numbered tags and whose code, math, links and
+// citations become placeholders the model keeps; each translated segment must give back every tag and placeholder, and
+// the translated tree is the source tree with its prose replaced, so the model never changes its structure.
 import type { WorkflowStep } from 'cloudflare:workers';
-import type { Heading, Nodes, Paragraph, Parents, PhrasingContent, Root, RootContent, TableCell, Text } from 'mdast';
+import type { Heading, Nodes, Paragraph, Parents, PhrasingContent, Root, TableCell, Text } from 'mdast';
 import pLimit from 'p-limit';
 import { z } from 'zod';
 import type { ContentTranslationLang } from '../contracts/languages';
-import { parseMarkdown as parseDialect, stringifyMarkdown } from '../contracts/markdown';
+import { stringifyMarkdown } from '../contracts/markdown';
+import type { TranslatedContent } from '../store/derivations';
 import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from './ai-model';
 import { errorMessage } from './response';
 
@@ -27,14 +28,11 @@ const BLANK_LINE = /\n[\t ]*\n/u;
 
 type ProseBlock = Heading | Paragraph | TableCell;
 
-type BlockShape = Readonly<{ type: 'heading'; depth: Heading['depth'] } | { type: 'paragraph' } | { type: 'tableCell' }>;
-
 type MarkedInline = Readonly<{ kind: 'atom' | 'tag'; node: PhrasingContent }>;
 
 type MarkdownTranslationSegment = Readonly<{
 	/** Model-facing hints for `{{n}}` atoms whose wording shapes the sentence, such as code or formulas. */
 	atoms: Readonly<Record<string, string>>;
-	block: BlockShape;
 	context: string | null;
 	id: string;
 	inlines: Readonly<Record<string, MarkedInline>>;
@@ -63,7 +61,7 @@ type VisitContext = Readonly<{
 }>;
 
 class MarkdownTranslationInvariantError extends Error {
-	readonly code: 'invalid-result' | 'markdown-structure-changed' | 'source-not-roundtrippable';
+	readonly code: 'invalid-result';
 
 	constructor(code: MarkdownTranslationInvariantError['code'], message: string) {
 		super(message);
@@ -72,48 +70,8 @@ class MarkdownTranslationInvariantError extends Error {
 	}
 }
 
-function parseMarkdown(markdown: string): Root {
-	const tree = parseDialect(markdown);
-	const offsets = currencyDelimiterOffsets(tree, markdown);
-	if (!offsets.length) return tree;
-	let escaped = markdown;
-	for (const offset of offsets.sort((left, right) => right - left)) {
-		escaped = `${escaped.slice(0, offset)}\\${escaped.slice(offset)}`;
-	}
-	return parseDialect(escaped);
-}
-
 function isParent(node: Nodes): node is Parents {
 	return 'children' in node && Array.isArray(node.children);
-}
-
-function currencyDelimiterOffsets(tree: Root, source: string): number[] {
-	const offsets: number[] = [];
-	const visit = (node: Nodes): void => {
-		if (node.type === 'inlineMath') {
-			const start = node.position?.start.offset;
-			const end = node.position?.end.offset;
-			// micromark can read two prices such as "$57 ... $60" as one inline-math node. Override the package only
-			// when both delimiters introduce numeric currency amounts; formula length and contents are not evidence,
-			// because valid TeX is often long and may contain Markdown-like punctuation.
-			if (
-				start !== undefined &&
-				end !== undefined &&
-				source[start] === '$' &&
-				source[end - 1] === '$' &&
-				source.slice(start, start + 2) !== '$$' &&
-				/\p{Nd}/u.test(source[start + 1] ?? '') &&
-				/\p{Nd}/u.test(source[end] ?? '')
-			) {
-				offsets.push(start, end - 1);
-			}
-		}
-		if (isParent(node)) {
-			for (const child of node.children) visit(child);
-		}
-	};
-	visit(tree);
-	return offsets;
 }
 
 function isProseBlock(node: Nodes): node is ProseBlock {
@@ -199,93 +157,6 @@ function encodePhrasing(children: readonly PhrasingContent[], ancestors: readonl
 	return text;
 }
 
-function referenceDefinitions(nodes: readonly Nodes[]): RootContent[] {
-	const definitions = new Map<string, RootContent>();
-	const visit = (node: Nodes): void => {
-		if (node.type === 'footnoteReference') {
-			definitions.set(`^${node.identifier}`, {
-				type: 'footnoteDefinition',
-				identifier: node.identifier,
-				label: node.label ?? null,
-				children: [{ type: 'paragraph', children: [{ type: 'text', value: 'note' }] }],
-			});
-		} else if (node.type === 'linkReference' || node.type === 'imageReference') {
-			definitions.set(node.identifier, { type: 'definition', identifier: node.identifier, label: node.label ?? null, url: 'x' });
-		}
-		if (isParent(node)) for (const child of node.children) visit(child);
-	};
-	for (const node of nodes) visit(node);
-	return [...definitions.values()];
-}
-
-// One block alone, plus stub definitions so its references still resolve when re-parsed.
-function wrapBlock(shape: BlockShape, children: PhrasingContent[]): Root {
-	const block: RootContent =
-		shape.type === 'heading'
-			? { type: 'heading', depth: shape.depth, children }
-			: shape.type === 'paragraph'
-				? { type: 'paragraph', children }
-				: { type: 'table', align: [null], children: [{ type: 'tableRow', children: [{ type: 'tableCell', children }] }] };
-	return { type: 'root', children: [block, ...referenceDefinitions(children)] };
-}
-
-// Compare structure, attributes and visible text. Whitespace is ignored: the serializer may trim or encode it at block
-// and delimiter edges, and prose spacing is not structure.
-function structure(node: Nodes): unknown {
-	const shape: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(node)) {
-		// Shorthand references can expand after translation; their identifier must still match.
-		if (key === 'data' || key === 'position' || key === 'referenceType') continue;
-		if (key === 'children' && isParent(node)) {
-			const children: Nodes[] = [];
-			for (const child of node.children) {
-				const previous = children.at(-1);
-				if (child.type === 'text' && previous?.type === 'text')
-					children[children.length - 1] = { ...previous, value: previous.value + child.value };
-				else children.push(child);
-			}
-			shape.children = children
-				.filter((child) => child.type !== 'text' || child.value.replace(/\s+/gu, ''))
-				.map((child) => structure(child));
-			continue;
-		}
-		shape[key] = node.type === 'text' && key === 'value' && typeof value === 'string' ? value.replace(/\s+/gu, '') : value;
-	}
-	return shape;
-}
-
-function sameStructure(left: Nodes, right: Nodes): boolean {
-	return JSON.stringify(structure(left)) === JSON.stringify(structure(right));
-}
-
-function isAttentionNode(node: PhrasingContent): boolean {
-	return node.type === 'emphasis' || node.type === 'strong' || node.type === 'delete';
-}
-
-// CommonMark uses the same delimiter runs for adjacent attention nodes. Without a boundary, two sibling nodes such as
-// `*one**two*` are parsed as one emphasis node; adjacent formulas or code spans can merge too. The serializer cannot round-trip every tree, so
-// add a visible word boundary only when translated prose produced this otherwise unrepresentable sibling shape.
-function separateAdjacentDelimitedNodes(children: PhrasingContent[]): void {
-	for (const child of children) {
-		if (isParent(child)) separateAdjacentDelimitedNodes(child.children as PhrasingContent[]);
-	}
-	for (let index = 1; index < children.length; index += 1) {
-		const previous = children[index - 1];
-		const current = children[index];
-		if (
-			!previous ||
-			!current ||
-			!(
-				(isAttentionNode(previous) && isAttentionNode(current)) ||
-				((previous.type === 'inlineMath' || previous.type === 'inlineCode') && current.type === previous.type)
-			)
-		)
-			continue;
-		children.splice(index, 0, { type: 'text', value: ' ' });
-		index += 1;
-	}
-}
-
 function invalidResult(segment: MarkdownTranslationSegment, message: string): MarkdownTranslationInvariantError {
 	return new MarkdownTranslationInvariantError('invalid-result', `Translated segment ${segment.id} ${message}`);
 }
@@ -332,19 +203,11 @@ function decodeSegment(segment: MarkdownTranslationSegment, translated: string):
 }
 
 /**
- * Reject a translation unless it decodes and its block serializes and re-parses to the same structure. Runs inside the
- * batch step, so one malformed block is retried or kept in its source language without redoing the document.
+ * Reject a translation unless it decodes. Runs inside the batch step, so one malformed block is retried or kept in its
+ * source language without redoing the document.
  */
 function verifySegmentTranslation(segment: MarkdownTranslationSegment, translated: string): string {
-	const children = decodeSegment(segment, translated);
-	separateAdjacentDelimitedNodes(children);
-	const tree = wrapBlock(segment.block, children);
-	if (!sameStructure(tree, parseMarkdown(stringifyMarkdown(tree)))) {
-		throw new MarkdownTranslationInvariantError(
-			'markdown-structure-changed',
-			`Translated segment ${segment.id} does not round-trip through Markdown`,
-		);
-	}
+	decodeSegment(segment, translated);
 	return translated;
 }
 
@@ -443,7 +306,6 @@ function planProseBlock(block: ProseBlock, context: VisitContext, accumulator: P
 		} else {
 			const segment: MarkdownTranslationSegment = {
 				atoms: encoding.atoms,
-				block: block.type === 'heading' ? { type: 'heading', depth: block.depth } : { type: block.type },
 				context: translationContext,
 				id: `s${String(accumulator.segments.length + 1).padStart(6, '0')}`,
 				inlines: encoding.inlines,
@@ -481,33 +343,16 @@ function nodeAtPath(tree: Root, path: readonly number[]): Nodes | undefined {
 	return current;
 }
 
-function planMarkdownTranslation(sourceMarkdown: string) {
-	const canonicalSourceMarkdown = stringifyMarkdown(parseMarkdown(sourceMarkdown));
-	const tree = parseMarkdown(canonicalSourceMarkdown);
-	if (!sameStructure(tree, parseMarkdown(stringifyMarkdown(tree)))) {
-		throw new MarkdownTranslationInvariantError(
-			'source-not-roundtrippable',
-			'Source Markdown structure cannot be safely round-tripped by the translation serializer',
-		);
-	}
+function planTranslation(source: Root) {
 	const accumulator: PlanAccumulator = { segments: [], targets: [] };
-	visitNode(tree, { heading: null, path: [] }, accumulator);
-	return {
-		batches: batchSegments(accumulator.segments),
-		segments: accumulator.segments,
-		sourceMarkdown: canonicalSourceMarkdown,
-		targets: accumulator.targets,
-	};
+	visitNode(source, { heading: null, path: [] }, accumulator);
+	return { batches: batchSegments(accumulator.segments), segments: accumulator.segments, source, targets: accumulator.targets };
 }
 
-/**
- * Write every verified segment into its block. A block that still changes shape in its document position (verification
- * sees it alone) falls back to its source text instead of failing the document.
- */
-function compileMarkdownTranslationArtifact(plan: ReturnType<typeof planMarkdownTranslation>, translations: MarkdownSegmentTranslations) {
+/** The source tree with every verified segment written into its block, and the Markdown generated from it. */
+function compileTranslation(plan: ReturnType<typeof planTranslation>, translations: MarkdownSegmentTranslations): TranslatedContent {
 	const segments = new Map(plan.segments.map((segment) => [segment.id, segment]));
-	const sourceTree = parseMarkdown(plan.sourceMarkdown);
-	const tree = parseMarkdown(plan.sourceMarkdown);
+	const tree = structuredClone(plan.source);
 	for (const target of plan.targets) {
 		const children: PhrasingContent[] = [];
 		for (const part of target.parts) {
@@ -519,34 +364,19 @@ function compileMarkdownTranslationArtifact(plan: ReturnType<typeof planMarkdown
 			const segment = segments.get(part.segmentId)!;
 			for (const node of decodeSegment(segment, translations[segment.id] ?? segment.text)) appendNode(children, node);
 		}
-		separateAdjacentDelimitedNodes(children);
 		(nodeAtPath(tree, target.path) as ProseBlock).children = children;
 	}
-	let translatedMarkdown = stringifyMarkdown(tree);
-	const reparsed = parseMarkdown(translatedMarkdown);
-	const reverted = plan.targets.filter((target) => {
-		const block = nodeAtPath(reparsed, target.path);
-		return !block || !sameStructure(block, nodeAtPath(tree, target.path)!);
-	});
-	if (reverted.length) {
-		console.warn({ tag: 'RESOURCE_TRANSLATION', event: 'blocks_kept_in_source_language', blocks: reverted.length });
-		for (const target of reverted) {
-			(nodeAtPath(tree, target.path) as ProseBlock).children = structuredClone(
-				(nodeAtPath(sourceTree, target.path) as ProseBlock).children,
-			);
-		}
-		translatedMarkdown = stringifyMarkdown(tree);
-	}
-	return translatedMarkdown;
+	// The serializer adds autolinks to what it is given; the stored tree stays as translated.
+	return { tree, content: stringifyMarkdown(structuredClone(tree)) };
 }
 
 // The document
 
 /**
- * A Markdown document; its title and summary in the target language give the model the topic and the names to keep,
+ * A document's tree; its title and summary in the target language give the model the topic and the names to keep,
  * and `id` labels calls, logs and checkpoints.
  */
-type TranslationDocument = Readonly<{ id: string; title: string; summary: string | null; content: string }>;
+type TranslationDocument = Readonly<{ id: string; title: string; summary: string | null; tree: Root }>;
 
 const MARKDOWN_TRANSLATION_CONCURRENCY = 15;
 
@@ -743,7 +573,7 @@ async function translateDurableBatch(
 ): Promise<MarkdownSegmentTranslations> {
 	const resourceId = document.id;
 	const result = await step.do(
-		`translate-${lang.toLowerCase()}-markdown-${batch.id}-v20`,
+		`translate-${lang.toLowerCase()}-markdown-${batch.id}-v21`,
 		{ retries: { limit: 3, delay: aiRetryDelay, backoff: 'constant' }, timeout: '300 seconds' },
 		async (): Promise<BatchTranslations> => {
 			try {
@@ -797,28 +627,18 @@ async function translateDurableBatch(
 }
 
 /**
- * Translates a Markdown document into `lang` in checkpointed batches; each segment the model breaks is retried alone
+ * Translates a document's tree into `lang` in checkpointed batches; each segment the model breaks is retried alone
  * once, and one it still cannot translate stays in its source language. Undefined when nothing is translatable.
  */
-export async function translateMarkdown(document: TranslationDocument, lang: ContentTranslationLang, env: CoreEnv, step: WorkflowStep) {
-	const { content, id: resourceId } = document;
-	let markdownPlan: ReturnType<typeof planMarkdownTranslation>;
-	try {
-		markdownPlan = planMarkdownTranslation(content);
-	} catch (error) {
-		// A source the serializer cannot round-trip never will, so the run completes without it. Failing it
-		// would have the missing-translation sweep restart it every five minutes.
-		if (!(error instanceof MarkdownTranslationInvariantError && error.code === 'source-not-roundtrippable')) throw error;
-		console.warn({ tag: 'RESOURCE_TRANSLATION', event: 'content_untranslatable', reason: error.code, resource_id: resourceId });
-		return undefined;
-	}
+export async function translateContent(document: TranslationDocument, lang: ContentTranslationLang, env: CoreEnv, step: WorkflowStep) {
+	const { id: resourceId } = document;
+	const markdownPlan = planTranslation(document.tree);
 	console.info({
 		tag: 'RESOURCE_TRANSLATION',
 		event: 'markdown_translation_planned',
 		batch_count: markdownPlan.batches.length,
 		resource_id: resourceId,
 		segment_count: markdownPlan.segments.length,
-		source_characters: content.length,
 	});
 	if (!markdownPlan.segments.length) return undefined;
 	// The first failure stops queued batches; in-flight ones drain before it is raised.
@@ -839,7 +659,7 @@ export async function translateMarkdown(document: TranslationDocument, lang: Con
 		),
 	);
 	if (failure) throw failure.error;
-	const translated = compileMarkdownTranslationArtifact(
+	const translated = compileTranslation(
 		markdownPlan,
 		Object.assign({}, ...outcomes.map((outcome) => (outcome.status === 'fulfilled' ? outcome.value : {}))),
 	);
@@ -847,7 +667,7 @@ export async function translateMarkdown(document: TranslationDocument, lang: Con
 		tag: 'RESOURCE_TRANSLATION',
 		event: 'markdown_translation_compiled',
 		resource_id: resourceId,
-		translated_characters: translated.length,
+		translated_characters: translated.content.length,
 	});
 	return translated;
 }

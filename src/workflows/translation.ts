@@ -7,7 +7,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { ContentTranslationLang } from '../contracts/languages';
 import { coreExports, createInstances } from '../exports.ts';
 import { errorMessage } from '../services/response';
-import { failureReason, translateMarkdown } from '../services/translation';
+import { failureReason, translateContent } from '../services/translation';
 import { STORAGE_STEP, stepJson } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
@@ -72,16 +72,16 @@ export async function translateResource(
 			)
 			.then(() => end(outcome, reason));
 	try {
-		const resource = await stepJson(step, `load-resource-translation-input-${lang}-v7`, STORAGE_STEP, () =>
+		const resource = await stepJson(step, `load-resource-translation-input-${lang}-v8`, STORAGE_STEP, () =>
 			withCoreDb(env, (db) => loadResourceTranslationInput(db, resourceId, inputHash, lang)),
 		);
 		// Deleted, replaced by another text, or no longer translatable.
 		if (!resource) return end('superseded', 'superseded');
-		if (!resource.content.trim()) return await settle('skipped', 'unneeded');
-		const content = await translateMarkdown(resource, lang, env, step);
-		if (!content) return await settle('skipped', 'empty');
-		const persisted = await step.do(`persist-${lang.toLowerCase()}-translation-v3`, STORAGE_STEP, async () =>
-			withCoreDb(env, (db) => persistMachineTranslation(db, resourceId, lang, runId, content)),
+		if (!resource.tree?.children.length) return await settle('skipped', 'unneeded');
+		const translation = await translateContent({ ...resource, tree: resource.tree }, lang, env, step);
+		if (!translation) return await settle('skipped', 'empty');
+		const persisted = await step.do(`persist-${lang.toLowerCase()}-translation-v4`, STORAGE_STEP, async () =>
+			withCoreDb(env, (db) => persistMachineTranslation(db, resourceId, lang, runId, translation)),
 		);
 		if (!persisted) return end('superseded', 'persist-superseded');
 		console.info({
@@ -90,7 +90,7 @@ export async function translateResource(
 			outcome: 'persisted',
 			resource_id: resourceId,
 			lang,
-			translated_characters: content.length,
+			translated_characters: translation.content.length,
 		});
 		// The translation is published, so a lost index handoff is logged rather than failing it.
 		await step
