@@ -7,7 +7,7 @@ import type { Heading, Nodes, Paragraph, Parents, PhrasingContent, Root, TableCe
 import pLimit from 'p-limit';
 import { z } from 'zod';
 import type { ContentTranslationLang } from '../contracts/languages';
-import { stringifyMarkdown } from '../contracts/markdown';
+import { autolinkLiterals } from '../contracts/markdown';
 import type { TranslatedContent } from '../store/derivations';
 import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from './ai-model';
 import { errorMessage } from './response';
@@ -345,7 +345,7 @@ function planTranslation(source: Root) {
 	return { batches: batchSegments(accumulator.segments), segments: accumulator.segments, source, targets: accumulator.targets };
 }
 
-/** The source tree with every verified segment written into its block, and the Markdown generated from it. */
+/** The source tree with every verified segment written into its block. */
 function compileTranslation(plan: ReturnType<typeof planTranslation>, translations: SegmentTranslations): TranslatedContent {
 	const segments = new Map(plan.segments.map((segment) => [segment.id, segment]));
 	const tree = structuredClone(plan.source);
@@ -362,8 +362,9 @@ function compileTranslation(plan: ReturnType<typeof planTranslation>, translatio
 		}
 		(nodeAtPath(tree, target.path) as ProseBlock).children = children;
 	}
-	// Generating adds GFM's autolinks to the tree, as it does to an original's.
-	return { tree, content: stringifyMarkdown(tree) };
+	// GFM's autolinks, as an original's tree has them.
+	autolinkLiterals(tree);
+	return tree;
 }
 
 // The document
@@ -631,15 +632,16 @@ export async function translateContent(document: TranslationDocument, lang: Cont
 		),
 	);
 	if (failure) throw failure.error;
-	const translated = compileTranslation(
-		plan,
-		Object.assign({}, ...outcomes.map((outcome) => (outcome.status === 'fulfilled' ? outcome.value : {}))),
+	const translations: SegmentTranslations = Object.assign(
+		{},
+		...outcomes.map((outcome) => (outcome.status === 'fulfilled' ? outcome.value : {})),
 	);
 	console.info({
 		tag: 'RESOURCE_TRANSLATION',
 		event: 'translation_compiled',
 		resource_id: resourceId,
-		translated_characters: translated.content.length,
+		// What the model wrote, in segment text.
+		translated_characters: Object.values(translations).join('').length,
 	});
-	return translated;
+	return compileTranslation(plan, translations);
 }

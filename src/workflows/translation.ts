@@ -90,7 +90,6 @@ export async function translateResource(
 			outcome: 'persisted',
 			resource_id: resourceId,
 			lang,
-			translated_characters: translation.content.length,
 		});
 		// The translation is published, so a lost index handoff is logged rather than failing it.
 		await step

@@ -88,8 +88,8 @@ async function lockDerivedText(tx: NodePgDatabase, resourceId: string, inputHash
 /** What a derivation wrote: a card's title and summary, or a translation's tree and the Markdown made from it. */
 type DerivedText = Readonly<{ title?: string; summary?: string; translation?: TranslatedContent }>;
 
-/** A content translation: its mdast tree, and `content`, the Markdown generated from it, which only logs measure. */
-export type TranslatedContent = Readonly<{ tree: Root; content: string }>;
+/** A content translation, as the mdast tree of its original with each block translated. */
+export type TranslatedContent = Root;
 
 /** Settles a derivation as done, if run `runId` still holds it; without `text` it keeps the text it has. */
 export async function settleDerivation(
@@ -100,7 +100,7 @@ export async function settleDerivation(
 	text: DerivedText | null = null,
 ) {
 	const writes = text !== null;
-	const tree = text?.translation ? JSON.stringify(text.translation.tree) : null;
+	const tree = text?.translation ? JSON.stringify(text.translation) : null;
 	const { rows } = await tx.execute<{ kind: string }>(sql`
 		UPDATE resource_derivations SET status = 'done',
 			title = CASE WHEN ${writes}::boolean THEN ${text?.title ?? null} ELSE title END,
