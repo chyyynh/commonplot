@@ -97,7 +97,8 @@ export async function settleDerivation(
 	text: DerivedText | null = null,
 ) {
 	const writes = text !== null;
-	const tree = text?.content ? JSON.stringify(bodyTree(text.content)) : null;
+	// Present exactly when `content` is, as `resource_derivations_tree_check` requires.
+	const tree = text?.content == null ? null : JSON.stringify(bodyTree(text.content));
 	const { rows } = await tx.execute<{ kind: string }>(sql`
 		UPDATE resource_derivations SET status = 'done',
 			title = CASE WHEN ${writes}::boolean THEN ${text?.title ?? null} ELSE title END,
