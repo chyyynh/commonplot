@@ -4,7 +4,7 @@ import { z } from 'zod';
 /**
  * Text models are OpenRouter slugs, run with the product's OpenRouter key stored on the `product-ai` gateway (BYOK),
  * so requests carry none. Workers AI and the gateway's Unified Billing cap requests per minute account-wide, which a
- * translation backlog exhausted for every caller; Workers AI runs only the embeddings, on the ingest gateway.
+ * translation backlog exhausted for every caller; Workers AI keeps the embedding and entity models, on the ingest gateway.
  */
 const TEXT_GATEWAY = 'product-ai';
 const INGEST_GATEWAY = 'core-ingest';
@@ -12,7 +12,7 @@ const INGEST_GATEWAY = 'core-ingest';
 export const CORE_TEXT_MODEL = 'deepseek/deepseek-v4-flash';
 
 // DeepSeek defaults to high effort, and even `low` can think through a whole batch's output budget and leave no
-// answer. Translation needs no reasoning, so it is off.
+// answer. Translation and summaries need no reasoning, so it is off.
 export const CORE_TEXT_REASONING = 'none';
 
 export type GatewayMetadata = NonNullable<GatewayOptions['metadata']>;

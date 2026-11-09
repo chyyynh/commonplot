@@ -9,7 +9,7 @@ import { LANGUAGES, SCRIPT_NAMES, type SummaryLang } from '../contracts/language
 import { RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { foreignWords, isTitleIn, isWrittenIn, isWrittenInOriginal } from '../contracts/resource-language';
 import { coreExports, createInstances, runState } from '../exports.ts';
-import { AI_STEP, generateObject } from '../services/ai-model';
+import { AI_STEP, CORE_TEXT_REASONING, generateObject } from '../services/ai-model';
 import { extractResourceEntities } from '../services/entities';
 import { namedErrorMessage } from '../services/response';
 import { STORAGE_STEP } from '../services/workflow-step';
@@ -164,7 +164,8 @@ export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
 // The summary
 
 const ANALYSIS_CONTENT_MAX_LENGTH = 10_000;
-const ANALYSIS_MODEL = 'google/gemini-3.5-flash-lite';
+// A card reads up to 10k characters and writes a few sentences, so input price dominates; this snapshot's is the lowest.
+const ANALYSIS_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 const DESCRIPTION_MAX_LENGTH = 1_500;
 
 function analysisPrompt(resource: DerivationSource) {
@@ -203,12 +204,14 @@ async function localizeResource(resource: DerivationSource, lang: SummaryLang, e
 		prompt: `${analysisPrompt(resource)}\n\n${titled ? 'Translate the title and write the summary' : 'Write the summary'} in ${name}. Every word is in ${scripts}.`,
 		system: `${titled ? `Translate the title into ${name} and write` : 'Write'} a 1–2 sentence summary in ${name}, whatever the original language.
 Write only in ${scripts}. A name or term from another language takes its established ${name} form; with none, it takes its usual English or romanized form in Latin letters. Never leave a word in the original's script.${style ? `\n${style}` : ''}
-${titled ? 'The title is a faithful translation of the original title: keep its meaning, claims and tone, neither shortening nor adding to it, and use the content only to choose the right sense of a word and the established form of a name.\n' : ''}Preserve attribution, tone, limitations and uncertainty; add nothing the content does not say.
+${titled ? 'The title is a faithful translation of the original title: keep its meaning, claims and tone, neither shortening nor adding to it, and use the content only to choose the right sense of a word and the established form of a name.\n' : ''}Keep it to the main point in at most 50 words, or 100 characters in Chinese or Japanese; leave out figures and names the point does not need. Say what the content says; never restate the title.
+Preserve attribution, tone, limitations and uncertainty; add nothing the content does not say.
 A discussion thread's summary describes the discussion; a short post's summary is proportionate to it.
 Plain text only: no Markdown, LaTeX or other markup.`,
 		output: { name: 'resource_summary', schema },
 		maxTokens: 1000,
 		temperature: 0.3,
+		reasoning: CORE_TEXT_REASONING,
 	});
 	let card = generated.output;
 	let outputTokens = generated.outputTokens;
@@ -225,12 +228,16 @@ Plain text only: no Markdown, LaTeX or other markup.`,
 				output: { name: 'resource_summary', schema },
 				maxTokens: 1000,
 				temperature: 0,
+				reasoning: CORE_TEXT_REASONING,
 			},
 		);
 		card = corrected.output;
 		outputTokens = (outputTokens ?? 0) + (corrected.outputTokens ?? 0);
 	}
 	if (!isWrittenIn(card.summary, lang)) throw new Error(`Summary is not written in ${lang}: ${card.summary.slice(0, 200)}`);
+	// The model now and then answers with the title reworded; no summary is shorter than the title it summarizes.
+	const title = card.title ?? resource.title;
+	if (title && card.summary.length <= title.trim().length) throw new Error(`Summary only restates the title: ${card.summary}`);
 	if (card.title !== undefined && !isTitleIn(card.title, lang))
 		throw new Error(`Title is not written in ${lang}: ${card.title.slice(0, 200)}`);
 	console.info({
