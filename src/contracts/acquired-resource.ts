@@ -20,8 +20,8 @@ export type PaperContentSource = 'pdf' | 'arxiv_html' | 'openalex_pdf' | 'page';
 
 // Adapters share an output contract; each adapter owns its mapping and identity.
 export type AcquiredResource = {
+	/** The bibliography in order: a `cite` names an entry by its 1-based position. */
 	references?: readonly ({
-		key: string;
 		label: string | null;
 		text: string;
 		doi: string | null;

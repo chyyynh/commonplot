@@ -26,11 +26,10 @@ import {
 import { parseTextMap } from 'structured-document-text/src/pdf/decode.js';
 import { isLeafBlock, refKey, sameRef } from 'structured-document-text/src/range.js';
 import { mergeTextNodes } from 'structured-document-text/src/text.js';
-import { resourceBody } from '../contracts/body';
+import { citeOf, resourceBody } from '../contracts/body';
 import { cleanText, markdownHtmlContent } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
-import { referenceFootnoteId } from '../contracts/reference-footnote';
 
 const MAX_DOCUMENT_NODES = 100_000;
 const MAX_DOCUMENT_TEXT_CHARS = 2_000_000;
@@ -499,7 +498,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 	if (referenceEntries.length > MAX_REFERENCES) throw new Error(`Zotero SDT returned more than ${MAX_REFERENCES} references`);
 	const referenceKeyByPath = new Map<string, string>();
 	const visitedReferencePaths = new Set<string>();
-	const references: Array<{ key: string } & ReturnType<typeof referenceLabelAndText>> = [];
+	const references: Array<ReturnType<typeof referenceLabelAndText>> = [];
 	const referencePaths = new Set(referenceEntries.map(({ path }) => refKey(path)));
 	const includeReferencePart = (path: SdtRefPath, value: unknown) =>
 		referencePaths.has(refKey(path)) && !visitedReferencePaths.has(refKey(path)) && isLeafBlock(value);
@@ -511,13 +510,13 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 		const parsed = referenceLabelAndText(
 			chain.length ? getLogicalBlockText(document, chain[0]!.ref, { include: includeReferencePart }) : nodeText(node),
 		);
-		const key = referenceFootnoteId('sdt', references.length + 1);
+		const key = String(references.length + 1);
 		for (const part of parts) {
 			const partKey = refKey(part.ref);
 			visitedReferencePaths.add(partKey);
 			if (parsed.text) referenceKeyByPath.set(partKey, key);
 		}
-		if (parsed.text) references.push({ key, ...parsed });
+		if (parsed.text) references.push(parsed);
 	}
 	const headingLevelByPath = headingLevels(document.catalog.outline);
 	const properties = document.metadata.source.properties ?? {};
@@ -582,6 +581,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 			const noteKeys = [...new Set((node.refs ?? []).map(refKey).filter((key) => linkedNotes.has(key)))];
 			const targetKeys = ignoredReferences.has(node) ? [] : (node.refs ?? []).flatMap((path) => referenceKeyByPath.get(refKey(path)) ?? []);
 			let identifiers: string[] = [];
+			let cites = false;
 			if (markerText && noteKeys.length) identifiers = noteKeys.map(noteFootnoteId);
 			else if (
 				targetKeys.length &&
@@ -591,6 +591,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 			) {
 				citationMarkers++;
 				identifiers = [...new Set(targetKeys)];
+				cites = true;
 			}
 			const url = safeHttpUrl(node.target?.url);
 			const text = (part: string) => ({
@@ -614,7 +615,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 					plain.push(text(value.trimEnd()));
 					flush();
 				}
-				for (const identifier of identifiers) children.push({ type: 'footnoteReference', identifier });
+				for (const identifier of identifiers) children.push(cites ? citeOf(Number(identifier)) : { type: 'footnoteReference', identifier });
 				if (value.endsWith(' ')) children.push({ type: 'text', value: ' ' });
 			} else if (value) plain.push(text(value));
 		}

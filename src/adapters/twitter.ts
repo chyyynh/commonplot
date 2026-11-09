@@ -169,7 +169,12 @@ function twitterArticleBlock(block: TwitterArticleContent): RootContent[] {
 					? [{ type: 'paragraph' as const, children: [{ type: 'image' as const, url: block.previewUrl, alt: 'GIF' }] }]
 					: []),
 				...(block.url
-					? [{ type: 'paragraph' as const, children: [{ type: 'link' as const, url: block.url, children: [{ type: 'text' as const, value: 'GIF' }] }] }]
+					? [
+							{
+								type: 'paragraph' as const,
+								children: [{ type: 'link' as const, url: block.url, children: [{ type: 'text' as const, value: 'GIF' }] }],
+							},
+						]
 					: []),
 			];
 		case 'divider':
@@ -478,7 +483,8 @@ async function scrapeTwitterLongform(tweet: Tweet, loadArticle: () => Promise<Tw
 	const title = longform.title?.trim();
 	const tree = twitterArticleTree(longform);
 	expandKnownTweetUrlsIn(tree, tweet);
-	if (!title || !tree.children.length) throw new NonRetryableError(`Twitter longform ${tweetId} requires both title and renderable content`);
+	if (!title || !tree.children.length)
+		throw new NonRetryableError(`Twitter longform ${tweetId} requires both title and renderable content`);
 	const author = {
 		...tweetAuthor,
 		...(longform.author?.name?.trim() ? { name: longform.author.name.trim() } : {}),

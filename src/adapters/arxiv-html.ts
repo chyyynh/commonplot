@@ -3,11 +3,10 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Element as HastElement } from 'hast';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Root } from 'mdast';
-import { resourceBody } from '../contracts/body';
+import { citeOf, resourceBody } from '../contracts/body';
 import { cleanText, htmlToMdast } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
-import { referenceFootnoteId } from '../contracts/reference-footnote';
 import { crawlerUserAgent } from '../services/response';
 import { fetchOk, limitByteStream } from '../services/response';
 import { stepJson } from '../services/workflow-step';
@@ -63,40 +62,35 @@ function markerElement(document: Dom, attributes: Record<string, string>) {
 
 function bibliography(document: Dom) {
 	const items = [...document.querySelectorAll('.ltx_bibliography li.ltx_bibitem')].slice(0, MAX_REFERENCES);
-	return items
-		.flatMap((item) => {
-			const id = item.getAttribute('id');
-			if (!id) return [];
-			const tag = cleanText(item.querySelector('.ltx_tag_bibitem')?.textContent);
-			const label = tag.replace(/^[[(](.*)[\])]$/u, '$1') || null;
-			// The entry itself; LaTeXML appends "External Links:" and back-links to the citing sections ("Cited by: §1").
-			const blocks = [...item.querySelectorAll('.ltx_bibblock')].filter(
-				(block) => !block.classList.contains('ltx_bib_cited') && !block.querySelector('.ltx_bib_links'),
-			);
-			const text = cleanText(blocks.map((block) => block.textContent).join(' '));
-			if (!text) return [];
-			// Only absolute links identify the cited work; a back-link resolves to this paper itself.
-			const links = [...item.querySelectorAll('a[href]')].flatMap((link) => {
-				const url = link.closest('.ltx_bib_cited') ? null : URL.parse(link.getAttribute('href') ?? '');
-				return url && /^https?:$/u.test(url.protocol) ? [url.toString()] : [];
-			});
-			const identity = paperIdentityFromText([text, ...links].join(' '));
-			const marked = (selector: string) => cleanText(item.querySelector(selector)?.textContent) || undefined;
-			return [
-				{
-					id,
-					label,
-					text,
-					doi: identity?.doi ?? null,
-					arxivId: identity?.arxivId ?? null,
-					...parseReferenceCitation(text, { authors: marked('.ltx_bib_author'), title: marked('.ltx_bib_title'), year: tag }),
-				},
-			];
-		})
-		.map((reference, index) => ({
-			...reference,
-			key: referenceFootnoteId('arxiv', index + 1),
-		}));
+	return items.flatMap((item) => {
+		const id = item.getAttribute('id');
+		if (!id) return [];
+		const tag = cleanText(item.querySelector('.ltx_tag_bibitem')?.textContent);
+		const label = tag.replace(/^[[(](.*)[\])]$/u, '$1') || null;
+		// The entry itself; LaTeXML appends "External Links:" and back-links to the citing sections ("Cited by: §1").
+		const blocks = [...item.querySelectorAll('.ltx_bibblock')].filter(
+			(block) => !block.classList.contains('ltx_bib_cited') && !block.querySelector('.ltx_bib_links'),
+		);
+		const text = cleanText(blocks.map((block) => block.textContent).join(' '));
+		if (!text) return [];
+		// Only absolute links identify the cited work; a back-link resolves to this paper itself.
+		const links = [...item.querySelectorAll('a[href]')].flatMap((link) => {
+			const url = link.closest('.ltx_bib_cited') ? null : URL.parse(link.getAttribute('href') ?? '');
+			return url && /^https?:$/u.test(url.protocol) ? [url.toString()] : [];
+		});
+		const identity = paperIdentityFromText([text, ...links].join(' '));
+		const marked = (selector: string) => cleanText(item.querySelector(selector)?.textContent) || undefined;
+		return [
+			{
+				id,
+				label,
+				text,
+				doi: identity?.doi ?? null,
+				arxivId: identity?.arxivId ?? null,
+				...parseReferenceCitation(text, { authors: marked('.ltx_bib_author'), title: marked('.ltx_bib_title'), year: tag }),
+			},
+		];
+	});
 }
 
 function arxivMdast(html: string): Root {
@@ -105,7 +99,7 @@ function arxivMdast(html: string): Root {
 			span(state, node: HastElement) {
 				const { dataMath, dataDisplay, dataCites, dataNote } = node.properties;
 				if (typeof dataMath === 'string') return { type: dataDisplay === 'block' ? 'math' : 'inlineMath', value: dataMath };
-				if (typeof dataCites === 'string') return dataCites.split(' ').map((key) => ({ type: 'footnoteReference', identifier: key }));
+				if (typeof dataCites === 'string') return dataCites.split(' ').map((ordinal) => citeOf(Number(ordinal)));
 				if (typeof dataNote === 'string') return { type: 'footnoteReference', identifier: dataNote };
 				return state.all(node);
 			},
@@ -147,7 +141,8 @@ function arxivHtmlDocument(html: string, url: string) {
 		return author && author.length <= 80 ? [author] : [];
 	});
 	const references = bibliography(document);
-	const referenceKeys = new Map(references.map(({ id, key }) => [id, key]));
+	// A citation marker carries its reference's ordinal, which the Markdown conversion makes a `cite`.
+	const referenceKeys = new Map(references.map(({ id }, index) => [id, String(index + 1)]));
 	const notes: { id: string; html: string }[] = [];
 
 	for (const element of article.querySelectorAll(REMOVED_SELECTORS)) element.remove();
@@ -257,7 +252,7 @@ async function fetchArxivHtml(arxivId: string) {
 
 /** arXiv's own HTML rendering of the paper, as a paper's full text; null when arXiv has none. */
 export async function stageArxivHtmlAcquisition(step: WorkflowStep, arxivId: string) {
-	const document = await stepJson(step, 'acquire-arxiv-html-v4', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
+	const document = await stepJson(step, 'acquire-arxiv-html-v5', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
 	if (!document) return null;
 	const { authors, ...fullText } = document;
 	return { ...fullText, creators: authors.map((literal) => ({ role: 'author' as const, literal })) };

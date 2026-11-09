@@ -2,9 +2,9 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { fromHtml } from 'hast-util-from-html';
 import { toText } from 'hast-util-to-text';
+import type { Root } from 'mdast';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
-import type { Root } from 'mdast';
 import { resourceBody } from '../contracts/body';
 import { htmlToMdast } from '../contracts/markdown';
 import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
@@ -61,7 +61,10 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 	if (item.text && !text.length) throw new Error(`Hacker News item ${itemId} has no readable body`);
 	if (item.type === 'comment' && !text.length) throw new Error(`Hacker News comment ${itemId} has no text`);
 
-	const body = resourceBody({ type: 'root', children: [{ type: 'heading', depth: 1, children: [{ type: 'text', value: title }] }, ...text] });
+	const body = resourceBody({
+		type: 'root',
+		children: [{ type: 'heading', depth: 1, children: [{ type: 'text', value: title }] }, ...text],
+	});
 	const submitter = item.by?.trim();
 	return {
 		kind: 'blog',
