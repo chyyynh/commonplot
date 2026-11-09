@@ -2,7 +2,7 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { Element as HastElement } from 'hast';
 import { DOMParser } from 'linkedom';
-import type { FootnoteDefinition, Root } from 'mdast';
+import type { FootnoteDefinition, FootnoteReference, Nodes, Root } from 'mdast';
 import { bodyMarkdown, citeOf, resourceBody } from '../contracts/body';
 import { cleanText, htmlToMdast } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
@@ -93,18 +93,40 @@ function bibliography(document: Dom) {
 	});
 }
 
+type CitePlaceholder = FootnoteReference & { data: { cite: number } };
+
+/**
+ * The HTML converter wraps only the nodes it knows as phrasing into paragraphs, so a `cite` in mixed content (a figure
+ * caption) would break its sentence apart. A citation converts as a footnote reference naming its ordinal, then
+ * becomes its `cite`.
+ */
+function citesFromPlaceholders(node: Nodes): void {
+	if (!('children' in node)) return;
+	node.children = (node.children as Nodes[]).map((child) => {
+		if (child.type === 'footnoteReference' && typeof (child as CitePlaceholder).data?.cite === 'number')
+			return citeOf((child as CitePlaceholder).data.cite);
+		citesFromPlaceholders(child);
+		return child;
+	}) as typeof node.children;
+}
+
 function arxivMdast(html: string): Root {
-	return htmlToMdast(html, {
+	const tree = htmlToMdast(html, {
 		handlers: {
 			span(state, node: HastElement) {
 				const { dataMath, dataDisplay, dataCites, dataNote } = node.properties;
 				if (typeof dataMath === 'string') return { type: dataDisplay === 'block' ? 'math' : 'inlineMath', value: dataMath };
-				if (typeof dataCites === 'string') return dataCites.split(' ').map((ordinal) => citeOf(Number(ordinal)));
+				if (typeof dataCites === 'string')
+					return dataCites
+						.split(' ')
+						.map((ordinal): CitePlaceholder => ({ type: 'footnoteReference', identifier: '', data: { cite: Number(ordinal) } }));
 				if (typeof dataNote === 'string') return { type: 'footnoteReference', identifier: dataNote };
 				return state.all(node);
 			},
 		},
 	});
+	citesFromPlaceholders(tree);
+	return tree;
 }
 
 /** Visible text with math as its TeX source, for image descriptions. */
@@ -252,7 +274,7 @@ async function fetchArxivHtml(arxivId: string) {
 
 /** arXiv's own HTML rendering of the paper, as a paper's full text; null when arXiv has none. */
 export async function stageArxivHtmlAcquisition(step: WorkflowStep, arxivId: string) {
-	const document = await stepJson(step, 'acquire-arxiv-html-v5', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
+	const document = await stepJson(step, 'acquire-arxiv-html-v6', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
 	if (!document) return null;
 	const { authors, ...fullText } = document;
 	return { ...fullText, creators: authors.map((literal) => ({ role: 'author' as const, literal })) };
