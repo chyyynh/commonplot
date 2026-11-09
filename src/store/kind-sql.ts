@@ -9,4 +9,4 @@ export function kindWhere(column: SQL, rule: ResourceKindRule, value = true): SQ
 
 /** Whether a Resource has a readable original, over the `resource` alias. An untitled kind needs no title. */
 export const READABLE_ORIGINAL_SQL = sql`COALESCE((${kindWhere(sql`resource.kind`, 'titled', false)} OR BTRIM(resource.title) <> '')
-	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = resource.id AND body.has_text), false)`;
+	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = resource.id), false)`;

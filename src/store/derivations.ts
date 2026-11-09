@@ -89,7 +89,7 @@ async function lockDerivedText(tx: NodePgDatabase, resourceId: string, inputHash
 /** What a derivation wrote: a card's title and summary, or a translation's tree and the Markdown made from it. */
 type DerivedText = Readonly<{ title?: string; summary?: string; translation?: TranslatedContent }>;
 
-/** A content translation: its mdast tree, and `content`, the Markdown generated from it. */
+/** A content translation: its mdast tree, and `content`, the Markdown generated from it, which only logs measure. */
 export type TranslatedContent = Readonly<{ tree: Root; content: string }>;
 
 /** Settles a derivation as done, if run `runId` still holds it; without `text` it keeps the text it has. */
@@ -106,7 +106,6 @@ export async function settleDerivation(
 		UPDATE resource_derivations SET status = 'done',
 			title = CASE WHEN ${writes}::boolean THEN ${text?.title ?? null} ELSE title END,
 			summary = CASE WHEN ${writes}::boolean THEN ${text?.summary ?? null} ELSE summary END,
-			content = CASE WHEN ${writes}::boolean THEN ${text?.translation?.content ?? null} ELSE content END,
 			tree = CASE WHEN ${writes}::boolean THEN ${tree}::jsonb ELSE tree END,
 			run_id = NULL, retry_at = NULL, error = NULL, updated_at = NOW()
 		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND run_id = ${runId}
@@ -471,7 +470,7 @@ export async function loadTranslationCandidate(
 ): Promise<StoredTranslationCandidate | null> {
 	const result = await db.execute<StoredTranslationCandidate>(sql`
 		SELECT ${CANDIDATE_COLUMNS},
-		       COALESCE(original.has_text, false) AS "hasContent",
+		       original.resource_id IS NOT NULL AS "hasContent",
 		       COALESCE(translation.status = 'done' AND translation.tree IS NOT NULL, false) AS "hasTranslatedContent",
 		       COALESCE(translation.status = 'done' AND translation.input_hash = resource.text_hash, false) AS settled,
 		       ${(AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang) ? AUTOMATIC_CONTENT_TRANSLATION_SQL : sql`false`} AS automatic,

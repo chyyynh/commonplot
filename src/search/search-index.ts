@@ -28,7 +28,7 @@ const SearchableResourceKindSchema = z.enum(resourceKindsWhere('searchable') as 
 export const SEARCHABLE_RESOURCE_SQL = sql`(
 	${kindWhere(sql`r.kind`, 'searchable')}
 	AND (${kindWhere(sql`r.kind`, 'titled', false)} OR BTRIM(COALESCE(r.title, '')) <> '')
-	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = r.id AND body.has_text)
+	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = r.id)
 )`;
 
 type SearchableResourceKind = z.infer<typeof SearchableResourceKindSchema>;

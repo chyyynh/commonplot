@@ -246,9 +246,9 @@ async function writeCanonicalResource(
 		), cleared_links AS (
 			DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid AND ${existing}
 		), written_content AS (
-			INSERT INTO resource_content (resource_id, markdown, tree)
-			SELECT written_resource.id, incoming.content, ${tree}::jsonb FROM written_resource CROSS JOIN incoming WHERE incoming.content <> ''
-			ON CONFLICT (resource_id) DO UPDATE SET (markdown, tree) = (EXCLUDED.markdown, EXCLUDED.tree)
+			INSERT INTO resource_content (resource_id, tree, characters)
+			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content) FROM written_resource CROSS JOIN incoming WHERE incoming.content <> ''
+			ON CONFLICT (resource_id) DO UPDATE SET (tree, characters) = (EXCLUDED.tree, EXCLUDED.characters)
 		), cleared_content AS (
 			DELETE FROM resource_content WHERE resource_id = ${resourceId}::uuid AND ${existing} AND (SELECT content FROM incoming) = ''
 		)
