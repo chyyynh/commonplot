@@ -1,8 +1,6 @@
 import { hash } from 'node:crypto';
 import { type Schema, Validator } from '@cfworker/json-schema';
-import type { Element } from 'hast';
-import { toHtml } from 'hast-util-to-html';
-import type { BlockContent, Heading, PhrasingContent, Root, Table } from 'mdast';
+import type { BlockContent, Heading, Nodes, PhrasingContent, Root, Table } from 'mdast';
 import type {
 	ContentBlockNode,
 	ListItemNode,
@@ -27,7 +25,7 @@ import { parseTextMap } from 'structured-document-text/src/pdf/decode.js';
 import { isLeafBlock, refKey, sameRef } from 'structured-document-text/src/range.js';
 import { mergeTextNodes } from 'structured-document-text/src/text.js';
 import { citeOf, resourceBody } from '../contracts/body';
-import { cleanText, markdownHtmlContent } from '../contracts/markdown';
+import { cleanText } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
 
@@ -99,6 +97,17 @@ export function parseStructuredPdfDocumentJson(json: string): StructuredPdfDocum
 	}
 	if (value.metadata?.processor?.type !== 'pdf') throw new Error('Zotero SDT PDF source metadata is invalid');
 	return value as StructuredPdfDocument;
+}
+
+/** A table cell's blocks as one cell's phrasing: each block after the first starts on a new line. */
+function cellPhrasing(content: readonly Nodes[]): PhrasingContent[] {
+	const lines = content.flatMap(function flatten(node: Nodes): PhrasingContent[][] {
+		if (node.type === 'paragraph' || node.type === 'heading') return [node.children];
+		if (node.type === 'math') return [[{ type: 'inlineMath', value: node.value }]];
+		if (node.type === 'code') return [[{ type: 'inlineCode', value: node.value }]];
+		return 'children' in node ? node.children.flatMap((child) => flatten(child as Nodes)) : [];
+	});
+	return lines.filter((line) => line.length).flatMap((line, index) => (index ? [{ type: 'break' as const }, ...line] : line));
 }
 
 function cleanPdfText(value: string): string {
@@ -733,32 +742,21 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 				if (!rows[0]![0]!.source.header) table.children.unshift({ type: 'tableRow', children: [] });
 				return [table];
 			}
-			const body: Element = {
-				type: 'element',
-				tagName: 'tbody',
-				properties: {},
+			// Spans, side headers and cells of several blocks keep SDT's structure as cell fields; Markdown writes such a table as HTML.
+			const table: Table = {
+				type: 'table',
 				children: rows.map((cells) => ({
-					type: 'element',
-					tagName: 'tr',
-					properties: {},
+					type: 'tableRow',
 					children: cells.map(({ source: cell, content }) => ({
-						type: 'element',
-						tagName: cell.header ? 'th' : 'td',
-						properties: {
-							...(cell.header && cell.axis ? { scope: cell.axis === 'column' ? 'col' : 'row' } : {}),
-							...(cell.colspan !== undefined ? { colSpan: cell.colspan } : {}),
-							...(cell.rowspan !== undefined ? { rowSpan: cell.rowspan } : {}),
-						},
-						children: [markdownHtmlContent({ type: 'root', children: content })],
+						type: 'tableCell',
+						header: !!cell.header,
+						...(cell.colspan !== undefined ? { colspan: cell.colspan } : {}),
+						...(cell.rowspan !== undefined ? { rowspan: cell.rowspan } : {}),
+						children: cellPhrasing(content),
 					})),
 				})),
 			};
-			return [
-				{
-					type: 'html',
-					value: toHtml({ type: 'element', tagName: 'table', properties: {}, children: [body] }, { allowDangerousHtml: true }),
-				},
-			];
+			return [table];
 		}
 		if (!isLeafBlock(node)) return blocks(node.content, path);
 		const children = inline(node.content, node.type === 'caption');

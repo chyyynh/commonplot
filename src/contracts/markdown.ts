@@ -3,13 +3,14 @@
 import type { Element, ElementContent } from 'hast';
 import { fromHtml } from 'hast-util-from-html';
 import { toHtml } from 'hast-util-to-html';
-import { type Options as ToMdastOptions, toMdast } from 'hast-util-to-mdast';
+import { type Handle, type Options as ToMdastOptions, toMdast } from 'hast-util-to-mdast';
+import { toText } from 'hast-util-to-text';
 import type { BlockContent, Image, Node, Nodes, Parent, Parents, PhrasingContent, Root, Table } from 'mdast';
 import { fromMarkdown, type Options as FromMarkdownOptions } from 'mdast-util-from-markdown';
 import { frontmatterFromMarkdown, frontmatterToMarkdown } from 'mdast-util-frontmatter';
 import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
 import { mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
-import { type Raw, toHast } from 'mdast-util-to-hast';
+import { toHast } from 'mdast-util-to-hast';
 import { toMarkdown } from 'mdast-util-to-markdown';
 import { cjkFriendlyToMarkdown } from 'mdast-util-to-markdown-cjk-friendly';
 import { cjkFriendlyGfmStrikethroughToMarkdown } from 'mdast-util-to-markdown-cjk-friendly-gfm-strikethrough';
@@ -103,10 +104,17 @@ const gfmTable = GFM_TO_MARKDOWN.extensions!.find((extension) => extension.handl
 
 const citeText = (cite: Cite) => cite.enumerator ?? cite.label;
 
-/** Markdown cannot span cells, so a table with spans or side headers is written as HTML. */
-function spansCells(table: Table): boolean {
+/** Markdown cannot span cells or break a line in one, so a table with spans, side headers or line breaks is written as HTML. */
+function needsHtmlTable(table: Table): boolean {
 	return table.children.some((row, index) =>
-		row.children.some((cell) => (cell.colspan ?? 1) > 1 || (cell.rowspan ?? 1) > 1 || (cell.header === true && index > 0)),
+		row.children.some(
+			(cell) =>
+				(cell.colspan ?? 1) > 1 ||
+				(cell.rowspan ?? 1) > 1 ||
+				(cell.header === true && index > 0) ||
+				(cell.header === false && index === 0) ||
+				cell.children.some((child) => child.type === 'break'),
+		),
 	);
 }
 
@@ -167,7 +175,7 @@ export function stringifyMarkdown(tree: Nodes): string {
 			citeGroup: (node: CiteGroup) => `[${node.children.map(citeText).join(', ')}]`,
 			container: (node: Container, _parent, state, info) => state.containerFlow(node, info),
 			caption: (node: Caption, _parent, state, info) => state.containerFlow(node, info),
-			table: (node: Table, parent, state, info) => (spansCells(node) ? htmlTable(node) : gfmTable(node, parent, state, info)),
+			table: (node: Table, parent, state, info) => (needsHtmlTable(node) ? htmlTable(node) : gfmTable(node, parent, state, info)),
 		},
 	}).trimEnd();
 }
@@ -188,6 +196,22 @@ function collapseNestedAttention(node: Parents, open: ReadonlySet<'strong' | 'em
 	}) as typeof node.children;
 }
 
+/** A `<figure>` with a `<figcaption>` as a `container` of its media and `caption`; a table inside makes it a table's. */
+export const captionedFigure: Handle = (state, node) => {
+	const caption = node.children.find((child) => child.type === 'element' && child.tagName === 'figcaption');
+	const media = state.toFlow(state.all({ ...node, children: node.children.filter((child) => child !== caption) }));
+	if (caption?.type !== 'element' || !toText(caption).trim()) return media;
+	// Publishers often italicize the whole caption; the reader styles captions itself.
+	const [only, ...rest] = caption.children.filter((child) => child.type !== 'text' || child.value.trim());
+	const wrapper = !rest.length && only?.type === 'element' && (only.tagName === 'em' || only.tagName === 'i') ? only : caption;
+	const container: Container = {
+		type: 'container',
+		kind: media.some((child) => child.type === 'table') ? 'table' : 'figure',
+		children: [...(media as BlockContent[]), { type: 'caption', children: state.toFlow(state.all(wrapper)) as BlockContent[] }],
+	};
+	return container as unknown as ReturnType<Handle>;
+};
+
 /** An HTML fragment as mdast. HTML comments are invisible implementation metadata, never content. */
 export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 	const tree = toMdast(fromHtml(html, { fragment: true }), {
@@ -196,9 +220,4 @@ export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 	}) as Root;
 	collapseNestedAttention(tree, new Set());
 	return tree;
-}
-
-/** Markdown blocks inside an HTML element (e.g. a merged table cell); blank lines let Markdown resume. */
-export function markdownHtmlContent(tree: Root): Raw {
-	return { type: 'raw', value: `\n\n${stringifyMarkdown(tree)}\n\n` };
 }

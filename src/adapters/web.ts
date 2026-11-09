@@ -4,13 +4,12 @@ import Defuddle from 'defuddle';
 import { fromHtml } from 'hast-util-from-html';
 import { toHtml } from 'hast-util-to-html';
 import { defaultHandlers } from 'hast-util-to-mdast';
-import { toText } from 'hast-util-to-text';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
 import { bodyMarkdown, resourceBody } from '../contracts/body';
 import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { cleanText, htmlToMdast } from '../contracts/markdown';
+import { captionedFigure, cleanText, htmlToMdast } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -159,24 +158,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 					code.value = code.value.replace(/^\n+/, '');
 					return code;
 				},
-				// Markdown has no caption, so a captioned figure stays an HTML block around
-				// Markdown blocks: the caption remains a translatable paragraph with its links.
-				figure(state, node) {
-					const caption = node.children.find((child) => child.type === 'element' && child.tagName === 'figcaption');
-					const media = state.toFlow(state.all({ ...node, children: node.children.filter((child) => child !== caption) }));
-					if (caption?.type !== 'element' || !toText(caption).trim()) return media;
-					// Publishers often italicize the whole caption; the reader styles captions itself.
-					const [only, ...rest] = caption.children.filter((child) => child.type !== 'text' || child.value.trim());
-					const wrapper = !rest.length && only?.type === 'element' && (only.tagName === 'em' || only.tagName === 'i') ? only : caption;
-					return [
-						{ type: 'html', value: '<figure>' },
-						...media,
-						{ type: 'html', value: '<figcaption>' },
-						...state.toFlow(state.all(wrapper)),
-						{ type: 'html', value: '</figcaption>' },
-						{ type: 'html', value: '</figure>' },
-					];
-				},
+				figure: captionedFigure,
 				// Defuddle rewrites every site's footnotes to one shape: <sup><a href="#fn:N"> markers and
 				// a <div id="footnotes"> list whose items end in a "↩" back-link. Markdown footnotes keep them notes.
 				sup(state, node) {
@@ -310,7 +292,7 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */
 export async function stageWebAcquisition(env: CoreEnv, step: WorkflowStep, url: string): Promise<Redirect | ReadDocument> {
-	const acquired = await stepJson(step, 'acquire-web-v19', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
+	const acquired = await stepJson(step, 'acquire-web-v20', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
 		acquireWebResource(env, url),
 	);
 	if ('redirect' in acquired) return acquired;

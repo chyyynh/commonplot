@@ -4,7 +4,7 @@ import type { Element as HastElement } from 'hast';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, FootnoteReference, Nodes, Root } from 'mdast';
 import { bodyMarkdown, citeOf, resourceBody } from '../contracts/body';
-import { cleanText, htmlToMdast } from '../contracts/markdown';
+import { captionedFigure, cleanText, htmlToMdast } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
 import { crawlerUserAgent } from '../services/response';
@@ -113,6 +113,7 @@ function citesFromPlaceholders(node: Nodes): void {
 function arxivMdast(html: string): Root {
 	const tree = htmlToMdast(html, {
 		handlers: {
+			figure: captionedFigure,
 			span(state, node: HastElement) {
 				const { dataMath, dataDisplay, dataCites, dataNote } = node.properties;
 				if (typeof dataMath === 'string') return { type: dataDisplay === 'block' ? 'math' : 'inlineMath', value: dataMath };
@@ -274,7 +275,7 @@ async function fetchArxivHtml(arxivId: string) {
 
 /** arXiv's own HTML rendering of the paper, as a paper's full text; null when arXiv has none. */
 export async function stageArxivHtmlAcquisition(step: WorkflowStep, arxivId: string) {
-	const document = await stepJson(step, 'acquire-arxiv-html-v6', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
+	const document = await stepJson(step, 'acquire-arxiv-html-v7', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
 	if (!document) return null;
 	const { authors, ...fullText } = document;
 	return { ...fullText, creators: authors.map((literal) => ({ role: 'author' as const, literal })) };

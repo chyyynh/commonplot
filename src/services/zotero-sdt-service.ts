@@ -291,7 +291,7 @@ async function parseStoredPdfRepresentation(env: CoreEnv, { inputContentHash, so
  * its title; without a printed title it is titled by its file name.
  */
 export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: PdfSource): Promise<ReadDocument> {
-	const body = await stepJson(step, `parse-pdf-body-v4-${pdf.url ? blobKey(pdf.inputContentHash) : 'stored'}`, PDF_PARSE_STEP, async () => {
+	const body = await stepJson(step, `parse-pdf-body-v5-${pdf.url ? blobKey(pdf.inputContentHash) : 'stored'}`, PDF_PARSE_STEP, async () => {
 		const { tree, references, paperIdentifierText, title } = await parseStoredPdfRepresentation(env, pdf);
 		return { tree, references, paperIdentifierText, title };
 	});

@@ -183,7 +183,16 @@ export async function claimHeldDerivations(db: NodePgDatabase, limit: number): P
 	return rows;
 }
 
-/** Gives each derivation no run holds, whose wait is over and attempts remain, to a new run, returned for the caller to start. */
+/**
+ * A translation makes many model calls at once, so at most this many automatic ones run together; a reader's request
+ * (`claimTranslation`) starts at once regardless.
+ */
+const MAX_RUNNING_TRANSLATIONS = 10;
+
+/**
+ * Gives each derivation no run holds, whose wait is over and attempts remain, to a new run, returned for the caller to
+ * start; translations only while fewer than `MAX_RUNNING_TRANSLATIONS` run.
+ */
 export async function claimDueDerivations(db: NodePgDatabase, limit: number): Promise<DerivationRun[]> {
 	const { rows } = await db.execute<DerivationRun>(sql`
 		UPDATE resource_derivations derivation SET
@@ -194,6 +203,17 @@ export async function claimDueDerivations(db: NodePgDatabase, limit: number): Pr
 			FROM resource_derivations due
 			JOIN resources resource ON resource.id = due.resource_id AND resource.text_hash = due.input_hash
 			WHERE due.run_id IS NULL AND due.status <> 'done' AND due.retry_at <= NOW() AND due.attempts < ${MAX_DERIVATION_ATTEMPTS}
+			  AND (due.kind <> 'translation' OR (due.resource_id, due.lang) IN (
+			    SELECT waiting.resource_id, waiting.lang
+			    FROM resource_derivations waiting
+			    JOIN resources translated ON translated.id = waiting.resource_id AND translated.text_hash = waiting.input_hash
+			    WHERE waiting.kind = 'translation' AND waiting.run_id IS NULL AND waiting.status <> 'done'
+			      AND waiting.retry_at <= NOW() AND waiting.attempts < ${MAX_DERIVATION_ATTEMPTS}
+			    ORDER BY waiting.retry_at
+			    LIMIT GREATEST(0, ${MAX_RUNNING_TRANSLATIONS} - (
+			      SELECT count(*) FROM resource_derivations running WHERE running.kind = 'translation' AND running.run_id IS NOT NULL
+			    ))
+			  ))
 			ORDER BY due.retry_at
 			LIMIT ${limit}
 			FOR UPDATE OF due SKIP LOCKED
