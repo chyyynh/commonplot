@@ -229,6 +229,12 @@ export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 		handlers: {
 			sup: (state, node) => ({ type: 'superscript', children: state.all(node) }) as unknown as ReturnType<Handle>,
 			sub: (state, node) => ({ type: 'subscript', children: state.all(node) }) as unknown as ReturnType<Handle>,
+			// Defuddle reduces every site's rendered math (KaTeX, MathJax) to MathML carrying its TeX.
+			math(_state, node) {
+				const tex = String(node.properties.dataLatex ?? '').trim();
+				if (!tex) return undefined;
+				return node.properties.display === 'block' ? { type: 'math', value: tex } : { type: 'inlineMath', value: tex };
+			},
 			...options.handlers,
 		},
 		nodeHandlers: { comment() {}, ...options.nodeHandlers },
