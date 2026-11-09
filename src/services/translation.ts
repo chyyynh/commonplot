@@ -383,6 +383,8 @@ function compileTranslation(plan: ReturnType<typeof planTranslation>, translatio
 type TranslationDocument = Readonly<{ id: string; title: string; summary: string | null; tree: Root }>;
 
 const TRANSLATION_CONCURRENCY = 15;
+/** A reader waits on the slowest batch, so a waited translation sends most documents' batches at once. */
+const WAITING_TRANSLATION_CONCURRENCY = 40;
 
 /** A failure's short reason, for logs and stored translation states. */
 export function failureReason(error: unknown): string {
@@ -637,7 +639,7 @@ export async function translateContent(
 	});
 	if (!plan.segments.length) return undefined;
 	// The first failure stops queued batches; in-flight ones drain before it is raised.
-	const limit = pLimit({ concurrency: TRANSLATION_CONCURRENCY, rejectOnClear: true });
+	const limit = pLimit({ concurrency: waiting ? WAITING_TRANSLATION_CONCURRENCY : TRANSLATION_CONCURRENCY, rejectOnClear: true });
 	let failure: { error: unknown } | undefined;
 	const outcomes = await Promise.allSettled(
 		plan.batches.map((batch) =>
