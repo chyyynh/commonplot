@@ -1,7 +1,9 @@
 import { inArray, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import type { Root } from 'mdast';
 import { z } from 'zod';
 import { SUMMARY_LANGS } from '../contracts/languages';
+import { stringifyMarkdown } from '../contracts/markdown';
 import { type ResourceKind, resourceKindsWhere } from '../contracts/resource-kinds';
 import { withCoreDb } from '../store/db';
 import { kindWhere } from '../store/kind-sql';
@@ -63,7 +65,7 @@ export type SearchDocument = {
 
 async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly string[]): Promise<SearchDocument[]> {
 	if (!resourceIds.length) return [];
-	const result = await db.execute<SearchDocument>(sql`
+	const result = await db.execute<SearchDocument & { tree: Root | null }>(sql`
 		SELECT r.id::text,
 		       r.kind,
 		       r.original_lang,
@@ -80,27 +82,35 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 		               WHERE derivation.resource_id = r.id AND derivation.kind = 'summary'
 		                 AND derivation.lang = translation.lang AND derivation.status = 'done'
 		             ),
-		             'content', CASE WHEN translation.lang = r.original_lang
-		               THEN LEFT(translation.content, ${ORIGINAL_CONTENT_MAX_CHARS}::integer) END
+		             'content', NULL
 		           )
 		           ORDER BY (translation.lang = r.original_lang) DESC, translation.lang
 		         )
 		         FROM (
-		           SELECT r.original_lang AS lang, r.title, body.markdown AS content
+		           SELECT r.original_lang AS lang, r.title
 		           FROM resource_content body WHERE body.resource_id = r.id
 		           UNION ALL
 		           -- Each other summary language's card: its title, or the original's where the card keeps that.
-		           SELECT card.lang, COALESCE(NULLIF(BTRIM(card.title), ''), r.title), NULL
+		           SELECT card.lang, COALESCE(NULLIF(BTRIM(card.title), ''), r.title)
 		           FROM resource_derivations card
 		           WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'
 		             AND card.lang <> r.original_lang AND ${inArray(sql`card.lang`, SUMMARY_LANGS)}
 		         ) translation
-		       ), '[]'::jsonb) AS translations
+		       ), '[]'::jsonb) AS translations,
+		       (SELECT body.tree FROM resource_content body WHERE body.resource_id = r.id) AS tree
 		FROM resources r
 		WHERE ${inArray(sql`r.id`, resourceIds)}
 		  AND ${SEARCHABLE_RESOURCE_SQL}
 		`);
-	return result.rows;
+	// Only the original's entry carries the text, as Markdown.
+	return result.rows.map(({ tree, ...document }) => ({
+		...document,
+		translations: document.translations.map((translation) =>
+			translation.lang === document.original_lang && tree
+				? { ...translation, content: stringifyMarkdown(tree).slice(0, ORIGINAL_CONTENT_MAX_CHARS) }
+				: translation,
+		),
+	}));
 }
 
 /**

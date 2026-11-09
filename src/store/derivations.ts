@@ -7,6 +7,7 @@ import {
 	type ContentTranslationLang,
 	type SummaryLang,
 } from '../contracts/languages';
+import { stringifyMarkdown } from '../contracts/markdown';
 import { entityKey, type ResourceEntity } from '../contracts/resource';
 import { type EntityType, RESOURCE_KINDS, type ResourceKind, type ResourcePlatform } from '../contracts/resource-kinds';
 import { isWrittenInOriginal } from '../contracts/resource-language';
@@ -243,16 +244,19 @@ export type DerivationSource = Readonly<{
 
 /** The stored original a derivation reads, while it is still the text that derivation was required for. */
 export async function loadDerivationSource(db: NodePgDatabase, resourceId: string, inputHash: string) {
-	const { rows } = await db.execute<DerivationSource>(sql`
+	const { rows } = await db.execute<Omit<DerivationSource, 'content'> & { tree: Root | null }>(sql`
 		SELECT resource.kind, resource.resource_platform AS "resourcePlatform", resource.original_lang AS "originalLang",
 		       COALESCE(resource.source_name, '') AS source,
 		       ARRAY(SELECT creator.name FROM resource_creators creator WHERE creator.resource_id = resource.id ORDER BY creator.position) AS byline,
-		       resource.title, resource.description, LEFT(COALESCE(body.markdown, ''), ${DERIVATION_SOURCE_MAX_CHARS}::integer) AS content
+		       resource.title, resource.description, body.tree
 		FROM resources resource
 		LEFT JOIN resource_content body ON body.resource_id = resource.id
 		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${inputHash}
 	`);
-	return rows[0] ?? null;
+	const row = rows[0];
+	if (!row) return null;
+	const { tree, ...source } = row;
+	return { ...source, content: tree ? stringifyMarkdown(tree).slice(0, DERIVATION_SOURCE_MAX_CHARS) : '' };
 }
 
 /**
@@ -345,10 +349,12 @@ export async function listEntityCandidates(
 		)
 		SELECT DISTINCT ON (found.query, e.id) found.query, e.id::text, e.key, e.name, e.type, found.score,
 		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = e.id) AS uses,
-		       (SELECT left(COALESCE(r.title, body.markdown), 120)
+		       -- An untitled Resource, such as a post, shows its summary instead.
+		       (SELECT left(COALESCE(r.title, (SELECT card.summary FROM resource_derivations card
+		         WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'
+		         ORDER BY card.lang = 'en' DESC LIMIT 1)), 120)
 		        FROM resource_entities top
 		        JOIN resources r ON r.id = top.resource_id
-		        LEFT JOIN resource_content body ON body.resource_id = r.id
 		        WHERE top.entity_id = e.id
 		        ORDER BY top.weight DESC LIMIT 1) AS example
 		FROM found JOIN entities e ON e.id = found.entity_id
@@ -466,7 +472,7 @@ export async function loadTranslationCandidate(
 	const result = await db.execute<StoredTranslationCandidate>(sql`
 		SELECT ${CANDIDATE_COLUMNS},
 		       COALESCE(original.has_text, false) AS "hasContent",
-		       COALESCE(translation.status = 'done' AND translation.content IS NOT NULL, false) AS "hasTranslatedContent",
+		       COALESCE(translation.status = 'done' AND translation.tree IS NOT NULL, false) AS "hasTranslatedContent",
 		       COALESCE(translation.status = 'done' AND translation.input_hash = resource.text_hash, false) AS settled,
 		       ${(AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang) ? AUTOMATIC_CONTENT_TRANSLATION_SQL : sql`false`} AS automatic,
 		       COALESCE(translation.input_hash = resource.text_hash, false) AS translated

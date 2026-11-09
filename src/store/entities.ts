@@ -44,10 +44,12 @@ export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number):
 		         WHERE used.entity_id = claimed.id AND r.title IS NOT NULL
 		         ORDER BY used.weight DESC LIMIT 3
 		       ) ELSE array_remove(ARRAY(
-		         SELECT COALESCE(r.title, left(body.markdown, 120))
+		         -- An untitled Resource, such as a post, shows its summary instead.
+		         SELECT COALESCE(r.title, (SELECT left(card.summary, 120) FROM resource_derivations card
+		         WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'
+		         ORDER BY card.lang = 'en' DESC LIMIT 1))
 		         FROM resource_creators creator
 		         JOIN resources r ON r.id = creator.resource_id
-		         LEFT JOIN resource_content body ON body.resource_id = r.id
 		         WHERE creator.account_scheme = account.scheme AND creator.account_value = account.value
 		         ORDER BY r.published_date DESC NULLS LAST LIMIT 3
 		       ), NULL) END AS titles

@@ -13,6 +13,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import pg from 'pg';
+import { stringifyMarkdown } from '../src/contracts/markdown.ts';
 import { MONITOR_QUALITY_MIN, QUALITY_QUESTION, qualityState } from '../src/contracts/quality.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -27,13 +28,13 @@ const client = new pg.Client({
 await client.connect();
 await client.query('SET default_transaction_read_only = on');
 const { rows } = await client.query(
-	`SELECT resource.id::text, resource.title, COALESCE(content.markdown, '') AS markdown
+	`SELECT resource.id::text, resource.title, content.tree
 	 FROM resources resource LEFT JOIN resource_content content ON content.resource_id = resource.id
 	 WHERE resource.id = ANY($1::uuid[])`,
 	[gold.map(({ id }) => id)],
 );
 await client.end();
-const texts = new Map(rows.map((row) => [row.id, qualityState(row.title, row.markdown)]));
+const texts = new Map(rows.map((row) => [row.id, qualityState(row.title, row.tree ? stringifyMarkdown(row.tree) : '')]));
 
 const run = promisify(execFile);
 const dir = mkdtempSync(join(tmpdir(), 'quality-eval-'));
