@@ -2,14 +2,14 @@ import type { WorkflowDynamicDelayContext } from 'cloudflare:workers';
 import { z } from 'zod';
 
 /**
- * Models the product's OpenRouter key runs, named `openrouter:<slug>`: the key is stored on the `product-ai` gateway
- * (BYOK), so requests carry none, and OpenRouter has no per-minute cap on the account the way Workers AI and the
- * gateway's Unified Billing do.
+ * Text models are OpenRouter slugs, run with the product's OpenRouter key stored on the `product-ai` gateway (BYOK),
+ * so requests carry none. Workers AI and the gateway's Unified Billing cap requests per minute account-wide, which a
+ * translation backlog exhausted for every caller; Workers AI runs only the embeddings, on the ingest gateway.
  */
-const OPENROUTER_PREFIX = 'openrouter:';
-const PRODUCT_GATEWAY = 'product-ai';
+const TEXT_GATEWAY = 'product-ai';
+const INGEST_GATEWAY = 'core-ingest';
 
-export const CORE_TEXT_MODEL = 'openrouter:deepseek/deepseek-v4-flash';
+export const CORE_TEXT_MODEL = 'deepseek/deepseek-v4-flash';
 
 // DeepSeek defaults to high effort, and even `low` can think through a whole batch's output budget and leave no
 // answer. Translation needs no reasoning, so it is off.
@@ -22,10 +22,10 @@ type AiEnv = Pick<CoreEnv, 'AI' | 'AI_GATEWAY_ENVIRONMENT'>;
 const AI_REQUEST_TIMEOUT_MS = 180_000;
 
 /** Options for one model call, made right before it: the timeout starts here. */
-export function coreGatewayOptions(env: Pick<CoreEnv, 'AI_GATEWAY_ENVIRONMENT'>, metadata: GatewayMetadata) {
+export function coreGatewayOptions(env: Pick<CoreEnv, 'AI_GATEWAY_ENVIRONMENT'>, metadata: GatewayMetadata, id = INGEST_GATEWAY) {
 	return {
 		gateway: {
-			id: 'core-ingest',
+			id,
 			collectLog: true,
 			retries: { maxAttempts: 1 },
 			metadata: { ...metadata, environment: env.AI_GATEWAY_ENVIRONMENT },
@@ -47,7 +47,7 @@ const ChatCompletionSchema = z.object({
 	choices: z
 		.array(
 			z.object({
-				message: z.object({ content: z.union([z.string(), z.record(z.string(), z.unknown())]).nullish() }),
+				message: z.object({ content: z.string().nullish() }),
 				finish_reason: z.string().nullish(),
 			}),
 		)
@@ -68,57 +68,32 @@ export class AiOutputError extends Error {
 	}
 }
 
-/**
- * One chat completion through the ingest gateway. Native models (`@cf/…`) run on Workers AI; catalog slugs
- * (`google/…`) are third-party models the gateway proxies with the OpenAI Chat Completions body.
- */
+/** One chat completion on OpenRouter, only from providers that honour the requested JSON schema. */
 async function chatCompletion(env: AiEnv, model: string, metadata: GatewayMetadata, request: ChatRequest, responseFormat: object) {
-	const body = {
-		messages: [
-			{ role: 'system', content: request.system },
-			{ role: 'user', content: request.prompt },
-		],
-		temperature: request.temperature,
-		...(request.maxTokens ? { max_tokens: request.maxTokens } : {}),
-		...(request.reasoning ? { reasoning_effort: request.reasoning } : {}),
-		response_format: responseFormat,
-	};
-	const options = coreGatewayOptions(env, metadata);
-	let raw: unknown;
-	if (model.startsWith('@cf/')) {
-		raw = await env.AI.run(model as '@cf/deepseek-ai/deepseek-v4.1-flash-1017', body as never, options);
-	} else if (model.startsWith(OPENROUTER_PREFIX)) {
-		const { reasoning_effort, ...query } = body;
-		const response = await env.AI.gateway(PRODUCT_GATEWAY).run(
-			{
-				provider: 'openrouter',
-				endpoint: 'chat/completions',
-				headers: { 'Content-Type': 'application/json' },
-				query: {
-					...query,
-					model: model.slice(OPENROUTER_PREFIX.length),
-					...(reasoning_effort ? { reasoning: reasoning_effort === 'none' ? { enabled: false } : { effort: reasoning_effort } } : {}),
-					// Only providers that honour the JSON schema.
-					provider: { require_parameters: true },
-				},
+	const response = await env.AI.gateway(TEXT_GATEWAY).run(
+		{
+			provider: 'openrouter',
+			endpoint: 'chat/completions',
+			headers: { 'Content-Type': 'application/json' },
+			query: {
+				model,
+				messages: [
+					{ role: 'system', content: request.system },
+					{ role: 'user', content: request.prompt },
+				],
+				temperature: request.temperature,
+				...(request.maxTokens ? { max_tokens: request.maxTokens } : {}),
+				...(request.reasoning === 'none' ? { reasoning: { enabled: false } } : {}),
+				response_format: responseFormat,
+				provider: { require_parameters: true },
 			},
-			{ gateway: { ...options.gateway, id: PRODUCT_GATEWAY }, extraHeaders: options.extraHeaders, signal: options.signal },
-		);
-		if (!response.ok) throw new Error(`OpenRouter ${model} failed with ${response.status}: ${(await response.text()).slice(0, 300)}`);
-		raw = await response.json();
-	} else {
-		const response = await env.AI.run(model, body, { ...options, returnRawResponse: true });
-		if (!(response instanceof Response)) throw new Error(`AI Gateway returned no response for ${model}`);
-		if (!response.ok) throw new Error(`AI Gateway ${model} failed with ${response.status}: ${(await response.text()).slice(0, 300)}`);
-		raw = await response.json();
-	}
-	const { choices, usage } = ChatCompletionSchema.parse(raw);
+		},
+		coreGatewayOptions(env, metadata, TEXT_GATEWAY),
+	);
+	if (!response.ok) throw new Error(`OpenRouter ${model} failed with ${response.status}: ${(await response.text()).slice(0, 300)}`);
+	const { choices, usage } = ChatCompletionSchema.parse(await response.json());
 	const [{ message, finish_reason }] = choices as [(typeof choices)[number]];
-	return {
-		text: typeof message.content === 'string' ? message.content : message.content ? JSON.stringify(message.content) : '',
-		finishReason: finish_reason === 'model_length' ? 'length' : (finish_reason ?? 'stop'),
-		outputTokens: usage?.completion_tokens,
-	};
+	return { text: message.content ?? '', finishReason: finish_reason ?? 'stop', outputTokens: usage?.completion_tokens };
 }
 
 /** A zod-validated object from `model`; a capped or malformed reply throws `AiOutputError`. */
@@ -129,11 +104,10 @@ export async function generateObject<Schema extends z.ZodType>(
 	{ output, ...request }: ChatRequest & { output: { name: string; description?: string; schema: Schema } },
 ) {
 	const { $schema: _, ...schema } = z.toJSONSchema(output.schema, { target: 'draft-07' });
-	// Native Workers AI takes a bare JSON Schema; OpenAI-compatible providers take the named envelope.
-	const jsonSchema = model.startsWith('@cf/')
-		? { title: output.name, ...(output.description ? { description: output.description } : {}), ...schema }
-		: { name: output.name, description: output.description, schema, strict: true };
-	const result = await chatCompletion(env, model, metadata, request, { type: 'json_schema', json_schema: jsonSchema });
+	const result = await chatCompletion(env, model, metadata, request, {
+		type: 'json_schema',
+		json_schema: { name: output.name, description: output.description, schema, strict: true },
+	});
 	if (result.finishReason === 'length')
 		throw new AiOutputError(`${output.name} hit its output token cap`, result.finishReason, result.text);
 	let value: unknown;
@@ -149,16 +123,11 @@ export async function generateObject<Schema extends z.ZodType>(
 	return { ...result, output: parsed.data as z.output<Schema> };
 }
 
-const AI_RATE_LIMIT_ERROR = /\b(?:3021|3040|429)\b|rate limit|too many requests|capacity temporarily exceeded/iu;
-
-export function aiRetryDelay({ ctx, error }: WorkflowDynamicDelayContext): number {
+export function aiRetryDelay({ ctx }: WorkflowDynamicDelayContext): number {
 	// Delay already scales with attempt; use constant Workflow backoff to avoid multiplying it again.
-	// The provider's RPM window is one minute. Short exponential retries all land inside the same exhausted window,
-	// especially when a source cron starts several translations together. Waiting durably costs no active Worker time.
-	if (AI_RATE_LIMIT_ERROR.test(error.message)) return ctx.attempt * 60_000;
 	return ctx.attempt * 15_000;
 }
 
-/** Step retries for Workers AI calls: waits past the per-minute rate window. */
+/** Step retries for model calls. */
 const AI_STEP_RETRIES = { limit: 5, delay: aiRetryDelay, backoff: 'constant' } as const;
 export const AI_STEP = { retries: AI_STEP_RETRIES, timeout: '600 seconds' } as const;

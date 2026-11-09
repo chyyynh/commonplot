@@ -586,7 +586,7 @@ async function scrapeTweet(tweetId: string, apiKey: string) {
 }
 
 export function stageTwitterAcquisition(env: CoreEnv, step: WorkflowStep, tweetId: string) {
-	return stepJson(step, 'acquire-twitter-v6', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () =>
+	return stepJson(step, 'acquire-twitter-v7', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () =>
 		scrapeTweet(tweetId, env.KAITO_API_KEY),
 	);
 }

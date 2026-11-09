@@ -94,5 +94,5 @@ async function scrapeLessWrong(postId: string) {
 }
 
 export async function stageLessWrongAcquisition(step: WorkflowStep, postId: string) {
-	return stepJson(step, 'acquire-lesswrong-v4', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeLessWrong(postId));
+	return stepJson(step, 'acquire-lesswrong-v5', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeLessWrong(postId));
 }

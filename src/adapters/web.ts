@@ -3,7 +3,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import Defuddle from 'defuddle';
 import { fromHtml } from 'hast-util-from-html';
 import { toHtml } from 'hast-util-to-html';
-import { defaultHandlers } from 'hast-util-to-mdast';
+import { defaultHandlers, type Handle } from 'hast-util-to-mdast';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
@@ -165,7 +165,9 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 					const [link, ...rest] = node.children;
 					const target = !rest.length && link?.type === 'element' && link.tagName === 'a' ? String(link.properties.href ?? '') : '';
 					const identifier = FOOTNOTE_TARGET.exec(target)?.[1];
-					return identifier ? { type: 'footnoteReference', identifier, label: identifier } : defaultHandlers.sup(state, node);
+					return identifier
+						? { type: 'footnoteReference', identifier, label: identifier }
+						: ({ type: 'superscript', children: state.all(node) } as unknown as ReturnType<Handle>);
 				},
 				div(state, node) {
 					if (node.properties.id !== 'footnotes') return defaultHandlers.div(state, node);
@@ -292,7 +294,7 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */
 export async function stageWebAcquisition(env: CoreEnv, step: WorkflowStep, url: string): Promise<Redirect | ReadDocument> {
-	const acquired = await stepJson(step, 'acquire-web-v20', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
+	const acquired = await stepJson(step, 'acquire-web-v21', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
 		acquireWebResource(env, url),
 	);
 	if ('redirect' in acquired) return acquired;

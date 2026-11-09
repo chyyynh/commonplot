@@ -83,7 +83,7 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 }
 
 export function stageHackerNewsAcquisition(step: WorkflowStep, itemId: string) {
-	return stepJson(step, 'acquire-hackernews-item-v9', { retries: FETCH_STEP_RETRIES, timeout: '30 seconds' }, () =>
+	return stepJson(step, 'acquire-hackernews-item-v10', { retries: FETCH_STEP_RETRIES, timeout: '30 seconds' }, () =>
 		scrapeHackerNews(itemId),
 	);
 }

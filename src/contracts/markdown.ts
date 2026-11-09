@@ -1,4 +1,4 @@
-// Core's one Markdown dialect (frontmatter, math, GFM, CJK-friendly emphasis): the Markdown written beside every
+// Core's one Markdown dialect (math, GFM, CJK-friendly emphasis): the Markdown written beside every
 // stored tree for search, enrichment and LLM reads, and the parser for sources that arrive as Markdown.
 import type { Element, ElementContent } from 'hast';
 import { fromHtml } from 'hast-util-from-html';
@@ -7,36 +7,38 @@ import { type Handle, type Options as ToMdastOptions, toMdast } from 'hast-util-
 import { toText } from 'hast-util-to-text';
 import type { BlockContent, Image, Node, Nodes, Parent, Parents, PhrasingContent, Root, Table } from 'mdast';
 import { fromMarkdown, type Options as FromMarkdownOptions } from 'mdast-util-from-markdown';
-import { frontmatterFromMarkdown, frontmatterToMarkdown } from 'mdast-util-frontmatter';
 import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
 import { mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
-import { toHast } from 'mdast-util-to-hast';
+import { type Options as ToHastOptions, toHast } from 'mdast-util-to-hast';
 import { toMarkdown } from 'mdast-util-to-markdown';
 import { cjkFriendlyToMarkdown } from 'mdast-util-to-markdown-cjk-friendly';
 import { cjkFriendlyGfmStrikethroughToMarkdown } from 'mdast-util-to-markdown-cjk-friendly-gfm-strikethrough';
 import { cjkFriendlyExtension } from 'micromark-extension-cjk-friendly';
 import { gfmStrikethroughCjkFriendly } from 'micromark-extension-cjk-friendly-gfm-strikethrough';
-import { frontmatter } from 'micromark-extension-frontmatter';
 import { gfm } from 'micromark-extension-gfm';
 import { math } from 'micromark-extension-math';
 
 /*
- * A Resource body is this mdast tree. Beyond mdast and its GFM, math, footnote and frontmatter
- * extensions, citations and captioned figures and tables use MyST's node names and fields
- * (https://mystmd.org/spec), and table cells take MyST's spans. What neither defines (where a
+ * A Resource body is this mdast tree. Beyond mdast and its GFM, math and footnote
+ * extensions, citations, captioned figures and tables, and super- and subscripts use MyST's node
+ * names and fields (https://mystmd.org/spec), and table cells take MyST's spans. A body holds no
+ * raw HTML. What neither defines (where a
  * figure was cropped from its PDF) goes in a node's `data`.
  */
 declare module 'mdast' {
 	interface RootContentMap {
-		toml: Literal & { type: 'toml' };
 		cite: Cite;
 		citeGroup: CiteGroup;
 		container: Container;
 		caption: Caption;
+		superscript: Superscript;
+		subscript: Subscript;
 	}
 	interface PhrasingContentMap {
 		cite: Cite;
 		citeGroup: CiteGroup;
+		superscript: Superscript;
+		subscript: Subscript;
 	}
 	interface BlockContentMap {
 		container: Container;
@@ -70,6 +72,16 @@ export interface CiteGroup extends Parent {
 	children: Cite[];
 }
 
+export interface Superscript extends Parent {
+	type: 'superscript';
+	children: PhrasingContent[];
+}
+
+export interface Subscript extends Parent {
+	type: 'subscript';
+	children: PhrasingContent[];
+}
+
 /** A figure or table with its caption. */
 export interface Container extends Parent {
 	type: 'container';
@@ -82,7 +94,6 @@ export interface Caption extends Parent {
 	children: BlockContent[];
 }
 
-const FRONTMATTER_PRESETS: Array<'toml' | 'yaml'> = ['yaml', 'toml'];
 const CJK_MARKDOWN = cjkFriendlyToMarkdown();
 
 /** Collapse each whitespace run to one space and trim the ends. */
@@ -92,10 +103,11 @@ export function cleanText(value: string | null | undefined): string {
 
 /** Parse Markdown; `extensions` may only narrow the dialect (e.g. disable raw HTML). */
 export function parseMarkdown(markdown: string, extensions: NonNullable<FromMarkdownOptions['extensions']> = []): Root {
-	return fromMarkdown(markdown, {
-		extensions: [frontmatter(FRONTMATTER_PRESETS), math(), gfm(), cjkFriendlyExtension(), gfmStrikethroughCjkFriendly(), ...extensions],
-		mdastExtensions: [frontmatterFromMarkdown(FRONTMATTER_PRESETS), mathFromMarkdown(), ...gfmFromMarkdown()],
+	const tree = fromMarkdown(markdown, {
+		extensions: [math(), gfm(), cjkFriendlyExtension(), gfmStrikethroughCjkFriendly(), ...extensions],
+		mdastExtensions: [mathFromMarkdown(), ...gfmFromMarkdown()],
 	});
+	return withoutRawHtml(tree);
 }
 
 const GFM_TRANSFORMS = gfmFromMarkdown().flatMap((extension) => extension.transforms ?? []);
@@ -118,19 +130,17 @@ function needsHtmlTable(table: Table): boolean {
 	);
 }
 
+/** How the body's own nodes become HTML, for the parts of its Markdown written as HTML. */
+const TO_HAST_HANDLERS: NonNullable<ToHastOptions['handlers']> = {
+	cite: (_state, node: Cite) => ({ type: 'text', value: `[${citeText(node)}]` }),
+	citeGroup: (_state, node: CiteGroup) => ({ type: 'text', value: `[${node.children.map(citeText).join(', ')}]` }),
+	superscript: (state, node: Superscript) => ({ type: 'element', tagName: 'sup', properties: {}, children: state.all(node) }),
+	subscript: (state, node: Subscript) => ({ type: 'element', tagName: 'sub', properties: {}, children: state.all(node) }),
+};
+
 function htmlTable(table: Table): string {
-	const phrasing = (children: PhrasingContent[]): ElementContent[] => {
-		const paragraph = toHast(
-			{ type: 'paragraph', children },
-			{
-				handlers: {
-					cite: (_state, node: Cite) => ({ type: 'text', value: `[${citeText(node)}]` }),
-					citeGroup: (_state, node: CiteGroup) => ({ type: 'text', value: `[${node.children.map(citeText).join(', ')}]` }),
-				},
-			},
-		) as Element;
-		return paragraph.children;
-	};
+	const phrasing = (children: PhrasingContent[]): ElementContent[] =>
+		(toHast({ type: 'paragraph', children }, { handlers: TO_HAST_HANDLERS }) as Element).children;
 	const rows: Element[] = table.children.map((row) => ({
 		type: 'element',
 		tagName: 'tr',
@@ -163,18 +173,16 @@ export function stringifyMarkdown(tree: Nodes): string {
 	autolinkLiterals(tree);
 	return toMarkdown(tree, {
 		bullet: '-',
-		extensions: [
-			frontmatterToMarkdown(FRONTMATTER_PRESETS),
-			mathToMarkdown(),
-			GFM_TO_MARKDOWN,
-			CJK_MARKDOWN,
-			cjkFriendlyGfmStrikethroughToMarkdown(),
-		],
+		extensions: [mathToMarkdown(), GFM_TO_MARKDOWN, CJK_MARKDOWN, cjkFriendlyGfmStrikethroughToMarkdown()],
 		handlers: {
 			cite: (node: Cite) => `[${citeText(node)}]`,
 			citeGroup: (node: CiteGroup) => `[${node.children.map(citeText).join(', ')}]`,
 			container: (node: Container, _parent, state, info) => state.containerFlow(node, info),
 			caption: (node: Caption, _parent, state, info) => state.containerFlow(node, info),
+			superscript: (node: Superscript, _parent, state, info) =>
+				`<sup>${state.containerPhrasing(node, { ...info, before: '>', after: '<' })}</sup>`,
+			subscript: (node: Subscript, _parent, state, info) =>
+				`<sub>${state.containerPhrasing(node, { ...info, before: '>', after: '<' })}</sub>`,
 			table: (node: Table, parent, state, info) => (needsHtmlTable(node) ? htmlTable(node) : gfmTable(node, parent, state, info)),
 		},
 	}).trimEnd();
@@ -216,8 +224,137 @@ export const captionedFigure: Handle = (state, node) => {
 export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 	const tree = toMdast(fromHtml(html, { fragment: true }), {
 		...options,
+		handlers: {
+			sup: (state, node) => ({ type: 'superscript', children: state.all(node) }) as unknown as ReturnType<Handle>,
+			sub: (state, node) => ({ type: 'subscript', children: state.all(node) }) as unknown as ReturnType<Handle>,
+			...options.handlers,
+		},
 		nodeHandlers: { comment() {}, ...options.nodeHandlers },
 	}) as Root;
 	collapseNestedAttention(tree, new Set());
 	return tree;
+}
+
+const HTML_COMMENT = /^<!--[\s\S]*-->$/u;
+const HTML_TAG = /<\/?([a-z][\w-]*)\b[^>]*>/giu;
+const HAS_HTML_TAG = /<\/?[a-z][\w-]*\b[^>]*>/iu;
+const SINGLE_HTML_TAG = /^<(\/?)([a-z][\w-]*)\b([^>]*)>$/iu;
+/** Elements a body's HTML may carry. Any other tag, like `<think>`, is text its author wrote. */
+const HTML_ELEMENTS = new Set(
+	'a abbr b bdi bdo blockquote br caption center cite code dd del details dfn div dl dt em figcaption figure font h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p picture pre q s samp small source span strike strong sub summary sup table tbody td tfoot th thead tr u ul var video wbr'.split(
+		' ',
+	),
+);
+/** Inline tags Markdown leaves as separate nodes around their content, and the node each makes of it. */
+const PHRASING_TAGS: Record<string, (children: PhrasingContent[], open: string) => PhrasingContent[]> = {
+	sup: (children) => [{ type: 'superscript', children }],
+	sub: (children) => [{ type: 'subscript', children }],
+	b: (children) => [{ type: 'strong', children }],
+	strong: (children) => [{ type: 'strong', children }],
+	i: (children) => [{ type: 'emphasis', children }],
+	em: (children) => [{ type: 'emphasis', children }],
+	del: (children) => [{ type: 'delete', children }],
+	s: (children) => [{ type: 'delete', children }],
+	strike: (children) => [{ type: 'delete', children }],
+	a: (children, open) => {
+		const url = /\bhref\s*=\s*["']?([^"'\s>]+)/iu.exec(open)?.[1];
+		return url ? [{ type: 'link', url, children }] : children;
+	},
+};
+
+const isAuthorText = (html: string) => [...html.matchAll(HTML_TAG)].some(([, name]) => !HTML_ELEMENTS.has(name!.toLowerCase()));
+
+function phrasingWithoutHtml(children: PhrasingContent[]): PhrasingContent[] {
+	const root: PhrasingContent[] = [];
+	const open: { name: string; tag: string; children: PhrasingContent[] }[] = [];
+	const current = () => open.at(-1)?.children ?? root;
+	const close = (index: number) => {
+		const [frame, ...inner] = open.splice(index);
+		const content = [...frame!.children, ...inner.flatMap((unclosed) => unclosed.children)];
+		current().push(...(PHRASING_TAGS[frame!.name]?.(content, frame!.tag) ?? content));
+	};
+	for (const node of children) {
+		if (node.type !== 'html') {
+			if ('children' in node) node.children = phrasingWithoutHtml(node.children as PhrasingContent[]) as never;
+			current().push(node);
+			continue;
+		}
+		const value = node.value.trim();
+		if (HTML_COMMENT.test(value)) continue;
+		if (isAuthorText(value) || !HAS_HTML_TAG.test(value)) {
+			current().push({ type: 'text', value: node.value });
+			continue;
+		}
+		const tag = SINGLE_HTML_TAG.exec(value);
+		if (!tag) {
+			const blocks = htmlToMdast(value).children;
+			current().push(...blocks.flatMap((block) => (block.type === 'paragraph' ? block.children : [])));
+			continue;
+		}
+		const [, closing, rawName, attributes] = tag;
+		const name = rawName!.toLowerCase();
+		if (name === 'br') current().push({ type: 'break' });
+		else if (name === 'img') {
+			const blocks = htmlToMdast(value).children;
+			current().push(...blocks.flatMap((block) => (block.type === 'paragraph' ? block.children : [])));
+		} else if (!closing && !attributes!.trim().endsWith('/')) open.push({ name, tag: value, children: [] });
+		else if (closing) {
+			const index = open.map((frame) => frame.name).lastIndexOf(name);
+			if (index >= 0) close(index);
+		}
+	}
+	while (open.length) close(open.length - 1);
+	return root;
+}
+
+function flowWithoutHtml(children: Nodes[]): Nodes[] {
+	const flow: Nodes[] = [];
+	for (let index = 0; index < children.length; index++) {
+		const node = children[index]!;
+		if (node.type !== 'html') {
+			if (node.type === 'paragraph' || node.type === 'heading' || node.type === 'tableCell')
+				node.children = phrasingWithoutHtml(node.children);
+			else if ('children' in node) node.children = flowWithoutHtml(node.children) as never;
+			flow.push(node);
+			continue;
+		}
+		const value = node.value.trim();
+		if (HTML_COMMENT.test(value)) continue;
+		if (isAuthorText(value) || !HAS_HTML_TAG.test(value)) {
+			flow.push({ type: 'paragraph', children: [{ type: 'text', value: node.value }] });
+			continue;
+		}
+		// A figure's tags are nodes of their own around its Markdown media and caption: read the run as one HTML figure.
+		const end = /^<figure\b/iu.test(value)
+			? children.findIndex((candidate, at) => at >= index && candidate.type === 'html' && /<\/figure>/iu.test(candidate.value))
+			: index;
+		const html = children
+			.slice(index, end < 0 ? index + 1 : end + 1)
+			.map((part) =>
+				part.type === 'html'
+					? part.value
+					: toHtml(toHast(part, { handlers: TO_HAST_HANDLERS, allowDangerousHtml: true }), { allowDangerousHtml: true }),
+			)
+			.join('\n');
+		flow.push(...htmlToMdast(html, { handlers: { figure: captionedFigure } }).children);
+		if (end > index) index = end;
+	}
+	return flow;
+}
+
+/**
+ * Replaces the raw HTML Markdown left in `tree` with the nodes it means: a figure's tags and the media between them
+ * become a `container`, inline tags their phrasing, comments nothing, and a tag HTML does not define (`<think>`) the
+ * text its author wrote.
+ */
+export function withoutRawHtml(tree: Root): Root {
+	tree.children = flowWithoutHtml(tree.children) as Root['children'];
+	withoutPositions(tree);
+	return tree;
+}
+
+/** A body keeps no source positions: they describe the HTML or Markdown it was read from, not the tree. */
+function withoutPositions(node: Nodes): void {
+	delete node.position;
+	if ('children' in node) for (const child of node.children) withoutPositions(child);
 }

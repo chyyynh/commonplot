@@ -275,7 +275,7 @@ async function fetchArxivHtml(arxivId: string) {
 
 /** arXiv's own HTML rendering of the paper, as a paper's full text; null when arXiv has none. */
 export async function stageArxivHtmlAcquisition(step: WorkflowStep, arxivId: string) {
-	const document = await stepJson(step, 'acquire-arxiv-html-v7', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
+	const document = await stepJson(step, 'acquire-arxiv-html-v8', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
 	if (!document) return null;
 	const { authors, ...fullText } = document;
 	return { ...fullText, creators: authors.map((literal) => ({ role: 'author' as const, literal })) };

@@ -573,11 +573,10 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 				if (node.style?.bold) child = { type: 'strong', children: [child] };
 				if (node.style?.italic) child = { type: 'emphasis', children: [child] };
 				if (node.target?.url && node.text.trim()) child = { type: 'link', url: node.target.url, children: [child] };
-				// Markdown has no super/subscript; keep SDT's like Zotero's reader (x_ij, R², an unlinked note marker).
-				const script = node.style?.sup ? 'sup' : node.style?.sub ? 'sub' : null;
+				// Keep SDT's super- and subscripts like Zotero's reader (x_ij, R², an unlinked note marker).
+				const script = node.style?.sup ? 'superscript' : node.style?.sub ? 'subscript' : null;
 				const previous = children.at(-1);
-				if (script && node.text.trim())
-					children.push({ type: 'html', value: `<${script}>` }, child, { type: 'html', value: `</${script}>` });
+				if (script && node.text.trim()) children.push({ type: script, children: [child] });
 				else if (child.type === 'emphasis' && previous?.type === 'emphasis') previous.children.push(...child.children);
 				else children.push(child);
 			}
