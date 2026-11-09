@@ -168,14 +168,6 @@ export function stringifyMarkdown(tree: Nodes): string {
 	}).trimEnd();
 }
 
-/** Plain text as one paragraph each, escaped by the shared serializer. */
-export function paragraphsMarkdown(texts: readonly string[]): string {
-	return stringifyMarkdown({
-		type: 'root',
-		children: texts.map((value) => ({ type: 'paragraph', children: [{ type: 'text', value }] })),
-	});
-}
-
 /**
  * Unwrap bold inside bold and italics inside italics. Editors leave such runs (`<strong><strong>…`), Markdown cannot
  * express them, and the alternating markers they serialize to do not parse back to the same tree.

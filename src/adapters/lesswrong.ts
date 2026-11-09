@@ -2,7 +2,9 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
+import { resourceBody } from '../contracts/body';
 import { normalizedResourceImageUrl } from '../contracts/image-mapping';
+import { parseMarkdown } from '../contracts/markdown';
 import { ResourceUrlSchema } from '../contracts/resource-url';
 import { fetchOk, readBoundedResponseText } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
@@ -77,7 +79,7 @@ async function scrapeLessWrong(postId: string) {
 		kind: 'blog',
 		fileType: null,
 		title,
-		content: markdown,
+		...resourceBody(parseMarkdown(markdown)),
 		previewImageUrl: normalizedResourceImageUrl(
 			post.socialPreviewImageUrl?.trim() || post.socialPreviewImageAutoUrl?.trim(),
 			LESSWRONG_GRAPHQL_URL,
@@ -92,5 +94,5 @@ async function scrapeLessWrong(postId: string) {
 }
 
 export async function stageLessWrongAcquisition(step: WorkflowStep, postId: string) {
-	return stepJson(step, 'acquire-lesswrong-v3', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeLessWrong(postId));
+	return stepJson(step, 'acquire-lesswrong-v4', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeLessWrong(postId));
 }

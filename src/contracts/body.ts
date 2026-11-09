@@ -19,6 +19,19 @@ export function resourceBody(tree: Root): { tree: Root; content: string } {
 	return { tree, content: stringifyMarkdown(tree).trim() };
 }
 
+/** Plain text as a body: one paragraph per blank-line-separated block, its single line breaks kept as written. */
+export function plainTextTree(text: string): Root {
+	return paragraphsTree(text.split(/\n\s*\n/).map((block) => block.trim()));
+}
+
+/** One paragraph per text, never split, so a list of lines keeps one block per line. */
+export function paragraphsTree(texts: readonly string[]): Root {
+	return {
+		type: 'root',
+		children: texts.filter(Boolean).map((value) => ({ type: 'paragraph', children: [{ type: 'text', value }] })),
+	};
+}
+
 /** A citation of the `resource_references` row whose ordinal is `ordinal`. */
 export function citeOf(ordinal: number): Cite {
 	return { type: 'cite', kind: 'parenthetical', identifier: String(ordinal), label: String(ordinal) };

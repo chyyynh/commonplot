@@ -3,7 +3,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Nodes, PhrasingContent, Root, RootContent } from 'mdast';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
-import { resourceBody } from '../contracts/body';
+import { plainTextTree, resourceBody } from '../contracts/body';
 import { parseMarkdown } from '../contracts/markdown';
 import { isSocialLinkHost } from '../contracts/resource-links';
 import { isXHost, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
@@ -550,7 +550,8 @@ async function resolveTweetContent(tweet: Tweet, loadArticle: () => Promise<Twit
 	return {
 		kind: 'post' as const,
 		title: null,
-		content,
+		// A tweet's text is plain text: `*` and `#` in it are what its author typed, not Markdown.
+		...resourceBody(plainTextTree(content)),
 		publishedDate: tweet.createdAt,
 		creators: [twitterCreator(author)],
 		kindMetadata: { attachments },
@@ -585,7 +586,7 @@ async function scrapeTweet(tweetId: string, apiKey: string) {
 }
 
 export function stageTwitterAcquisition(env: CoreEnv, step: WorkflowStep, tweetId: string) {
-	return stepJson(step, 'acquire-twitter-v5', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () =>
+	return stepJson(step, 'acquire-twitter-v6', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () =>
 		scrapeTweet(tweetId, env.KAITO_API_KEY),
 	);
 }

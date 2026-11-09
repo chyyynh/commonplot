@@ -1,5 +1,4 @@
-import type { Nodes } from 'mdast';
-import { parseMarkdown } from './markdown';
+import type { Nodes, Root } from 'mdast';
 import { canonicalPaperUrl, isPaperIdentifierScheme, PAPER_IDENTIFIERS } from './paper-identity';
 import { isXHost, type ResolvedResourceUrl, resolveResourceUrl } from './resource-url';
 
@@ -21,9 +20,9 @@ export function isSocialLinkHost(hostname: string): boolean {
 	return isHostIn(hostname, SOCIAL_LINK_HOSTS);
 }
 
-function markdownLinkUrls(node: Nodes, found: string[] = []): string[] {
+function linkUrls(node: Nodes, found: string[] = []): string[] {
 	if (node.type === 'link' || node.type === 'definition') found.push(node.url);
-	if ('children' in node) for (const child of node.children) markdownLinkUrls(child, found);
+	if ('children' in node) for (const child of node.children) linkUrls(child, found);
 	return found;
 }
 
@@ -39,10 +38,10 @@ function isResourceLink(link: ResolvedResourceUrl): boolean {
  * The distinct Resources an original links to, in reading order. Links to the Resource itself and to its
  * subject are left out: the subject is already its own relation.
  */
-export function resourceLinks(content: string, excluded: readonly (string | null)[]): ResolvedResourceUrl[] {
+export function resourceLinks(tree: Root, excluded: readonly (string | null)[]): ResolvedResourceUrl[] {
 	const seen = new Set(excluded.filter((url) => url !== null));
 	const links: ResolvedResourceUrl[] = [];
-	for (const url of markdownLinkUrls(parseMarkdown(content))) {
+	for (const url of linkUrls(tree)) {
 		const link = resolveResourceUrl(url);
 		if (!link || seen.has(link.normalizedUrl) || !isResourceLink(link)) continue;
 		seen.add(link.normalizedUrl);

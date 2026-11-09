@@ -1,7 +1,6 @@
 import { NonRetryableError } from 'cloudflare:workflows';
 import { type SQL, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { bodyTree } from '../contracts/body';
 import type { HostedPreview } from '../contracts/image-mapping';
 import { SUMMARY_LANGS } from '../contracts/languages';
 import type { NormalizedResource } from '../contracts/normalize-resource';
@@ -228,8 +227,7 @@ async function writeCanonicalResource(
 		(SELECT MD5(jsonb_build_array(lang, title, content)::text) FROM incoming),
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
 	`;
-	// An adapter's own tree where it built one; otherwise the tree of its Markdown.
-	const tree = resource.content ? JSON.stringify(resource.tree ?? bodyTree(resource.content)) : null;
+	const tree = resource.content ? JSON.stringify(resource.tree) : null;
 	// The cleanup excludes the incoming language: no CTE deletes a row another CTE writes.
 	const written = await db.execute(sql`
 		WITH incoming AS (
@@ -271,7 +269,7 @@ async function writeCanonicalResource(
 			WITH ORDINALITY AS incoming(value, ordinal)
 		`);
 	}
-	const links = resourceLinks(resource.content, [resource.normalizedUrl, resource.subject?.normalizedUrl ?? null]);
+	const links = resourceLinks(resource.tree, [resource.normalizedUrl, resource.subject?.normalizedUrl ?? null]);
 	if (links.length) {
 		const candidates = await findResourceCandidates(db, links);
 		const rows = links.map(({ url, normalizedUrl }, index) => {

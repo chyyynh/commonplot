@@ -262,8 +262,8 @@ async function stageArxivFullText(step: WorkflowStep, arxivId: string, processin
 }
 
 /** What a paper's full text gives it, from its PDF or arXiv's HTML. */
-type FullText = Pick<AcquiredResource, 'title' | 'content' | 'creators'> &
-	Partial<Pick<AcquiredResource, 'tree' | 'references' | 'fileType' | 'pdfHash'>>;
+type FullText = Pick<AcquiredResource, 'title' | 'content' | 'tree' | 'creators'> &
+	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'pdfHash'>>;
 
 /**
  * Whether a text fetched for a work is that work's full text: long enough, opening with its title, and not what Jev reads as
@@ -368,7 +368,7 @@ export async function stagePaper(
 		title: title?.trim() || text.title || null,
 		summary: abstract?.trim() || null,
 		content: text.content,
-		...(text.tree ? { tree: text.tree } : {}),
+		tree: text.tree,
 		references: text.references ?? [],
 		publishedDate: publishedDate && !Number.isNaN(publishedDate.getTime()) ? publishedDate.toISOString() : null,
 		creators: authors?.length ? authors.map((literal) => ({ role: 'author', literal })) : text.creators,

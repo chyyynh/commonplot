@@ -2,7 +2,7 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
 import type { PlatformResource, YouTubeChapter, YouTubeTranscript } from '../contracts/acquired-resource';
-import { paragraphsMarkdown } from '../contracts/markdown';
+import { paragraphsTree, plainTextTree, resourceBody } from '../contracts/body';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 import { buildTranscriptLines, fetchYouTubeCaptions } from '../services/youtube-captions';
 
@@ -183,7 +183,7 @@ async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
 		previewImageUrl: await servedThumbnail(snippet.thumbnails),
 		subjectUrl: null,
 		chapters,
-	} satisfies Omit<PlatformResource, 'content'> & { audioLanguage: string | null; chapters: YouTubeChapter[] };
+	} satisfies Omit<PlatformResource, 'content' | 'tree'> & { audioLanguage: string | null; chapters: YouTubeChapter[] };
 }
 
 type YouTubeVideo = Awaited<ReturnType<typeof scrapeYouTubeVideo>>;
@@ -204,8 +204,8 @@ export async function stageYouTubeAcquisition(env: CoreEnv, step: WorkflowStep, 
 	const lines = captions && buildTranscriptLines(captions.cues);
 	return {
 		...video,
-		// One Markdown paragraph per line, so the translation alignment path `[i]` pairs line `i` with its translation.
-		content: lines?.length ? paragraphsMarkdown(lines.map((line) => line.text)) : video.summary.trim(),
+		// One paragraph per line, so the translation alignment path `[i]` pairs line `i` with its translation.
+		...resourceBody(lines?.length ? paragraphsTree(lines.map((line) => line.text)) : plainTextTree(video.summary)),
 		youtube: { lines, chapters },
 	} satisfies PlatformResource & { youtube: YouTubeTranscript };
 }

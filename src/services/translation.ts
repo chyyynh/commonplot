@@ -366,8 +366,8 @@ function compileTranslation(plan: ReturnType<typeof planTranslation>, translatio
 		}
 		(nodeAtPath(tree, target.path) as ProseBlock).children = children;
 	}
-	// The serializer adds autolinks to what it is given; the stored tree stays as translated.
-	return { tree, content: stringifyMarkdown(structuredClone(tree)) };
+	// Generating adds GFM's autolinks to the tree, as it does to an original's.
+	return { tree, content: stringifyMarkdown(tree) };
 }
 
 // The document

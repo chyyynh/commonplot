@@ -34,9 +34,10 @@ export type AcquiredResource = {
 	/** Null only for posts, which are an author and text. */
 	title: string | null;
 	summary: string | null;
+	/** The body as the tree its adapter built, citations included (see `resourceBody`). */
+	tree: Root;
+	/** The Markdown generated from `tree`, for search, enrichment and LLM reads. */
 	content: string;
-	/** The body as the tree an adapter built, citations included; `content` is then its generated Markdown. */
-	tree?: Root;
 	source: string;
 	/** Only papers report one, for the ingest log. */
 	contentSource?: PaperContentSource;
