@@ -26,7 +26,8 @@ import {
 import { parseTextMap } from 'structured-document-text/src/pdf/decode.js';
 import { isLeafBlock, refKey, sameRef } from 'structured-document-text/src/range.js';
 import { mergeTextNodes } from 'structured-document-text/src/text.js';
-import { cleanText, markdownHtmlContent, stringifyMarkdown } from '../contracts/markdown';
+import { resourceBody } from '../contracts/body';
+import { cleanText, markdownHtmlContent } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
 import { referenceFootnoteId } from '../contracts/reference-footnote';
@@ -780,9 +781,8 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 		}
 		tree.children.push({ type: 'footnoteDefinition', identifier: noteFootnoteId(key), children });
 	}
-	// A citation is its native Markdown marker, so removing images or translating prose never remaps
-	// offsets; its entry lives in `references`, and readers add it back beside the text.
-	const markdown = stringifyMarkdown(tree);
+	// A citation becomes a `cite` of its `references` entry, and the Markdown is generated from the tree.
+	const { tree: body, content: markdown } = resourceBody(tree);
 	const visual = {
 		planned: visualPlan.crops.length,
 		missing: visualPlan.missing,
@@ -791,6 +791,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 	};
 	return {
 		markdown,
+		tree: body,
 		paperIdentifierText: firstPageIdentifierText(document),
 		title: firstPageTitle(document),
 		parse: {

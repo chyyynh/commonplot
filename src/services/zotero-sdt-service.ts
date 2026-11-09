@@ -291,9 +291,9 @@ async function parseStoredPdfRepresentation(env: CoreEnv, { inputContentHash, so
  * its title; without a printed title it is titled by its file name.
  */
 export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: PdfSource): Promise<ReadDocument> {
-	const body = await stepJson(step, `parse-pdf-body-v2-${pdf.url ? blobKey(pdf.inputContentHash) : 'stored'}`, PDF_PARSE_STEP, async () => {
-		const { markdown, references, paperIdentifierText, title } = await parseStoredPdfRepresentation(env, pdf);
-		return { markdown, references, paperIdentifierText, title };
+	const body = await stepJson(step, `parse-pdf-body-v3-${pdf.url ? blobKey(pdf.inputContentHash) : 'stored'}`, PDF_PARSE_STEP, async () => {
+		const { markdown, tree, references, paperIdentifierText, title } = await parseStoredPdfRepresentation(env, pdf);
+		return { markdown, tree, references, paperIdentifierText, title };
 	});
 	if (!body.markdown) throw new NonRetryableError(`${pdf.sourceLabel} has no usable text; OCR is required`);
 	const name = pdf.fileName?.trim() || 'PDF';
@@ -305,6 +305,7 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		fileType: PDF_MIME,
 		pdfHash: pdf.inputContentHash,
 		content: body.markdown,
+		tree: body.tree,
 		references: body.references,
 		subjectUrl: null,
 		previewImageUrl: null,

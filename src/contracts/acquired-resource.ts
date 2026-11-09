@@ -1,3 +1,4 @@
+import type { Root } from 'mdast';
 import type { PaperIdentity } from './paper-identity';
 import type { ReferenceCitation } from './reference-citation';
 import type { ResourceIdentifier } from './resource';
@@ -34,6 +35,8 @@ export type AcquiredResource = {
 	title: string | null;
 	summary: string | null;
 	content: string;
+	/** The body as the tree an adapter built, citations included; `content` is then its generated Markdown. */
+	tree?: Root;
 	source: string;
 	/** Only papers report one, for the ingest log. */
 	contentSource?: PaperContentSource;

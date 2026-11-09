@@ -3,7 +3,8 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Element as HastElement } from 'hast';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Root } from 'mdast';
-import { cleanText, htmlToMdast, stringifyMarkdown } from '../contracts/markdown';
+import { resourceBody } from '../contracts/body';
+import { cleanText, htmlToMdast } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
 import { referenceFootnoteId } from '../contracts/reference-footnote';
@@ -41,8 +42,14 @@ const REMOVED_SELECTORS = [
 type Dom = ReturnType<DOMParser['parseFromString']>;
 type DomElement = NonNullable<ReturnType<Dom['querySelector']>>;
 
+/**
+ * A formula's TeX. LaTeXML keeps the `$…$` that a unit macro such as siunitx's opens inside it
+ * (`1\,$\mathrm{m}\mathrm{i}\mathrm{n}$`), which KaTeX cannot read; inside a formula they only toggle a mode, so
+ * they are dropped.
+ */
 function mathTex(math: DomElement): string {
-	return cleanText(math.getAttribute('alttext') ?? math.querySelector('annotation[encoding="application/x-tex"]')?.textContent);
+	const tex = cleanText(math.getAttribute('alttext') ?? math.querySelector('annotation[encoding="application/x-tex"]')?.textContent);
+	return tex.replace(/(?<!\\)\$/g, '');
 }
 
 /** An inline span the Markdown conversion turns into one math or footnote node; spans keep the spaces around them. */
@@ -227,9 +234,9 @@ function arxivHtmlDocument(html: string, url: string) {
 		children: arxivMdast(`<p>${html}</p>`).children as FootnoteDefinition['children'],
 	}));
 	tree.children.push(...definitions);
-	const content = stringifyMarkdown(tree).trim();
-	if (!title || content.length < MIN_ARXIV_BODY_CHARS) return null;
-	return { title, authors, content, references: references.map(({ id: _id, ...reference }) => reference) };
+	const body = resourceBody(tree);
+	if (!title || body.content.length < MIN_ARXIV_BODY_CHARS) return null;
+	return { title, authors, ...body, references: references.map(({ id: _id, ...reference }) => reference) };
 }
 
 async function fetchArxivHtml(arxivId: string) {
@@ -250,7 +257,7 @@ async function fetchArxivHtml(arxivId: string) {
 
 /** arXiv's own HTML rendering of the paper, as a paper's full text; null when arXiv has none. */
 export async function stageArxivHtmlAcquisition(step: WorkflowStep, arxivId: string) {
-	const document = await stepJson(step, 'acquire-arxiv-html-v3', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
+	const document = await stepJson(step, 'acquire-arxiv-html-v4', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
 	if (!document) return null;
 	const { authors, ...fullText } = document;
 	return { ...fullText, creators: authors.map((literal) => ({ role: 'author' as const, literal })) };
