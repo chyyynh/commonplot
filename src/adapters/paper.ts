@@ -1,5 +1,6 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
+import { toString } from 'mdast-util-to-string';
 import { z } from 'zod';
 import type { AcquiredResource, PaperContentSource, ReadDocument } from '../contracts/acquired-resource';
 import { stringifyMarkdown } from '../contracts/markdown';
@@ -212,7 +213,7 @@ async function stagePaperPdfContent(env: CoreEnv, step: WorkflowStep, input: { c
 			tag: 'PAPER_CONTENT',
 			event: 'pdf_acquired',
 			processing_id: input.processingId,
-			chars: stringifyMarkdown(resource.tree).length,
+			chars: toString(resource.tree).length,
 		});
 		return resource;
 	} catch (error) {

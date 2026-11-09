@@ -8,7 +8,7 @@ import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
 import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { captionedFigure, cleanText, htmlToMdast, resourceBody, stringifyMarkdown } from '../contracts/markdown';
+import { captionedFigure, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -21,7 +21,6 @@ import { stagePdfDocument, storePublicPdfResponse } from '../services/zotero-sdt
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
 const GENERIC_WEB_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36';
-const MIN_ARTICLE_CONTENT_CHARS = 180;
 const LOOP_VIDEO_PATH = /\.(?:mp4|webm|m4v|mov)$/i;
 const FOOTNOTE_TARGET = /^#fn:(.+)$/;
 const FOOTNOTE_ID = /^fn:(.+)$/;
@@ -189,8 +188,6 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 			},
 		}),
 	);
-	const chars = stringifyMarkdown(body).length;
-	if (chars < MIN_ARTICLE_CONTENT_CHARS) throw new NonRetryableError(`Extracted HTML content is too short (${chars} chars)`);
 	return {
 		url,
 		...(printed ? { printed } : {}),

@@ -3,7 +3,8 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Element as HastElement } from 'hast';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, FootnoteReference, Nodes, Root } from 'mdast';
-import { captionedFigure, citeOf, cleanText, htmlToMdast, resourceBody, stringifyMarkdown } from '../contracts/markdown';
+import { toString } from 'mdast-util-to-string';
+import { captionedFigure, citeOf, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
 import { crawlerUserAgent } from '../services/response';
@@ -252,7 +253,8 @@ function arxivHtmlDocument(html: string, url: string) {
 	}));
 	tree.children.push(...definitions);
 	const body = resourceBody(tree);
-	if (!title || stringifyMarkdown(body).length < MIN_ARXIV_BODY_CHARS) return null;
+	// A failed rendering keeps only a few paragraphs; the paper is then read from its PDF.
+	if (!title || toString(body).length < MIN_ARXIV_BODY_CHARS) return null;
 	return { title, authors, tree: body, references: references.map(({ id: _id, ...reference }) => reference) };
 }
 
