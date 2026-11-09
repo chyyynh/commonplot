@@ -31,12 +31,22 @@ export async function admitTranslation(
 	lang: ContentTranslationLang,
 	waiting = false,
 ) {
+	const started = performance.now();
 	const runId = await claimTranslation(db, resourceId, textHash, lang);
+	const claimed = performance.now();
 	if (runId === null) return false;
 	// Failing here leaves the run named but not started; the sweep finds it absent and starts it.
 	await createInstances(coreExports.ResourceDerivationWorkflow, [
 		derivationInstance({ resourceId, inputHash: textHash, kind: 'translation', lang, runId, waiting }),
 	]);
+	console.info({
+		tag: 'RESOURCE_TRANSLATION',
+		event: 'translation_admitted',
+		resource_id: resourceId,
+		waiting,
+		claim_ms: Math.round(claimed - started),
+		create_ms: Math.round(performance.now() - claimed),
+	});
 	return true;
 }
 
@@ -45,8 +55,16 @@ export async function admitTranslation(
  * when the reader asked and watches for it, not when a plan translates what it saves.
  */
 export async function requestContentTranslation(env: CoreEnv, resourceId: string, lang: ContentTranslationLang, waiting: boolean) {
+	const started = performance.now();
 	return withCoreDb(env, async (db) => {
 		const candidate = await loadTranslationCandidate(db, resourceId, lang);
+		// The first query also opens the connection.
+		console.info({
+			tag: 'RESOURCE_TRANSLATION',
+			event: 'translation_request_read',
+			resource_id: resourceId,
+			candidate_ms: Math.round(performance.now() - started),
+		});
 		if (!candidate?.hasContent) return { status: 'unavailable' as const };
 		if (candidate.hasTranslatedContent) return { status: 'complete' as const };
 		// Settled with nothing to translate: asking again would find it done and wait forever.
