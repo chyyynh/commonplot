@@ -24,25 +24,34 @@ import { derivationInstance } from './derivation';
 // the sweep all claim the same row, so a translation runs once however many ask.
 
 /** Claims and starts the translation; true when this call started it, false when it is done or already on its way. */
-export async function admitTranslation(db: NodePgDatabase, resourceId: string, textHash: string, lang: ContentTranslationLang) {
+export async function admitTranslation(
+	db: NodePgDatabase,
+	resourceId: string,
+	textHash: string,
+	lang: ContentTranslationLang,
+	waiting = false,
+) {
 	const runId = await claimTranslation(db, resourceId, textHash, lang);
 	if (runId === null) return false;
 	// Failing here leaves the run named but not started; the sweep finds it absent and starts it.
 	await createInstances(coreExports.ResourceDerivationWorkflow, [
-		derivationInstance({ resourceId, inputHash: textHash, kind: 'translation', lang, runId }),
+		derivationInstance({ resourceId, inputHash: textHash, kind: 'translation', lang, runId, waiting }),
 	]);
 	return true;
 }
 
-/** A reader's request for a stored Resource's content in `lang`; the app Worker bills it when `admitted`. */
-export async function requestContentTranslation(env: CoreEnv, resourceId: string, lang: ContentTranslationLang) {
+/**
+ * A reader's request for a stored Resource's content in `lang`; the app Worker bills it when `admitted`. `waiting`
+ * when the reader asked and watches for it, not when a plan translates what it saves.
+ */
+export async function requestContentTranslation(env: CoreEnv, resourceId: string, lang: ContentTranslationLang, waiting: boolean) {
 	return withCoreDb(env, async (db) => {
 		const candidate = await loadTranslationCandidate(db, resourceId, lang);
 		if (!candidate?.hasContent) return { status: 'unavailable' as const };
 		if (candidate.hasTranslatedContent) return { status: 'complete' as const };
 		// Settled with nothing to translate: asking again would find it done and wait forever.
 		if (candidate.settled) return { status: 'unavailable' as const };
-		return { status: 'running' as const, admitted: await admitTranslation(db, resourceId, candidate.textHash, lang) };
+		return { status: 'running' as const, admitted: await admitTranslation(db, resourceId, candidate.textHash, lang, waiting) };
 	});
 }
 
@@ -59,6 +68,7 @@ export async function translateResource(
 	inputHash: string,
 	lang: ContentTranslationLang,
 	runId: string,
+	waiting = false,
 ) {
 	// Every run that publishes nothing ends here.
 	const end = (outcome: 'skipped' | 'superseded', reason: string) => {
@@ -78,7 +88,7 @@ export async function translateResource(
 		// Deleted, replaced by another text, or no longer translatable.
 		if (!resource) return end('superseded', 'superseded');
 		if (!resource.tree?.children.length) return await settle('skipped', 'unneeded');
-		const translation = await translateContent({ ...resource, tree: resource.tree }, lang, env, step);
+		const translation = await translateContent({ ...resource, tree: resource.tree }, lang, env, step, waiting);
 		if (!translation) return await settle('skipped', 'empty');
 		const persisted = await step.do(`persist-${lang.toLowerCase()}-translation-v4`, STORAGE_STEP, async () =>
 			withCoreDb(env, (db) => persistMachineTranslation(db, resourceId, lang, runId, translation)),

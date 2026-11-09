@@ -109,10 +109,13 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return stagePaperPage(this.env, z.uuid().parse(resourceId), { replace: true });
 	}
 
-	/** A reader's full translation into `lang`. The app Worker checks entitlement and bills an admitted request. */
-	requestResourceTranslation(resourceId: string, lang: string) {
+	/**
+	 * A reader's full translation into `lang`. The app Worker checks entitlement and bills an admitted request;
+	 * `waiting` when the reader asked and watches for it.
+	 */
+	requestResourceTranslation(resourceId: string, lang: string, waiting = false) {
 		const id = z.uuid().parse(resourceId);
-		return requestContentTranslation(this.env, id, z.enum(CONTENT_TRANSLATION_LANGS).parse(lang));
+		return requestContentTranslation(this.env, id, z.enum(CONTENT_TRANSLATION_LANGS).parse(lang), z.boolean().parse(waiting));
 	}
 
 	/** Ranked corpus candidates with matched passages; the app Worker authoritatively filters and hydrates them. */
