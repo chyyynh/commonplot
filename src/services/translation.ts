@@ -13,10 +13,8 @@ import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, gene
 import { errorMessage } from './response';
 
 // Batches are sized by source length (about 1k source tokens) so a response stays far below its cap.
-// Fewer, larger calls: the output budget for a full batch still fits the model's cap. A reader waiting gets smaller
-// batches, since a batch takes as long as its output and the batches run side by side.
-const MAX_BATCH_CHARACTERS = 7_000;
-const MAX_WAITING_BATCH_CHARACTERS = 2_500;
+// Small batches, since a batch takes as long as its output and the batches run side by side.
+const MAX_BATCH_CHARACTERS = 2_500;
 const MAX_BATCH_SEGMENTS = 40;
 const MAX_CONTEXT_CHARACTERS = 800;
 const MAX_SEGMENT_CHARACTERS = 3_000;
@@ -382,9 +380,8 @@ function compileTranslation(plan: ReturnType<typeof planTranslation>, translatio
  */
 type TranslationDocument = Readonly<{ id: string; title: string; summary: string | null; tree: Root }>;
 
-const TRANSLATION_CONCURRENCY = 15;
-/** A reader waits on the slowest batch, so a waited translation sends most documents' batches at once. */
-const WAITING_TRANSLATION_CONCURRENCY = 40;
+// A translation waits on its slowest batch, so most documents send every batch at once.
+const TRANSLATION_CONCURRENCY = 40;
 
 /** A failure's short reason, for logs and stored translation states. */
 export function failureReason(error: unknown): string {
@@ -472,7 +469,6 @@ async function translateBatch(
 	document: TranslationDocument,
 	lang: ContentTranslationLang,
 	env: CoreEnv,
-	waiting: boolean,
 ): Promise<BatchTranslations> {
 	const target = TRANSLATION_TARGETS[lang];
 	const system = isRetry(batch)
@@ -492,8 +488,6 @@ async function translateBatch(
 			recovery_strategy: isRetry(batch) ? 'retry' : 'batch',
 			resource_id: resourceId,
 			target_lang: lang,
-			// The gateway keeps no boolean metadata.
-			priority: waiting ? 'waiting' : 'background',
 		},
 		{
 			prompt: `${JSON.stringify({
@@ -529,7 +523,6 @@ async function translateBatch(
 			maxTokens: Math.min(MAX_TRANSLATION_OUTPUT_TOKENS, Math.max(2_048, Math.ceil(characters * 1.5) + 1_024)),
 			temperature: 0.2,
 			reasoning: CORE_TEXT_REASONING,
-			waiting,
 		},
 	);
 	return Object.fromEntries(
@@ -558,7 +551,6 @@ async function translateDurableBatch(
 	lang: ContentTranslationLang,
 	env: CoreEnv,
 	step: WorkflowStep,
-	waiting: boolean,
 ): Promise<SegmentTranslations> {
 	const resourceId = document.id;
 	const result = await step.do(
@@ -566,7 +558,7 @@ async function translateDurableBatch(
 		{ retries: { limit: 3, delay: aiRetryDelay, backoff: 'constant' }, timeout: '300 seconds' },
 		async (): Promise<BatchTranslations> => {
 			try {
-				return await translateBatch(batch, document, lang, env, waiting);
+				return await translateBatch(batch, document, lang, env);
 			} catch (error) {
 				console.error({
 					tag: 'RESOURCE_TRANSLATION',
@@ -610,7 +602,7 @@ async function translateDurableBatch(
 	}
 	// Each segment the model broke gets one more attempt of its own, checkpointed apart, so the rest of its batch stays.
 	const retried = await Promise.all(
-		failed.map((segment) => translateDurableBatch({ id: `${segment.id}-r`, segments: [segment] }, document, lang, env, step, waiting)),
+		failed.map((segment) => translateDurableBatch({ id: `${segment.id}-r`, segments: [segment] }, document, lang, env, step)),
 	);
 	return Object.assign(translations, ...retried);
 }
@@ -618,34 +610,26 @@ async function translateDurableBatch(
 /**
  * Translates a document's tree into `lang` in checkpointed batches; each segment the model breaks is retried alone
  * once, and one it still cannot translate stays in its source language. Undefined when nothing is translatable.
- * `waiting` pays for the fastest providers, for a reader who asked and waits on it.
  */
-export async function translateContent(
-	document: TranslationDocument,
-	lang: ContentTranslationLang,
-	env: CoreEnv,
-	step: WorkflowStep,
-	waiting = false,
-) {
+export async function translateContent(document: TranslationDocument, lang: ContentTranslationLang, env: CoreEnv, step: WorkflowStep) {
 	const { id: resourceId } = document;
-	const plan = planTranslation(document.tree, waiting ? MAX_WAITING_BATCH_CHARACTERS : MAX_BATCH_CHARACTERS);
+	const plan = planTranslation(document.tree, MAX_BATCH_CHARACTERS);
 	console.info({
 		tag: 'RESOURCE_TRANSLATION',
 		event: 'translation_planned',
 		batch_count: plan.batches.length,
-		waiting,
 		resource_id: resourceId,
 		segment_count: plan.segments.length,
 	});
 	if (!plan.segments.length) return undefined;
 	// The first failure stops queued batches; in-flight ones drain before it is raised.
-	const limit = pLimit({ concurrency: waiting ? WAITING_TRANSLATION_CONCURRENCY : TRANSLATION_CONCURRENCY, rejectOnClear: true });
+	const limit = pLimit({ concurrency: TRANSLATION_CONCURRENCY, rejectOnClear: true });
 	let failure: { error: unknown } | undefined;
 	const outcomes = await Promise.allSettled(
 		plan.batches.map((batch) =>
 			limit(async () => {
 				try {
-					return await translateDurableBatch(batch, document, lang, env, step, waiting);
+					return await translateDurableBatch(batch, document, lang, env, step);
 				} catch (error) {
 					// Clear before this slot frees, so no queued batch starts after a failure.
 					failure ??= { error };

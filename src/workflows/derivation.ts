@@ -75,25 +75,24 @@ export async function deriveResource(
 	}
 }
 
-/** `waiting`: a reader asked for this translation and watches for it. */
-type ResourceDerivationPayload = Derivation & { resourceId: string; inputHash: string; waiting?: boolean };
+type ResourceDerivationPayload = Derivation & { resourceId: string; inputHash: string };
 
 /** The instance of a derivation run; its id is the run's, so a run started twice is the same instance. */
-export function derivationInstance({ runId, resourceId, inputHash, waiting, ...derivation }: DerivationRun & { waiting?: boolean }) {
+export function derivationInstance({ runId, resourceId, inputHash, ...derivation }: DerivationRun) {
 	return {
 		id: runId,
-		params: { resourceId, inputHash, ...(waiting ? { waiting } : {}), ...(derivation as Derivation) } satisfies ResourceDerivationPayload,
+		params: { resourceId, inputHash, ...(derivation as Derivation) } satisfies ResourceDerivationPayload,
 	};
 }
 
 /** A run of one derivation: a translation, or a card or entities the acquisition that wrote the original did not settle. */
 export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, ResourceDerivationPayload> {
 	async run(event: WorkflowEvent<ResourceDerivationPayload>, step: WorkflowStep) {
-		const { resourceId, inputHash, waiting = false, ...derivation } = event.payload;
+		const { resourceId, inputHash, ...derivation } = event.payload;
 		const runId = event.instanceId;
 		if (derivation.kind === 'translation')
 			return {
-				status: (await translateResource(this.env, step, resourceId, inputHash, derivation.lang, runId, waiting)) ? 'written' : 'unchanged',
+				status: (await translateResource(this.env, step, resourceId, inputHash, derivation.lang, runId)) ? 'written' : 'unchanged',
 			};
 		// A failed load is recorded too: this run would never load again, and the sweep starts the next.
 		const source = await step

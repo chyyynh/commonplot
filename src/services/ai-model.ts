@@ -41,8 +41,6 @@ type ChatRequest = {
 	temperature: number;
 	maxTokens?: number;
 	reasoning?: typeof CORE_TEXT_REASONING;
-	/** Someone waits for the reply, so it goes to the provider that writes fastest rather than the cheapest. */
-	waiting?: boolean;
 };
 
 const ChatCompletionSchema = z.object({
@@ -87,7 +85,8 @@ async function chatCompletion(env: AiEnv, model: string, metadata: GatewayMetada
 				...(request.maxTokens ? { max_tokens: request.maxTokens } : {}),
 				...(request.reasoning === 'none' ? { reasoning: { enabled: false } } : {}),
 				response_format: responseFormat,
-				provider: { require_parameters: true, ...(request.waiting ? { sort: 'throughput' } : {}) },
+				// The provider that writes fastest rather than the cheapest: a run waits on its slowest call.
+				provider: { require_parameters: true, sort: 'throughput' },
 			},
 		},
 		coreGatewayOptions(env, metadata, TEXT_GATEWAY),
