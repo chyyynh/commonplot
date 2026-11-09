@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { bodyTree } from '../contracts/body';
 import {
 	AUTOMATIC_TRANSLATION_LANGS,
 	CONTENT_TRANSLATION_LANGS,
@@ -27,7 +28,8 @@ export type SummaryCard = Readonly<{ title?: string; summary: string }>;
 /** In a re-opened derivation's upsert: the text it has stays only while it read the same input. */
 const KEEP_TEXT_OF_SAME_INPUT = sql`title = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.title END,
 			summary = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.summary END,
-			content = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.content END`;
+			content = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.content END,
+			tree = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.tree END`;
 
 /**
  * Each derivation is held by at most one run, the Workflow instance named in `run_id`, until that run settles it: only
@@ -95,11 +97,13 @@ export async function settleDerivation(
 	text: DerivedText | null = null,
 ) {
 	const writes = text !== null;
+	const tree = text?.content ? JSON.stringify(bodyTree(text.content)) : null;
 	const { rows } = await tx.execute<{ kind: string }>(sql`
 		UPDATE resource_derivations SET status = 'done',
 			title = CASE WHEN ${writes}::boolean THEN ${text?.title ?? null} ELSE title END,
 			summary = CASE WHEN ${writes}::boolean THEN ${text?.summary ?? null} ELSE summary END,
 			content = CASE WHEN ${writes}::boolean THEN ${text?.content ?? null} ELSE content END,
+			tree = CASE WHEN ${writes}::boolean THEN ${tree}::jsonb ELSE tree END,
 			run_id = NULL, retry_at = NULL, error = NULL, updated_at = NOW()
 		WHERE resource_id = ${resourceId}::uuid AND kind = ${kind} AND lang = ${lang} AND run_id = ${runId}
 		RETURNING kind

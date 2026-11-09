@@ -1,6 +1,7 @@
 import { NonRetryableError } from 'cloudflare:workflows';
 import { type SQL, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { bodyTree } from '../contracts/body';
 import type { HostedPreview } from '../contracts/image-mapping';
 import { SUMMARY_LANGS } from '../contracts/languages';
 import type { NormalizedResource } from '../contracts/normalize-resource';
@@ -227,6 +228,7 @@ async function writeCanonicalResource(
 		(SELECT MD5(jsonb_build_array(lang, title, content)::text) FROM incoming),
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
 	`;
+	const tree = resource.content ? JSON.stringify(bodyTree(resource.content)) : null;
 	// The cleanup excludes the incoming language: no CTE deletes a row another CTE writes.
 	const written = await db.execute(sql`
 		WITH incoming AS (
@@ -245,9 +247,9 @@ async function writeCanonicalResource(
 		), cleared_links AS (
 			DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid AND ${existing}
 		), written_content AS (
-			INSERT INTO resource_content (resource_id, markdown)
-			SELECT written_resource.id, incoming.content FROM written_resource CROSS JOIN incoming WHERE incoming.content <> ''
-			ON CONFLICT (resource_id) DO UPDATE SET markdown = EXCLUDED.markdown
+			INSERT INTO resource_content (resource_id, markdown, tree)
+			SELECT written_resource.id, incoming.content, ${tree}::jsonb FROM written_resource CROSS JOIN incoming WHERE incoming.content <> ''
+			ON CONFLICT (resource_id) DO UPDATE SET (markdown, tree) = (EXCLUDED.markdown, EXCLUDED.tree)
 		), cleared_content AS (
 			DELETE FROM resource_content WHERE resource_id = ${resourceId}::uuid AND ${existing} AND (SELECT content FROM incoming) = ''
 		)
