@@ -1,6 +1,5 @@
-// Core's one Markdown dialect. It is the dialect Web renders (frontmatter, math, GFM,
-// CJK-friendly emphasis), so every writer emits what Web reads and translation can
-// round-trip any stored body through the same parser and serializer.
+// Core's one Markdown dialect (frontmatter, math, GFM, CJK-friendly emphasis): the Markdown written beside every
+// stored tree for search, enrichment and LLM reads, and the parser for sources that arrive as Markdown.
 import type { Element, ElementContent } from 'hast';
 import { fromHtml } from 'hast-util-from-html';
 import { toHtml } from 'hast-util-to-html';
@@ -143,12 +142,17 @@ function htmlTable(table: Table): string {
 	});
 }
 
+/** Bare URLs and emails in `tree`'s text become links in place, as GFM reads them from Markdown; links stay as they are. */
+export function autolinkLiterals(tree: Nodes): void {
+	for (const transform of GFM_TRANSFORMS) transform(tree as Root);
+}
+
 /**
  * Serializes `tree`, first turning bare URLs in its text into links in place, as GFM reads them from Markdown; left as
  * text, the serializer escapes them to `https\://` and they stop being links.
  */
 export function stringifyMarkdown(tree: Nodes): string {
-	for (const transform of GFM_TRANSFORMS) transform(tree as Root);
+	autolinkLiterals(tree);
 	return toMarkdown(tree, {
 		bullet: '-',
 		extensions: [
@@ -169,8 +173,8 @@ export function stringifyMarkdown(tree: Nodes): string {
 }
 
 /**
- * Unwrap bold inside bold and italics inside italics. Editors leave such runs (`<strong><strong>…`), Markdown cannot
- * express them, and the alternating markers they serialize to do not parse back to the same tree.
+ * Unwrap bold inside bold and italics inside italics. Editors leave such runs (`<strong><strong>…`); they mean nothing
+ * more than one, and their generated Markdown would alternate markers.
  */
 function collapseNestedAttention(node: Parents, open: ReadonlySet<'strong' | 'emphasis'>): void {
 	node.children = (node.children as Nodes[]).flatMap((child): Nodes[] => {
