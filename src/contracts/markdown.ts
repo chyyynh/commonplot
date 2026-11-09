@@ -6,7 +6,7 @@ import { toHtml } from 'hast-util-to-html';
 import { type Handle, type Options as ToMdastOptions, toMdast } from 'hast-util-to-mdast';
 import { toText } from 'hast-util-to-text';
 import type { BlockContent, Image, Node, Nodes, Parent, Parents, PhrasingContent, Root, Table } from 'mdast';
-import { fromMarkdown, type Options as FromMarkdownOptions } from 'mdast-util-from-markdown';
+import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
 import { mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
 import { type Options as ToHastOptions, toHast } from 'mdast-util-to-hast';
@@ -101,10 +101,10 @@ export function cleanText(value: string | null | undefined): string {
 	return (value ?? '').replace(/\s+/gu, ' ').trim();
 }
 
-/** Parse Markdown; `extensions` may only narrow the dialect (e.g. disable raw HTML). */
-export function parseMarkdown(markdown: string, extensions: NonNullable<FromMarkdownOptions['extensions']> = []): Root {
+/** Markdown as a body's tree: no raw HTML and no source positions. */
+export function parseMarkdown(markdown: string): Root {
 	const tree = fromMarkdown(markdown, {
-		extensions: [math(), gfm(), cjkFriendlyExtension(), gfmStrikethroughCjkFriendly(), ...extensions],
+		extensions: [math(), gfm(), cjkFriendlyExtension(), gfmStrikethroughCjkFriendly()],
 		mdastExtensions: [mathFromMarkdown(), ...gfmFromMarkdown()],
 	});
 	return withoutRawHtml(tree);
@@ -354,7 +354,7 @@ export function withoutRawHtml(tree: Root): Root {
 }
 
 /** A body keeps no source positions: they describe the HTML or Markdown it was read from, not the tree. */
-function withoutPositions(node: Nodes): void {
+export function withoutPositions(node: Nodes): void {
 	delete node.position;
 	if ('children' in node) for (const child of node.children) withoutPositions(child);
 }

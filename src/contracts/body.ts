@@ -1,17 +1,10 @@
 // A Resource body or translation as stored: its mdast tree (see `markdown.ts` for the nodes).
 import type { Nodes, Parents, PhrasingContent, Root } from 'mdast';
-import { type Cite, parseMarkdown, stringifyMarkdown } from './markdown';
-
-/** The tree stored for a body or translation written as `markdown`, in the dialect Web renders. */
-export function bodyTree(markdown: string): Root {
-	const tree = parseMarkdown(markdown);
-	stripPositions(tree);
-	return tree;
-}
+import { type Cite, stringifyMarkdown, withoutPositions } from './markdown';
 
 /** A body an adapter built as a tree, as stored: no positions, and adjacent citations as one `citeGroup`. */
 export function resourceBody(tree: Root): Root {
-	stripPositions(tree);
+	withoutPositions(tree);
 	groupCites(tree);
 	return tree;
 }
@@ -40,11 +33,6 @@ export function paragraphsTree(texts: readonly string[]): Root {
 /** A citation of the `resource_references` row whose ordinal is `ordinal`. */
 export function citeOf(ordinal: number): Cite {
 	return { type: 'cite', kind: 'parenthetical', identifier: String(ordinal), label: String(ordinal) };
-}
-
-function stripPositions(node: Nodes): void {
-	delete node.position;
-	if ('children' in node) for (const child of node.children) stripPositions(child);
 }
 
 /** Adjacent `cite` nodes become one `citeGroup`. */
