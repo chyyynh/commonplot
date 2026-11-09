@@ -1,7 +1,7 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { AcquiredResource, AcquisitionInput, PlatformResource, ReadDocument } from '../contracts/acquired-resource';
-import { bodyMarkdown } from '../contracts/body';
+import { stringifyMarkdown } from '../contracts/markdown';
 import { type NormalizedResource, normalizeAcquiredResource } from '../contracts/normalize-resource';
 import { paperIdentifiersFromIdentity } from '../contracts/paper-identity';
 import { QUALITY_QUESTION, qualityState } from '../contracts/quality';
@@ -92,7 +92,7 @@ async function stageIdentify(
 				: {}),
 		};
 		const source = document.url ? `URL: ${document.url}` : 'Uploaded file';
-		const state = `Title: ${document.title ?? ''}\n${source}\n\n${bodyMarkdown(document.tree).slice(0, JEV_TEXT_CHARS)}`;
+		const state = `Title: ${document.title ?? ''}\n${source}\n\n${stringifyMarkdown(document.tree).slice(0, JEV_TEXT_CHARS)}`;
 		const { answers } = await askJev(env, { feature: 'resource-identification', processing_id: processingId }, state, questions);
 		const probabilities = (id: string) => {
 			const answer = answers[id];
@@ -136,7 +136,7 @@ async function stageIdentify(
  */
 async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDocument, processingId: string): Promise<AcquiredResource> {
 	const { printed, ...read } = document;
-	const candidates = printed ? await stageWorkCandidates(step, printed, bodyMarkdown(read.tree), processingId) : [];
+	const candidates = printed ? await stageWorkCandidates(step, printed, stringifyMarkdown(read.tree), processingId) : [];
 	const printedWork = printed ? printedWorkMatch(printed, candidates) : null;
 	const { kind, work } = await stageIdentify(env, step, document, printedWork ? [] : candidates, printedWork, processingId);
 	if (work) {

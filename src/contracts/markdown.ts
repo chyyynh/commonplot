@@ -167,7 +167,8 @@ export function autolinkLiterals(tree: Nodes): void {
 
 /**
  * Serializes `tree`, first turning bare URLs in its text into links in place, as GFM reads them from Markdown; left as
- * text, the serializer escapes them to `https\://` and they stop being links.
+ * text, the serializer escapes them to `https\://` and they stop being links. The linked tree serializes the same, so a body's
+ * Markdown, written beside its tree, may be generated again at any step.
  */
 export function stringifyMarkdown(tree: Nodes): string {
 	autolinkLiterals(tree);
@@ -185,7 +186,7 @@ export function stringifyMarkdown(tree: Nodes): string {
 				`<sub>${state.containerPhrasing(node, { ...info, before: '>', after: '<' })}</sub>`,
 			table: (node: Table, parent, state, info) => (needsHtmlTable(node) ? htmlTable(node) : gfmTable(node, parent, state, info)),
 		},
-	}).trimEnd();
+	}).trim();
 }
 
 /**
@@ -357,4 +358,53 @@ export function withoutRawHtml(tree: Root): Root {
 export function withoutPositions(node: Nodes): void {
 	delete node.position;
 	if ('children' in node) for (const child of node.children) withoutPositions(child);
+}
+
+// A Resource body or translation as stored: its tree, built by an adapter.
+
+/** A body an adapter built as a tree, as stored: no positions, and adjacent citations as one `citeGroup`. */
+export function resourceBody(tree: Root): Root {
+	withoutPositions(tree);
+	groupCites(tree);
+	return tree;
+}
+
+/** Plain text as a body: one paragraph per blank-line-separated block, its single line breaks kept as written. */
+export function plainTextTree(text: string): Root {
+	return paragraphsTree(text.split(/\n\s*\n/).map((block) => block.trim()));
+}
+
+/** One paragraph per text, never split, so a list of lines keeps one block per line. */
+export function paragraphsTree(texts: readonly string[]): Root {
+	return {
+		type: 'root',
+		children: texts.filter(Boolean).map((value) => ({ type: 'paragraph', children: [{ type: 'text', value }] })),
+	};
+}
+
+/** A citation of the `resource_references` row whose ordinal is `ordinal`. */
+export function citeOf(ordinal: number): Cite {
+	return { type: 'cite', kind: 'parenthetical', identifier: String(ordinal), label: String(ordinal) };
+}
+
+/** Adjacent `cite` nodes become one `citeGroup`. */
+function groupCites(node: Parents): void {
+	const children: Nodes[] = [];
+	let run: Cite[] = [];
+	const flush = () => {
+		const [only] = run;
+		if (only) children.push(run.length > 1 ? { type: 'citeGroup', kind: 'parenthetical', children: run } : only);
+		run = [];
+	};
+	for (const child of node.children as Nodes[]) {
+		if (child.type === 'cite') {
+			run.push(child);
+			continue;
+		}
+		flush();
+		if ('children' in child && child.type !== 'citeGroup') groupCites(child);
+		children.push(child);
+	}
+	flush();
+	node.children = children as PhrasingContent[];
 }

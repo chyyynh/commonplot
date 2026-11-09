@@ -24,8 +24,7 @@ import {
 import { parseTextMap } from 'structured-document-text/src/pdf/decode.js';
 import { isLeafBlock, refKey, sameRef } from 'structured-document-text/src/range.js';
 import { mergeTextNodes } from 'structured-document-text/src/text.js';
-import { citeOf, resourceBody } from '../contracts/body';
-import { cleanText } from '../contracts/markdown';
+import { citeOf, cleanText, resourceBody } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
 

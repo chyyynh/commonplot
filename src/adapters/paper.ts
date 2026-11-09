@@ -2,7 +2,7 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
 import type { AcquiredResource, PaperContentSource, ReadDocument } from '../contracts/acquired-resource';
-import { bodyMarkdown } from '../contracts/body';
+import { stringifyMarkdown } from '../contracts/markdown';
 import {
 	canonicalPaperUrl,
 	isPaperIdentifierScheme,
@@ -212,7 +212,7 @@ async function stagePaperPdfContent(env: CoreEnv, step: WorkflowStep, input: { c
 			tag: 'PAPER_CONTENT',
 			event: 'pdf_acquired',
 			processing_id: input.processingId,
-			chars: bodyMarkdown(resource.tree).length,
+			chars: stringifyMarkdown(resource.tree).length,
 		});
 		return resource;
 	} catch (error) {
@@ -281,7 +281,7 @@ async function stageFullTextCheck(
 	step: WorkflowStep,
 	input: { text: FullText; title: string; source: PaperContentSource; processingId: string },
 ) {
-	const content = bodyMarkdown(input.text.tree);
+	const content = stringifyMarkdown(input.text.tree);
 	const { processingId, source, title } = input;
 	const log = { tag: 'PAPER_CONTENT', processing_id: processingId, source, chars: content.length };
 	if (content.length < MIN_FULL_TEXT_CHARS || !startsWithTitle(content, title)) {

@@ -1,8 +1,7 @@
 import type { Heading, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import type { AcquiredResource, SourceHints } from './acquired-resource';
-import { bodyMarkdown } from './body';
-import { cleanText } from './markdown';
+import { cleanText, stringifyMarkdown } from './markdown';
 import { isPaperIdentifierScheme } from './paper-identity';
 import { ResourceIdentifiersSchema } from './resource';
 import { RESOURCE_KINDS, RESOURCE_PLATFORM_KINDS, ResourceCreatorsSchema } from './resource-kinds';
@@ -33,7 +32,7 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	}
 	const tree = title ? bodyWithoutTitle(resource.tree, title) : resource.tree;
 	// The one place a Resource's Markdown is generated, for search, enrichment and LLM reads.
-	const content = bodyMarkdown(tree);
+	const content = stringifyMarkdown(tree);
 	const kindMetadata = RESOURCE_KINDS[resource.kind].metadata.parse(resource.kindMetadata);
 	// A post may be its media alone, such as a photo or GIF without a caption.
 	if (!content && !(kindMetadata && 'attachments' in kindMetadata && kindMetadata.attachments.length))

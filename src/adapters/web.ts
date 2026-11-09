@@ -7,9 +7,8 @@ import { defaultHandlers, type Handle } from 'hast-util-to-mdast';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
-import { bodyMarkdown, resourceBody } from '../contracts/body';
 import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { captionedFigure, cleanText, htmlToMdast } from '../contracts/markdown';
+import { captionedFigure, cleanText, htmlToMdast, resourceBody, stringifyMarkdown } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -190,7 +189,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 			},
 		}),
 	);
-	const chars = bodyMarkdown(body).length;
+	const chars = stringifyMarkdown(body).length;
 	if (chars < MIN_ARTICLE_CONTENT_CHARS) throw new NonRetryableError(`Extracted HTML content is too short (${chars} chars)`);
 	return {
 		url,

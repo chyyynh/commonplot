@@ -2,7 +2,7 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
 import type { PlatformResource, YouTubeChapter, YouTubeTranscript } from '../contracts/acquired-resource';
-import { paragraphsTree, plainTextTree, resourceBody } from '../contracts/body';
+import { paragraphsTree, plainTextTree, resourceBody } from '../contracts/markdown';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 import { buildTranscriptLines, fetchYouTubeCaptions } from '../services/youtube-captions';
 

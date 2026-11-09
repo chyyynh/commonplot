@@ -2,11 +2,9 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { fromHtml } from 'hast-util-from-html';
 import { toText } from 'hast-util-to-text';
-import type { Root } from 'mdast';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
-import { resourceBody } from '../contracts/body';
-import { htmlToMdast } from '../contracts/markdown';
+import { htmlToMdast, resourceBody } from '../contracts/markdown';
 import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { fetchOk } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
@@ -26,10 +24,6 @@ const HackerNewsItemSchema = z.object({
 	type: z.enum(['story', 'comment', 'job', 'poll', 'pollopt']).optional(),
 	url: optionalStringSchema,
 });
-
-function hnBody(html: string): Root {
-	return htmlToMdast(`<base href="https://news.ycombinator.com/">${html}`);
-}
 
 /**
  * A link submission is the page it links to, read in its place; a text thread is the submitter's own words. Comments are
@@ -57,7 +51,7 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 			: ['poll', 'pollopt'].includes(item.type ?? '')
 				? `Hacker News poll #${itemId}`
 				: `Hacker News item #${itemId}`);
-	const text = item.text ? hnBody(item.text).children : [];
+	const text = item.text ? htmlToMdast(`<base href="https://news.ycombinator.com/">${item.text}`).children : [];
 	if (item.text && !text.length) throw new Error(`Hacker News item ${itemId} has no readable body`);
 	if (item.type === 'comment' && !text.length) throw new Error(`Hacker News comment ${itemId} has no text`);
 

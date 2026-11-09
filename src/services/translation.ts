@@ -216,10 +216,6 @@ type TranslationBatch = Readonly<{ id: string; segments: readonly TranslationSeg
 
 const isRetry = (batch: TranslationBatch) => batch.id.endsWith('-r');
 
-function segmentCharacters(segment: TranslationSegment): number {
-	return segment.text.length + (segment.context?.length ?? 0);
-}
-
 function batchSegments(segments: readonly TranslationSegment[]): TranslationBatch[] {
 	const batches: TranslationBatch[] = [];
 	let current: TranslationSegment[] = [];
@@ -230,7 +226,7 @@ function batchSegments(segments: readonly TranslationSegment[]): TranslationBatc
 		currentCharacters = 0;
 	};
 	for (const segment of segments) {
-		const characters = segmentCharacters(segment);
+		const characters = segment.text.length + (segment.context?.length ?? 0);
 		if (currentCharacters + characters > MAX_BATCH_CHARACTERS || current.length >= MAX_BATCH_SEGMENTS) flush();
 		current.push(segment);
 		currentCharacters += characters;
