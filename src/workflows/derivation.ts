@@ -187,7 +187,7 @@ function writtenScripts(lang: SummaryLang) {
 /**
  * A Resource's card in `lang`: its summary, written directly in `lang`, and its title translated with the content in
  * view, so the two name things alike. A title already in `lang` stays the original's. A card with words left in a
- * script foreign to `lang` is corrected once; output still not in `lang` is rejected so the step retries.
+ * script foreign to `lang`, or otherwise not in `lang`, is rejected so the step retries.
  */
 async function localizeResource(resource: DerivationSource, lang: SummaryLang, env: CoreEnv, processingId: string) {
 	const startedAt = performance.now();
@@ -211,27 +211,10 @@ Plain text only: no Markdown, LaTeX or other markup.`,
 		temperature: 0.3,
 		reasoning: CORE_TEXT_REASONING,
 	});
-	let card = generated.output;
-	let outputTokens = generated.outputTokens;
+	const card = generated.output;
+	// A name or term left in the original's script fails the card, so the step writes it again.
 	const foreign = foreignWords(`${card.title ?? ''}\n${card.summary}`, lang);
-	if (foreign.length > 0) {
-		// The model mostly leaves a name or term in the original's script; pointed at those words, it rewrites them.
-		const corrected = await generateObject(
-			env,
-			CORE_TEXT_MODEL,
-			{ ...metadata, feature: 'resource-summary-correction' },
-			{
-				prompt: `${JSON.stringify(card)}\n\nNot in ${scripts}: ${foreign.join(', ')}`,
-				system: `You correct a ${name} title and summary. Rewrite only the words listed, each in its established ${name} form or, with none, its usual English or romanized form in Latin letters; keep everything else exactly. Every word ends up in ${scripts}.`,
-				output: { name: 'resource_summary', schema },
-				maxTokens: 1000,
-				temperature: 0,
-				reasoning: CORE_TEXT_REASONING,
-			},
-		);
-		card = corrected.output;
-		outputTokens = (outputTokens ?? 0) + (corrected.outputTokens ?? 0);
-	}
+	if (foreign.length > 0) throw new Error(`Card leaves words outside ${scripts}: ${foreign.join(', ')}`);
 	if (!isWrittenIn(card.summary, lang)) throw new Error(`Summary is not written in ${lang}: ${card.summary.slice(0, 200)}`);
 	// The model now and then answers with the title reworded; no summary is shorter than the title it summarizes.
 	const title = card.title ?? resource.title;
@@ -245,9 +228,8 @@ Plain text only: no Markdown, LaTeX or other markup.`,
 		model: CORE_TEXT_MODEL,
 		target_lang: lang,
 		titled,
-		corrected: foreign,
 		latency_ms: Math.round(performance.now() - startedAt),
-		output_tokens: outputTokens,
+		output_tokens: generated.outputTokens,
 	});
 	return card;
 }
