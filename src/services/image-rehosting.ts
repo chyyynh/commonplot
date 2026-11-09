@@ -2,10 +2,9 @@ import { hash } from 'node:crypto';
 // Shared media rehosting for every Resource platform; this is not the image Resource kind adapter.
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
-import type { Image, Nodes } from 'mdast';
+import type { Image, Nodes, Parents, Root } from 'mdast';
 import pLimit from 'p-limit';
 import { type HostedResourceImage, PAPER_PAGE_SIZE, type ResourceImageSources } from '../contracts/image-mapping';
-import { parseMarkdown } from '../contracts/markdown';
 import { crawlerUserAgent, errorMessage, fetchOk, limitByteStream } from './response';
 
 const REHOST_TIMEOUT_MS = 8_000;
@@ -151,13 +150,11 @@ function markdownImages(node: Nodes, found: Image[] = []): Image[] {
 
 /**
  * Pages can embed images as `data:` URIs, which have no source to link. Hosted Images keeps
- * the first bounded set of raster images; the rest are dropped instead of stored as Markdown.
+ * the first bounded set of raster images, rewritten in `tree`; the rest are dropped from it.
  */
-export async function rehostInlineImages(images: ImagesBinding, markdown: string): Promise<string> {
-	// Most pages embed none, and parsing a long page only to find that is the slow part.
-	if (!markdown.includes('data:image/')) return markdown;
-	const inline = markdownImages(parseMarkdown(markdown)).filter((image) => image.url.startsWith('data:'));
-	if (!inline.length) return markdown;
+export async function rehostInlineImages(images: ImagesBinding, tree: Root): Promise<void> {
+	const inline = markdownImages(tree).filter((image) => image.url.startsWith('data:'));
+	if (!inline.length) return;
 	const kept = [
 		...new Set(
 			inline.flatMap((image) => {
@@ -191,20 +188,23 @@ export async function rehostInlineImages(images: ImagesBinding, markdown: string
 		),
 	);
 	const hosted = new Map(uploads.flat());
-	let content = markdown;
 	let dropped = 0;
-	// Replace from the end so earlier offsets stay valid.
-	for (const image of [...inline].reverse()) {
-		const start = image.position?.start.offset;
-		const end = image.position?.end.offset;
-		if (start === undefined || end === undefined) continue;
-		const url = hosted.get(image.url);
-		if (!url) dropped += 1;
-		const source = content.slice(start, end);
-		content = content.slice(0, start) + (url ? source.replace(image.url, url) : '') + content.slice(end);
-	}
+	const rewrite = (node: Parents) => {
+		node.children = (node.children as Nodes[]).flatMap((child): Nodes[] => {
+			if (child.type === 'image' && child.url.startsWith('data:')) {
+				const url = hosted.get(child.url);
+				if (!url) {
+					dropped += 1;
+					return [];
+				}
+				child.url = url;
+			}
+			if ('children' in child) rewrite(child);
+			return [child];
+		}) as typeof node.children;
+	};
+	rewrite(tree);
 	console.info({ tag: 'RESOURCE_IMAGE', event: 'inline_images_rehosted', hosted: hosted.size, dropped });
-	return content;
 }
 
 export async function stageResourceImages(

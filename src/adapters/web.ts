@@ -6,10 +6,11 @@ import { toHtml } from 'hast-util-to-html';
 import { defaultHandlers } from 'hast-util-to-mdast';
 import { toText } from 'hast-util-to-text';
 import { DOMParser } from 'linkedom';
-import type { FootnoteDefinition } from 'mdast';
+import type { FootnoteDefinition, Root } from 'mdast';
+import { resourceBody } from '../contracts/body';
 import type { ReadDocument } from '../contracts/acquired-resource';
 import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { cleanText, htmlToMdast, stringifyMarkdown } from '../contracts/markdown';
+import { cleanText, htmlToMdast } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -70,7 +71,7 @@ function printedWork(document: ReturnType<typeof htmlDocument>): ReadDocument['p
 	return { ...(doi ? { doi } : {}), ...(arxivId ? { arxivId } : {}), title };
 }
 
-async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocument> {
+async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocument & { tree: Root }> {
 	const document = htmlDocument(html, url);
 	// A <br> separates lines but leaves no text, so a byline like "by Name<br>Date" would read as one string.
 	for (const br of document.querySelectorAll('br')) if (!br.closest('pre')) br.before('\n');
@@ -149,7 +150,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 	const author = article.author.trim();
 	const authors = author ? [author] : [];
 
-	const content = stringifyMarkdown(
+	const body = resourceBody(
 		htmlToMdast(articleHtml, {
 			handlers: {
 				// linkedom keeps the newline after <pre> that HTML parsing drops.
@@ -204,16 +205,16 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 				},
 			},
 		}),
-	).trim();
-	if (content.length < MIN_ARTICLE_CONTENT_CHARS) {
-		throw new NonRetryableError(`Extracted HTML content is too short (${content.length} chars)`);
+	);
+	if (body.content.length < MIN_ARTICLE_CONTENT_CHARS) {
+		throw new NonRetryableError(`Extracted HTML content is too short (${body.content.length} chars)`);
 	}
 	return {
 		url,
 		...(printed ? { printed } : {}),
 		fileType: null,
 		title,
-		content,
+		...body,
 		source: siteName,
 		publishedDate: article.published.trim() || null,
 		// Defuddle reads publisher metadata only, never a body excerpt.
@@ -304,12 +305,15 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 	);
 	const html = decodeHtml(new Uint8Array(await new Response(body).arrayBuffer()), contentType);
 	const article = await acquireHtmlArticle(html, resolved.url);
-	return { ...article, content: await rehostInlineImages(env.IMAGES, article.content) };
+	// Most pages embed no image as a `data:` URI; only those are rewritten and their Markdown generated again.
+	if (!article.content.includes('data:image/')) return article;
+	await rehostInlineImages(env.IMAGES, article.tree);
+	return { ...article, ...resourceBody(article.tree) };
 }
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */
 export async function stageWebAcquisition(env: CoreEnv, step: WorkflowStep, url: string): Promise<Redirect | ReadDocument> {
-	const acquired = await stepJson(step, 'acquire-web-v18', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
+	const acquired = await stepJson(step, 'acquire-web-v19', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
 		acquireWebResource(env, url),
 	);
 	if ('redirect' in acquired) return acquired;

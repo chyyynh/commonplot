@@ -1,9 +1,10 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
-import type { PhrasingContent, Root } from 'mdast';
+import type { Nodes, PhrasingContent, Root, RootContent } from 'mdast';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
-import { stringifyMarkdown } from '../contracts/markdown';
+import { resourceBody } from '../contracts/body';
+import { parseMarkdown } from '../contracts/markdown';
 import { isSocialLinkHost } from '../contracts/resource-links';
 import { isXHost, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { crawlerUserAgent } from '../services/response';
@@ -139,54 +140,60 @@ function styledArticleText(block: TwitterArticleContent): PhrasingContent[] {
 	return children;
 }
 
-function renderTwitterArticleBlock(block: TwitterArticleContent): string {
-	if (block.type === 'markdown') return block.text?.trim() ?? '';
+function twitterArticleBlock(block: TwitterArticleContent): RootContent[] {
+	if (block.type === 'markdown') return block.text?.trim() ? parseMarkdown(block.text).children : [];
 	const children = styledArticleText(block);
-	const tree: Root = { type: 'root', children: [] };
 	switch (block.type) {
 		case 'header-one':
 		case 'header-two':
 		case 'header-three':
-			if (block.text?.trim())
-				tree.children.push({ type: 'heading', depth: block.type === 'header-one' ? 1 : block.type === 'header-two' ? 2 : 3, children });
-			break;
+			return block.text?.trim()
+				? [{ type: 'heading', depth: block.type === 'header-one' ? 1 : block.type === 'header-two' ? 2 : 3, children }]
+				: [];
 		case 'unordered-list-item':
 		case 'ordered-list-item':
-			if (block.text?.trim())
-				tree.children.push({
-					type: 'list',
-					ordered: block.type === 'ordered-list-item',
-					children: [{ type: 'listItem', children: [{ type: 'paragraph', children }] }],
-				});
-			break;
+			return block.text?.trim()
+				? [
+						{
+							type: 'list',
+							ordered: block.type === 'ordered-list-item',
+							children: [{ type: 'listItem', children: [{ type: 'paragraph', children }] }],
+						},
+					]
+				: [];
 		case 'image':
-			if (block.url) tree.children.push({ type: 'paragraph', children: [{ type: 'image', url: block.url, alt: '' }] });
-			break;
+			return block.url ? [{ type: 'paragraph', children: [{ type: 'image', url: block.url, alt: '' }] }] : [];
 		case 'gif':
-			if (block.previewUrl) tree.children.push({ type: 'paragraph', children: [{ type: 'image', url: block.previewUrl, alt: 'GIF' }] });
-			if (block.url)
-				tree.children.push({ type: 'paragraph', children: [{ type: 'link', url: block.url, children: [{ type: 'text', value: 'GIF' }] }] });
-			break;
+			return [
+				...(block.previewUrl
+					? [{ type: 'paragraph' as const, children: [{ type: 'image' as const, url: block.previewUrl, alt: 'GIF' }] }]
+					: []),
+				...(block.url
+					? [{ type: 'paragraph' as const, children: [{ type: 'link' as const, url: block.url, children: [{ type: 'text' as const, value: 'GIF' }] }] }]
+					: []),
+			];
 		case 'divider':
-			tree.children.push({ type: 'thematicBreak' });
-			break;
+			return [{ type: 'thematicBreak' }];
 		case 'unstyled':
-			if (block.text?.trim()) tree.children.push({ type: 'paragraph', children });
+			return block.text?.trim() ? [{ type: 'paragraph', children }] : [];
 	}
-	return stringifyMarkdown(tree);
+	return [];
 }
 
-function renderTwitterArticleMarkdown(article: TwitterArticle): string {
-	let markdown = '';
+/** The Article's blocks as one tree; consecutive items of one list type are one list. */
+function twitterArticleTree(article: TwitterArticle): Root {
+	const tree: Root = { type: 'root', children: [] };
 	let previous: TwitterArticleContent | undefined;
 	for (const block of article.contents ?? []) {
-		const rendered = renderTwitterArticleBlock(block);
-		if (!rendered) continue;
-		const sameList = previous?.type === block.type && (block.type === 'unordered-list-item' || block.type === 'ordered-list-item');
-		markdown += `${markdown ? (sameList ? '\n' : '\n\n') : ''}${rendered}`;
+		const nodes = twitterArticleBlock(block);
+		if (!nodes.length) continue;
+		const list = tree.children.at(-1);
+		const [item] = nodes;
+		if (previous?.type === block.type && list?.type === 'list' && item?.type === 'list') list.children.push(...item.children);
+		else tree.children.push(...nodes);
 		previous = block;
 	}
-	return markdown;
+	return tree;
 }
 
 const FxMediaSchema = z.object({
@@ -420,6 +427,13 @@ function expandKnownTweetUrls(text: string, tweet: Tweet): string {
 	return text.replace(TCO_TOKEN_RE, (token) => replacements.get(token) ?? token);
 }
 
+/** The same expansion in a tree's text, link and image URLs. */
+function expandKnownTweetUrlsIn(node: Nodes, tweet: Tweet): void {
+	if ('value' in node && typeof node.value === 'string') node.value = expandKnownTweetUrls(node.value, tweet);
+	if ('url' in node && typeof node.url === 'string') node.url = expandKnownTweetUrls(node.url, tweet);
+	if ('children' in node) for (const child of node.children) expandKnownTweetUrlsIn(child, tweet);
+}
+
 function tweetIdOf(url: string): string | undefined {
 	return resolveResourceUrl(url)?.identifiers.find(({ scheme }) => scheme === 'twitter')?.value;
 }
@@ -462,8 +476,9 @@ async function scrapeTwitterLongform(tweet: Tweet, loadArticle: () => Promise<Tw
 	const articleHandle = longform.author?.userName?.trim().toLowerCase();
 	if (articleHandle && articleHandle !== tweetAuthor.userName.trim().toLowerCase()) return null;
 	const title = longform.title?.trim();
-	const contentText = expandKnownTweetUrls(renderTwitterArticleMarkdown(longform), tweet);
-	if (!title || !contentText) throw new NonRetryableError(`Twitter longform ${tweetId} requires both title and renderable content`);
+	const tree = twitterArticleTree(longform);
+	expandKnownTweetUrlsIn(tree, tweet);
+	if (!title || !tree.children.length) throw new NonRetryableError(`Twitter longform ${tweetId} requires both title and renderable content`);
 	const author = {
 		...tweetAuthor,
 		...(longform.author?.name?.trim() ? { name: longform.author.name.trim() } : {}),
@@ -482,7 +497,7 @@ async function scrapeTwitterLongform(tweet: Tweet, loadArticle: () => Promise<Tw
 	return {
 		kind: 'blog' as const,
 		title,
-		content: contentText,
+		...resourceBody(tree),
 		publishedDate,
 		creators: [twitterCreator(author)],
 		kindMetadata: null,
@@ -564,7 +579,7 @@ async function scrapeTweet(tweetId: string, apiKey: string) {
 }
 
 export function stageTwitterAcquisition(env: CoreEnv, step: WorkflowStep, tweetId: string) {
-	return stepJson(step, 'acquire-twitter-v4', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () =>
+	return stepJson(step, 'acquire-twitter-v5', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () =>
 		scrapeTweet(tweetId, env.KAITO_API_KEY),
 	);
 }

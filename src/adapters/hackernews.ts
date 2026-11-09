@@ -4,7 +4,9 @@ import { fromHtml } from 'hast-util-from-html';
 import { toText } from 'hast-util-to-text';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
-import { htmlToMdast, stringifyMarkdown } from '../contracts/markdown';
+import type { Root } from 'mdast';
+import { resourceBody } from '../contracts/body';
+import { htmlToMdast } from '../contracts/markdown';
 import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { fetchOk } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
@@ -25,8 +27,8 @@ const HackerNewsItemSchema = z.object({
 	url: optionalStringSchema,
 });
 
-function hnMarkdown(html: string): string {
-	return stringifyMarkdown(htmlToMdast(`<base href="https://news.ycombinator.com/">${html}`)).trim();
+function hnBody(html: string): Root {
+	return htmlToMdast(`<base href="https://news.ycombinator.com/">${html}`);
 }
 
 /**
@@ -55,16 +57,16 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 			: ['poll', 'pollopt'].includes(item.type ?? '')
 				? `Hacker News poll #${itemId}`
 				: `Hacker News item #${itemId}`);
-	const hnText = item.text ? hnMarkdown(item.text) : null;
-	if (item.text && !hnText) throw new Error(`Hacker News item ${itemId} has no readable body`);
-	if (item.type === 'comment' && !hnText) throw new Error(`Hacker News comment ${itemId} has no text`);
+	const text = item.text ? hnBody(item.text).children : [];
+	if (item.text && !text.length) throw new Error(`Hacker News item ${itemId} has no readable body`);
+	if (item.type === 'comment' && !text.length) throw new Error(`Hacker News comment ${itemId} has no text`);
 
-	const heading = stringifyMarkdown({ type: 'heading', depth: 1, children: [{ type: 'text', value: title }] });
+	const body = resourceBody({ type: 'root', children: [{ type: 'heading', depth: 1, children: [{ type: 'text', value: title }] }, ...text] });
 	const submitter = item.by?.trim();
 	return {
 		kind: 'blog',
 		title: title.trim(),
-		content: [heading, hnText].filter(Boolean).join('\n\n'),
+		...body,
 		source: 'Hacker News',
 		publishedDate: item.time ? new Date(item.time * 1000).toISOString() : null,
 		summary: null,
@@ -78,7 +80,7 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 }
 
 export function stageHackerNewsAcquisition(step: WorkflowStep, itemId: string) {
-	return stepJson(step, 'acquire-hackernews-item-v8', { retries: FETCH_STEP_RETRIES, timeout: '30 seconds' }, () =>
+	return stepJson(step, 'acquire-hackernews-item-v9', { retries: FETCH_STEP_RETRIES, timeout: '30 seconds' }, () =>
 		scrapeHackerNews(itemId),
 	);
 }
