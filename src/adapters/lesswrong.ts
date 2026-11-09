@@ -79,7 +79,7 @@ async function scrapeLessWrong(postId: string) {
 		kind: 'blog',
 		fileType: null,
 		title,
-		...resourceBody(parseMarkdown(markdown)),
+		tree: resourceBody(parseMarkdown(markdown)),
 		previewImageUrl: normalizedResourceImageUrl(
 			post.socialPreviewImageUrl?.trim() || post.socialPreviewImageAutoUrl?.trim(),
 			LESSWRONG_GRAPHQL_URL,

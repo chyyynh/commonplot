@@ -503,7 +503,7 @@ async function scrapeTwitterLongform(tweet: Tweet, loadArticle: () => Promise<Tw
 	return {
 		kind: 'blog' as const,
 		title,
-		...resourceBody(tree),
+		tree: resourceBody(tree),
 		publishedDate,
 		creators: [twitterCreator(author)],
 		kindMetadata: null,
@@ -551,7 +551,7 @@ async function resolveTweetContent(tweet: Tweet, loadArticle: () => Promise<Twit
 		kind: 'post' as const,
 		title: null,
 		// A tweet's text is plain text: `*` and `#` in it are what its author typed, not Markdown.
-		...resourceBody(plainTextTree(content)),
+		tree: resourceBody(plainTextTree(content)),
 		publishedDate: tweet.createdAt,
 		creators: [twitterCreator(author)],
 		kindMetadata: { attachments },

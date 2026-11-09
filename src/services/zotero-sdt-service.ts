@@ -292,10 +292,10 @@ async function parseStoredPdfRepresentation(env: CoreEnv, { inputContentHash, so
  */
 export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: PdfSource): Promise<ReadDocument> {
 	const body = await stepJson(step, `parse-pdf-body-v4-${pdf.url ? blobKey(pdf.inputContentHash) : 'stored'}`, PDF_PARSE_STEP, async () => {
-		const { markdown, tree, references, paperIdentifierText, title } = await parseStoredPdfRepresentation(env, pdf);
-		return { markdown, tree, references, paperIdentifierText, title };
+		const { tree, references, paperIdentifierText, title } = await parseStoredPdfRepresentation(env, pdf);
+		return { tree, references, paperIdentifierText, title };
 	});
-	if (!body.markdown) throw new NonRetryableError(`${pdf.sourceLabel} has no usable text; OCR is required`);
+	if (!body.tree.children.length) throw new NonRetryableError(`${pdf.sourceLabel} has no usable text; OCR is required`);
 	const name = pdf.fileName?.trim() || 'PDF';
 	return {
 		url: pdf.url,
@@ -304,7 +304,6 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		printed: { ...paperIdentityFromText(body.paperIdentifierText), title: body.title },
 		fileType: PDF_MIME,
 		pdfHash: pdf.inputContentHash,
-		content: body.markdown,
 		tree: body.tree,
 		references: body.references,
 		subjectUrl: null,

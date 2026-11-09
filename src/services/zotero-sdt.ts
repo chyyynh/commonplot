@@ -782,8 +782,8 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 		}
 		tree.children.push({ type: 'footnoteDefinition', identifier: noteFootnoteId(key), children });
 	}
-	// A citation becomes a `cite` of its `references` entry, and the Markdown is generated from the tree.
-	const { tree: body, content: markdown } = resourceBody(tree);
+	// A citation becomes a `cite` of its `references` entry.
+	const body = resourceBody(tree);
 	const visual = {
 		planned: visualPlan.crops.length,
 		missing: visualPlan.missing,
@@ -791,7 +791,6 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 		excludedAuthorTables: visualPlan.excludedAuthorTables,
 	};
 	return {
-		markdown,
 		tree: body,
 		paperIdentifierText: firstPageIdentifierText(document),
 		title: firstPageTitle(document),

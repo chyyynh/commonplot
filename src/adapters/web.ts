@@ -8,7 +8,7 @@ import { toText } from 'hast-util-to-text';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
-import { resourceBody } from '../contracts/body';
+import { bodyMarkdown, resourceBody } from '../contracts/body';
 import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { cleanText, htmlToMdast } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
@@ -206,15 +206,14 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 			},
 		}),
 	);
-	if (body.content.length < MIN_ARTICLE_CONTENT_CHARS) {
-		throw new NonRetryableError(`Extracted HTML content is too short (${body.content.length} chars)`);
-	}
+	const chars = bodyMarkdown(body).length;
+	if (chars < MIN_ARTICLE_CONTENT_CHARS) throw new NonRetryableError(`Extracted HTML content is too short (${chars} chars)`);
 	return {
 		url,
 		...(printed ? { printed } : {}),
 		fileType: null,
 		title,
-		...body,
+		tree: body,
 		source: siteName,
 		publishedDate: article.published.trim() || null,
 		// Defuddle reads publisher metadata only, never a body excerpt.
@@ -305,10 +304,8 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 	);
 	const html = decodeHtml(new Uint8Array(await new Response(body).arrayBuffer()), contentType);
 	const article = await acquireHtmlArticle(html, resolved.url);
-	// Most pages embed no image as a `data:` URI; only those are rewritten and their Markdown generated again.
-	if (!article.content.includes('data:image/')) return article;
 	await rehostInlineImages(env.IMAGES, article.tree);
-	return { ...article, ...resourceBody(article.tree) };
+	return article;
 }
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */

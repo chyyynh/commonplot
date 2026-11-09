@@ -1,7 +1,7 @@
 import type { Heading, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import type { AcquiredResource, SourceHints } from './acquired-resource';
-import { resourceBody } from './body';
+import { bodyMarkdown } from './body';
 import { cleanText } from './markdown';
 import { isPaperIdentifierScheme } from './paper-identity';
 import { ResourceIdentifiersSchema } from './resource';
@@ -15,10 +15,10 @@ function repeatsTitle(first: RootContent | undefined, title: string): first is H
 	return first?.type === 'heading' && comparable(toString(first, { includeImageAlt: false })) === comparable(title);
 }
 
-/** The body without that heading, unless it is all there is; its Markdown is generated again. Removed only once Core has resolved the title. */
-function bodyWithoutTitle(tree: Root, title: string): { tree: Root; content: string } | null {
-	if (!repeatsTitle(tree.children[0], title) || tree.children.length < 2) return null;
-	return resourceBody({ ...tree, children: tree.children.slice(1) });
+/** The body without that heading, unless it is all there is. Removed only once Core has resolved the title. */
+function bodyWithoutTitle(tree: Root, title: string): Root {
+	if (!repeatsTitle(tree.children[0], title) || tree.children.length < 2) return tree;
+	return { ...tree, children: tree.children.slice(1) };
 }
 
 /**
@@ -31,7 +31,9 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	if (RESOURCE_KINDS[resource.kind].titled ? !title : title !== null || summary !== null) {
 		throw new TypeError('An untitled kind has no title or summary; every other Resource requires a title');
 	}
-	const { tree, content } = (title && bodyWithoutTitle(resource.tree, title)) || resource;
+	const tree = title ? bodyWithoutTitle(resource.tree, title) : resource.tree;
+	// The one place a Resource's Markdown is generated, for search, enrichment and LLM reads.
+	const content = bodyMarkdown(tree);
 	const kindMetadata = RESOURCE_KINDS[resource.kind].metadata.parse(resource.kindMetadata);
 	// A post may be its media alone, such as a photo or GIF without a caption.
 	if (!content && !(kindMetadata && 'attachments' in kindMetadata && kindMetadata.attachments.length))

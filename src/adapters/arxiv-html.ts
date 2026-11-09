@@ -3,7 +3,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Element as HastElement } from 'hast';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Root } from 'mdast';
-import { citeOf, resourceBody } from '../contracts/body';
+import { bodyMarkdown, citeOf, resourceBody } from '../contracts/body';
 import { cleanText, htmlToMdast } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
@@ -230,8 +230,8 @@ function arxivHtmlDocument(html: string, url: string) {
 	}));
 	tree.children.push(...definitions);
 	const body = resourceBody(tree);
-	if (!title || body.content.length < MIN_ARXIV_BODY_CHARS) return null;
-	return { title, authors, ...body, references: references.map(({ id: _id, ...reference }) => reference) };
+	if (!title || bodyMarkdown(body).length < MIN_ARXIV_BODY_CHARS) return null;
+	return { title, authors, tree: body, references: references.map(({ id: _id, ...reference }) => reference) };
 }
 
 async function fetchArxivHtml(arxivId: string) {

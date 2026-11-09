@@ -9,14 +9,19 @@ export function bodyTree(markdown: string): Root {
 	return tree;
 }
 
-/**
- * A body an adapter built as a tree, as stored: adjacent citations as one `citeGroup`, and `content`, the Markdown
- * generated from it. Generating adds GFM's autolinks to the tree, so the stored tree has them too.
- */
-export function resourceBody(tree: Root): { tree: Root; content: string } {
+/** A body an adapter built as a tree, as stored: no positions, and adjacent citations as one `citeGroup`. */
+export function resourceBody(tree: Root): Root {
 	stripPositions(tree);
 	groupCites(tree);
-	return { tree, content: stringifyMarkdown(tree).trim() };
+	return tree;
+}
+
+/**
+ * The Markdown generated from a body, the one written beside its tree. Generating adds GFM's autolinks to the tree, so the
+ * stored tree has them too; adding them again changes nothing, so any step may generate it.
+ */
+export function bodyMarkdown(tree: Root): string {
+	return stringifyMarkdown(tree).trim();
 }
 
 /** Plain text as a body: one paragraph per blank-line-separated block, its single line breaks kept as written. */

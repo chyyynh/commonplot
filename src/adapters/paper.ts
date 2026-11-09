@@ -2,6 +2,7 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
 import type { AcquiredResource, PaperContentSource, ReadDocument } from '../contracts/acquired-resource';
+import { bodyMarkdown } from '../contracts/body';
 import {
 	canonicalPaperUrl,
 	isPaperIdentifierScheme,
@@ -207,7 +208,12 @@ async function stagePaperPdfContent(env: CoreEnv, step: WorkflowStep, input: { c
 			},
 		);
 		const resource = await stagePdfDocument(env, step, source);
-		console.info({ tag: 'PAPER_CONTENT', event: 'pdf_acquired', processing_id: input.processingId, chars: resource.content.length });
+		console.info({
+			tag: 'PAPER_CONTENT',
+			event: 'pdf_acquired',
+			processing_id: input.processingId,
+			chars: bodyMarkdown(resource.tree).length,
+		});
 		return resource;
 	} catch (error) {
 		console.error({
@@ -262,7 +268,7 @@ async function stageArxivFullText(step: WorkflowStep, arxivId: string, processin
 }
 
 /** What a paper's full text gives it, from its PDF or arXiv's HTML. */
-type FullText = Pick<AcquiredResource, 'title' | 'content' | 'tree' | 'creators'> &
+type FullText = Pick<AcquiredResource, 'title' | 'tree' | 'creators'> &
 	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'pdfHash'>>;
 
 /**
@@ -275,7 +281,7 @@ async function stageFullTextCheck(
 	step: WorkflowStep,
 	input: { text: FullText; title: string; source: PaperContentSource; processingId: string },
 ) {
-	const { content } = input.text;
+	const content = bodyMarkdown(input.text.tree);
 	const { processingId, source, title } = input;
 	const log = { tag: 'PAPER_CONTENT', processing_id: processingId, source, chars: content.length };
 	if (content.length < MIN_FULL_TEXT_CHARS || !startsWithTitle(content, title)) {
@@ -367,7 +373,6 @@ export async function stagePaper(
 		...(text.pdfHash ? { pdfHash: text.pdfHash } : {}),
 		title: title?.trim() || text.title || null,
 		summary: abstract?.trim() || null,
-		content: text.content,
 		tree: text.tree,
 		references: text.references ?? [],
 		publishedDate: publishedDate && !Number.isNaN(publishedDate.getTime()) ? publishedDate.toISOString() : null,

@@ -61,7 +61,7 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 	if (item.text && !text.length) throw new Error(`Hacker News item ${itemId} has no readable body`);
 	if (item.type === 'comment' && !text.length) throw new Error(`Hacker News comment ${itemId} has no text`);
 
-	const body = resourceBody({
+	const tree = resourceBody({
 		type: 'root',
 		children: [{ type: 'heading', depth: 1, children: [{ type: 'text', value: title }] }, ...text],
 	});
@@ -69,7 +69,7 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 	return {
 		kind: 'blog',
 		title: title.trim(),
-		...body,
+		tree,
 		source: 'Hacker News',
 		publishedDate: item.time ? new Date(item.time * 1000).toISOString() : null,
 		summary: null,

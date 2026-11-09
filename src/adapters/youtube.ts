@@ -205,7 +205,7 @@ export async function stageYouTubeAcquisition(env: CoreEnv, step: WorkflowStep, 
 	return {
 		...video,
 		// One paragraph per line, so the translation alignment path `[i]` pairs line `i` with its translation.
-		...resourceBody(lines?.length ? paragraphsTree(lines.map((line) => line.text)) : plainTextTree(video.summary)),
+		tree: resourceBody(lines?.length ? paragraphsTree(lines.map((line) => line.text)) : plainTextTree(video.summary)),
 		youtube: { lines, chapters },
 	} satisfies PlatformResource & { youtube: YouTubeTranscript };
 }
