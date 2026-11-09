@@ -60,7 +60,11 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 	const { target } = request;
 	const objectId = target.kind === 'storedBlob' ? target.objectId : null;
 	const hints =
-		target.kind === 'draft' ? (target.sourceHints ?? null) : target.kind === 'reacquire' && target.force ? { force: true } : null;
+		target.kind === 'draft'
+			? (target.sourceHints ?? null)
+			: target.kind === 'reacquire' && (target.force || target.rederive)
+				? { ...(target.force ? { force: true } : {}), ...(target.rederive ? { rederive: true } : {}) }
+				: null;
 	const columns = {
 		id: request.requester === 'user' ? request.id : null,
 		url: target.kind === 'draft' ? target.url : null,
@@ -127,7 +131,14 @@ function toLead(row: RequestRow): RequestLead {
 		: requester !== 'resync'
 			? { kind: 'draft', url: row.url!, ...(hints ? { sourceHints: hints } : {}), requestId: id, requester }
 			: resourceId
-				? { kind: 'reacquire', resourceId, ...(hints?.force ? { force: true } : {}), requestId: id, requester }
+				? {
+						kind: 'reacquire',
+						resourceId,
+						...(hints?.force ? { force: true } : {}),
+						...(hints?.rederive ? { rederive: true } : {}),
+						requestId: id,
+						requester,
+					}
 				: null;
 	return { id, workflowId: row.workflowId!, params };
 }

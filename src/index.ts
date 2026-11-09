@@ -86,14 +86,20 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 
 	/**
 	 * Reacquire a URL-backed resource through the enrichment workflow. A much shorter result keeps
-	 * the stored original unless `force` is set, e.g. when the source itself was cut down. A resync
-	 * already in flight for the Resource is joined rather than repeated.
+	 * the stored original unless `force` is set, e.g. when the source itself was cut down; `rederive`
+	 * derives its cards and translations again even when the text is unchanged. A resync already in
+	 * flight for the Resource is joined rather than repeated.
 	 */
-	async resyncResource(resourceId: string, force?: boolean) {
+	async resyncResource(resourceId: string, options: { force?: boolean; rederive?: boolean } = {}) {
 		const id = z.uuid().parse(resourceId);
-		const forced = z.boolean().optional().parse(force);
+		const { force, rederive } = z.strictObject({ force: z.boolean().optional(), rederive: z.boolean().optional() }).parse(options);
 		const leads = await withCoreDb(this.env, (db) =>
-			admitRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: id, ...(forced ? { force: true } : {}) } }]),
+			admitRequests(db, [
+				{
+					requester: 'resync',
+					target: { kind: 'reacquire', resourceId: id, ...(force ? { force: true } : {}), ...(rederive ? { rederive: true } : {}) },
+				},
+			]),
 		);
 		return leads[0]?.workflowId ?? null;
 	}

@@ -25,7 +25,7 @@ type HostedResource = NormalizedResource & HostedPreview & Readonly<{ qualitySco
 export type ResourcePersistenceTarget =
 	/** `uploadId` is the stored object of an upload that identified this draft. */
 	| Readonly<{ kind: 'draft'; uploadId?: string }>
-	| Readonly<{ kind: 'existing'; resourceId: string; fence: number; force?: boolean }>
+	| Readonly<{ kind: 'existing'; resourceId: string; fence: number; force?: boolean; rederive?: boolean }>
 	/** An unidentified upload's file Resource, which Core writes with its stored object's id. */
 	| Readonly<{ kind: 'upload'; objectId: string }>;
 
@@ -346,7 +346,13 @@ export async function persistResolvedResource(
 		}
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
 		const derivations = required
-			? await requireDerivations(tx, claim.resourceId, runId, [...required, ...(await requiredTranslations(tx, claim.resourceId))])
+			? await requireDerivations(
+					tx,
+					claim.resourceId,
+					runId,
+					[...required, ...(await requiredTranslations(tx, claim.resourceId))],
+					target.kind === 'existing' && !!target.rederive,
+				)
 			: [];
 		return { ...committed(await lockResource(tx, claim.resourceId), claim.outcome), derivations, ...fulfilled };
 	});

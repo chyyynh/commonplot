@@ -46,10 +46,17 @@ const RUN_CHECK_AFTER = sql`interval '10 minutes'`;
 /**
  * In the transaction that writes an original, from the acquisition run `runId`: the derivations it needs wait for that
  * text, and any other is dropped. That run holds the card and entities it derives itself; a translation waits for
- * whoever claims it first. One done for the same text stays done, and so does a translation of it already on its way.
+ * whoever claims it first. One done for the same text stays done, and so does a translation of it already on its way,
+ * unless `rederive` asks for all of them again; their text stays readable until the new one replaces it.
  * Returns those the acquisition now holds or that wait.
  */
-export async function requireDerivations(tx: NodePgDatabase, resourceId: string, runId: string, required: readonly Derivation[]) {
+export async function requireDerivations(
+	tx: NodePgDatabase,
+	resourceId: string,
+	runId: string,
+	required: readonly Derivation[],
+	rederive = false,
+) {
 	const kinds = required.map(({ kind }) => kind);
 	const langs = required.map(({ lang }) => lang);
 	await tx.execute(sql`
@@ -69,7 +76,8 @@ export async function requireDerivations(tx: NodePgDatabase, resourceId: string,
 			(input_hash, status, attempts, run_id, retry_at, error, updated_at) =
 			(EXCLUDED.input_hash, 'pending', 0, EXCLUDED.run_id, EXCLUDED.retry_at, NULL, NOW()),
 			${KEEP_TEXT_OF_SAME_INPUT}
-		WHERE current.input_hash <> EXCLUDED.input_hash
+		WHERE ${rederive}::boolean
+		   OR current.input_hash <> EXCLUDED.input_hash
 		   OR current.status = 'failed'
 		   OR (current.status = 'pending' AND (current.kind <> 'translation' OR current.run_id IS NULL))
 		RETURNING kind, lang

@@ -17,6 +17,8 @@ const ReacquireTargetSchema = z.strictObject({
 	kind: z.literal('reacquire'),
 	/** Replace the stored original even when the new one is less complete or much shorter. */
 	force: z.boolean().optional(),
+	/** Derive the cards and translations again even when the text is unchanged, e.g. after their prompts changed. */
+	rederive: z.boolean().optional(),
 	resourceId: z.uuid(),
 });
 

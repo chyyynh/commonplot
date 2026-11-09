@@ -197,6 +197,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 								withCoreDb(this.env, (db) => claimAcquisitionFence(db, target.resourceId)),
 							),
 							...(target.force ? { force: true } : {}),
+							...(target.rederive ? { rederive: true } : {}),
 						}
 					: resource.kind === 'paper'
 						? { kind: 'draft', uploadId: target.objectId }
