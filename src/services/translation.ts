@@ -392,6 +392,7 @@ const ZH_HANT_STYLE = [
 	"Write the Traditional Chinese used in Taiwan, with Taiwan's vocabulary: 新創公司, 機車, 載貨自行車, 城市移動, never 初創, 摩托車, 出行 or 貨物自行車. An original in Simplified Chinese becomes natural Taiwan Traditional Chinese",
 	'Chinese prose uses full-width punctuation (，。；：！？、（）「」『』), not English half-width marks; symbols inside URLs, emails, code, version numbers, decimals and whole English phrases stay as written',
 	'Leave no space before or after full-width punctuation',
+	'Years, dates, times, amounts, percentages and measurements are Arabic numerals, as Taiwan news writes them: 2030 年, 11 月 9 日, 9,300 億韓元, 90%, 100 千瓦; never 二○三○年 or 二〇三〇年. Chinese numerals stay only in words built on them, such as 第三代, 一些 or 九成',
 	`A dash is English punctuation and Chinese prose drops it: an aside set off by —, -- or a spaced - becomes commas or parentheses; a dash leading to an explanation, conclusion or list becomes a colon; one joining two clauses becomes a comma or full stop, or the sentence is rebuilt. Keep 「——」 only where speech breaks off or changes course, as in interviews and transcripts. "The tool — which shipped last year — is now free." becomes 「這套工具（去年推出）現在已經免費。」; "There's one fix — rewrite it." becomes 「解法只有一個：重寫。」`,
 ].join('\n- ');
 

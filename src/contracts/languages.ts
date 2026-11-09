@@ -19,7 +19,8 @@ export const LANGUAGES = {
 	'zh-Hant': {
 		name: 'Taiwan Traditional Chinese (繁體中文, zh-Hant)',
 		scripts: ['Han'],
-		style: 'Use Taiwan vocabulary and full-width punctuation.',
+		style:
+			'Use Taiwan vocabulary and full-width punctuation. Years, dates, amounts and measurements are Arabic numerals (2030 年, 11 月 9 日, 90%), never 二○三○年.',
 	},
 	en: { name: 'English', scripts: ['Latin'], style: '' },
 	ja: {
