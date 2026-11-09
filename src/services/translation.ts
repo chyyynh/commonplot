@@ -13,8 +13,10 @@ import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, gene
 import { errorMessage } from './response';
 
 // Batches are sized by source length (about 1k source tokens) so a response stays far below its cap.
-// Fewer, larger calls: the output budget for a full batch still fits the model's cap.
+// Fewer, larger calls: the output budget for a full batch still fits the model's cap. A reader waiting gets smaller
+// batches, since a batch takes as long as its output and the batches run side by side.
 const MAX_BATCH_CHARACTERS = 7_000;
+const MAX_WAITING_BATCH_CHARACTERS = 2_500;
 const MAX_BATCH_SEGMENTS = 40;
 const MAX_CONTEXT_CHARACTERS = 800;
 const MAX_SEGMENT_CHARACTERS = 3_000;
@@ -216,7 +218,7 @@ type TranslationBatch = Readonly<{ id: string; segments: readonly TranslationSeg
 
 const isRetry = (batch: TranslationBatch) => batch.id.endsWith('-r');
 
-function batchSegments(segments: readonly TranslationSegment[]): TranslationBatch[] {
+function batchSegments(segments: readonly TranslationSegment[], maxCharacters: number): TranslationBatch[] {
 	const batches: TranslationBatch[] = [];
 	let current: TranslationSegment[] = [];
 	let currentCharacters = 0;
@@ -227,7 +229,7 @@ function batchSegments(segments: readonly TranslationSegment[]): TranslationBatc
 	};
 	for (const segment of segments) {
 		const characters = segment.text.length + (segment.context?.length ?? 0);
-		if (currentCharacters + characters > MAX_BATCH_CHARACTERS || current.length >= MAX_BATCH_SEGMENTS) flush();
+		if (currentCharacters + characters > maxCharacters || current.length >= MAX_BATCH_SEGMENTS) flush();
 		current.push(segment);
 		currentCharacters += characters;
 	}
@@ -339,10 +341,15 @@ function nodeAtPath(tree: Root, path: readonly number[]): Nodes | undefined {
 	return current;
 }
 
-function planTranslation(source: Root) {
+function planTranslation(source: Root, maxBatchCharacters: number) {
 	const accumulator: PlanAccumulator = { segments: [], targets: [] };
 	visitNode(source, { heading: null, path: [] }, accumulator);
-	return { batches: batchSegments(accumulator.segments), segments: accumulator.segments, source, targets: accumulator.targets };
+	return {
+		batches: batchSegments(accumulator.segments, maxBatchCharacters),
+		segments: accumulator.segments,
+		source,
+		targets: accumulator.targets,
+	};
 }
 
 /** The source tree with every verified segment written into its block. */
@@ -482,7 +489,8 @@ async function translateBatch(
 			recovery_strategy: isRetry(batch) ? 'retry' : 'batch',
 			resource_id: resourceId,
 			target_lang: lang,
-			waiting,
+			// The gateway keeps no boolean metadata.
+			priority: waiting ? 'waiting' : 'background',
 		},
 		{
 			prompt: `${JSON.stringify({
@@ -617,11 +625,12 @@ export async function translateContent(
 	waiting = false,
 ) {
 	const { id: resourceId } = document;
-	const plan = planTranslation(document.tree);
+	const plan = planTranslation(document.tree, waiting ? MAX_WAITING_BATCH_CHARACTERS : MAX_BATCH_CHARACTERS);
 	console.info({
 		tag: 'RESOURCE_TRANSLATION',
 		event: 'translation_planned',
 		batch_count: plan.batches.length,
+		waiting,
 		resource_id: resourceId,
 		segment_count: plan.segments.length,
 	});
