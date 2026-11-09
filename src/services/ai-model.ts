@@ -9,7 +9,7 @@ import { z } from 'zod';
 const TEXT_GATEWAY = 'product-ai';
 const INGEST_GATEWAY = 'core-ingest';
 
-export const CORE_TEXT_MODEL = 'deepseek/deepseek-v4-flash';
+export const CORE_TEXT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 
 // DeepSeek defaults to high effort, and even `low` can think through a whole batch's output budget and leave no
 // answer. Translation and summaries need no reasoning, so it is off.

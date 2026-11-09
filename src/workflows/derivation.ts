@@ -9,7 +9,7 @@ import { LANGUAGES, SCRIPT_NAMES, type SummaryLang } from '../contracts/language
 import { RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { foreignWords, isTitleIn, isWrittenIn, isWrittenInOriginal } from '../contracts/resource-language';
 import { coreExports, createInstances, runState } from '../exports.ts';
-import { AI_STEP, CORE_TEXT_REASONING, generateObject } from '../services/ai-model';
+import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../services/ai-model';
 import { extractResourceEntities } from '../services/entities';
 import { namedErrorMessage } from '../services/response';
 import { STORAGE_STEP } from '../services/workflow-step';
@@ -164,8 +164,6 @@ export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
 // The summary
 
 const ANALYSIS_CONTENT_MAX_LENGTH = 10_000;
-// A card reads up to 10k characters and writes a few sentences, so input price dominates; this snapshot's is the lowest.
-const ANALYSIS_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 const DESCRIPTION_MAX_LENGTH = 1_500;
 
 function analysisPrompt(resource: DerivationSource) {
@@ -199,7 +197,7 @@ async function localizeResource(resource: DerivationSource, lang: SummaryLang, e
 		RESOURCE_KINDS[resource.kind].titled && Boolean(resource.title?.trim()) && !isWrittenInOriginal(resource.originalLang, lang);
 	const schema: z.ZodType<SummaryCard> = titled ? TitledCardSchema : CardSchema;
 	const metadata = { feature: 'resource-summary', processing_id: processingId, target_lang: lang };
-	const generated = await generateObject(env, ANALYSIS_MODEL, metadata, {
+	const generated = await generateObject(env, CORE_TEXT_MODEL, metadata, {
 		// The language comes last too: a model summarizing a Japanese original otherwise drifts into Japanese.
 		prompt: `${analysisPrompt(resource)}\n\n${titled ? 'Translate the title and write the summary' : 'Write the summary'} in ${name}. Every word is in ${scripts}.`,
 		system: `${titled ? `Translate the title into ${name} and write` : 'Write'} a 1–2 sentence summary in ${name}, whatever the original language.
@@ -220,7 +218,7 @@ Plain text only: no Markdown, LaTeX or other markup.`,
 		// The model mostly leaves a name or term in the original's script; pointed at those words, it rewrites them.
 		const corrected = await generateObject(
 			env,
-			ANALYSIS_MODEL,
+			CORE_TEXT_MODEL,
 			{ ...metadata, feature: 'resource-summary-correction' },
 			{
 				prompt: `${JSON.stringify(card)}\n\nNot in ${scripts}: ${foreign.join(', ')}`,
@@ -244,7 +242,7 @@ Plain text only: no Markdown, LaTeX or other markup.`,
 		tag: 'AI',
 		event: 'summary_completed',
 		processing_id: processingId,
-		model: ANALYSIS_MODEL,
+		model: CORE_TEXT_MODEL,
 		target_lang: lang,
 		titled,
 		corrected: foreign,
