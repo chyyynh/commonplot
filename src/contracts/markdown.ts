@@ -8,8 +8,9 @@ import { toText } from 'hast-util-to-text';
 import type { BlockContent, Image, Node, Nodes, Parent, Parents, PhrasingContent, Root, Table } from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
+import { gfmTableToMarkdown } from 'mdast-util-gfm-table';
 import { mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
-import { type Options as ToHastOptions, toHast } from 'mdast-util-to-hast';
+import { type Handler as ToHastHandler, type Options as ToHastOptions, toHast } from 'mdast-util-to-hast';
 import { toMarkdown } from 'mdast-util-to-markdown';
 import { cjkFriendlyToMarkdown } from 'mdast-util-to-markdown-cjk-friendly';
 import { cjkFriendlyGfmStrikethroughToMarkdown } from 'mdast-util-to-markdown-cjk-friendly-gfm-strikethrough';
@@ -112,7 +113,7 @@ export function parseMarkdown(markdown: string): Root {
 
 const GFM_TRANSFORMS = gfmFromMarkdown().flatMap((extension) => extension.transforms ?? []);
 const GFM_TO_MARKDOWN = gfmToMarkdown({ tablePipeAlign: false });
-const gfmTable = GFM_TO_MARKDOWN.extensions!.find((extension) => extension.handlers?.table)!.handlers!.table!;
+const gfmTable = gfmTableToMarkdown({ tablePipeAlign: false }).handlers!.table!;
 
 const citeText = (cite: Cite) => cite.enumerator ?? cite.label;
 
@@ -236,76 +237,44 @@ export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 	return tree;
 }
 
-const HTML_COMMENT = /^<!--[\s\S]*-->$/u;
 const HTML_TAG = /<\/?([a-z][\w-]*)\b[^>]*>/giu;
-const HAS_HTML_TAG = /<\/?[a-z][\w-]*\b[^>]*>/iu;
-const SINGLE_HTML_TAG = /^<(\/?)([a-z][\w-]*)\b([^>]*)>$/iu;
 /** Elements a body's HTML may carry. Any other tag, like `<think>`, is text its author wrote. */
 const HTML_ELEMENTS = new Set(
 	'a abbr b bdi bdo blockquote br caption center cite code dd del details dfn div dl dt em figcaption figure font h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p picture pre q s samp small source span strike strong sub summary sup table tbody td tfoot th thead tr u ul var video wbr'.split(
 		' ',
 	),
 );
-/** Inline tags Markdown leaves as separate nodes around their content, and the node each makes of it. */
-const PHRASING_TAGS: Record<string, (children: PhrasingContent[], open: string) => PhrasingContent[]> = {
-	sup: (children) => [{ type: 'superscript', children }],
-	sub: (children) => [{ type: 'subscript', children }],
-	b: (children) => [{ type: 'strong', children }],
-	strong: (children) => [{ type: 'strong', children }],
-	i: (children) => [{ type: 'emphasis', children }],
-	em: (children) => [{ type: 'emphasis', children }],
-	del: (children) => [{ type: 'delete', children }],
-	s: (children) => [{ type: 'delete', children }],
-	strike: (children) => [{ type: 'delete', children }],
-	a: (children, open) => {
-		const url = /\bhref\s*=\s*["']?([^"'\s>]+)/iu.exec(open)?.[1];
-		return url ? [{ type: 'link', url, children }] : children;
-	},
-};
 
-const isAuthorText = (html: string) => [...html.matchAll(HTML_TAG)].some(([, name]) => !HTML_ELEMENTS.has(name!.toLowerCase()));
+/** Raw HTML from Markdown as mdast; a tag HTML does not define stays the text its author wrote. */
+function rawHtmlToMdast(html: string, options?: ToMdastOptions): Root {
+	return htmlToMdast(
+		html.replace(HTML_TAG, (tag, name: string) => (HTML_ELEMENTS.has(name.toLowerCase()) ? tag : tag.replace('<', '&lt;'))),
+		options,
+	);
+}
 
+const hasHtml = (nodes: readonly Nodes[]): boolean =>
+	nodes.some((node) => node.type === 'html' || ('children' in node && hasHtml(node.children)));
+
+/**
+ * Phrasing with raw HTML in it, read as one HTML fragment, so parse5 pairs tags Markdown split around their content.
+ * Nodes HTML cannot carry (math, footnote references, citations) cross as placeholders and come back as they were.
+ */
 function phrasingWithoutHtml(children: PhrasingContent[]): PhrasingContent[] {
-	const root: PhrasingContent[] = [];
-	const open: { name: string; tag: string; children: PhrasingContent[] }[] = [];
-	const current = () => open.at(-1)?.children ?? root;
-	const close = (index: number) => {
-		const [frame, ...inner] = open.splice(index);
-		const content = [...frame!.children, ...inner.flatMap((unclosed) => unclosed.children)];
-		current().push(...(PHRASING_TAGS[frame!.name]?.(content, frame!.tag) ?? content));
+	if (!hasHtml(children)) return children;
+	const kept: PhrasingContent[] = [];
+	const keep: ToHastHandler = (_state, node) => {
+		const placeholder: Element = { type: 'element', tagName: 'data', properties: { value: String(kept.push(node) - 1) }, children: [] };
+		return placeholder;
 	};
-	for (const node of children) {
-		if (node.type !== 'html') {
-			if ('children' in node) node.children = phrasingWithoutHtml(node.children as PhrasingContent[]) as never;
-			current().push(node);
-			continue;
-		}
-		const value = node.value.trim();
-		if (HTML_COMMENT.test(value)) continue;
-		if (isAuthorText(value) || !HAS_HTML_TAG.test(value)) {
-			current().push({ type: 'text', value: node.value });
-			continue;
-		}
-		const tag = SINGLE_HTML_TAG.exec(value);
-		if (!tag) {
-			const blocks = htmlToMdast(value).children;
-			current().push(...blocks.flatMap((block) => (block.type === 'paragraph' ? block.children : [])));
-			continue;
-		}
-		const [, closing, rawName, attributes] = tag;
-		const name = rawName!.toLowerCase();
-		if (name === 'br') current().push({ type: 'break' });
-		else if (name === 'img') {
-			const blocks = htmlToMdast(value).children;
-			current().push(...blocks.flatMap((block) => (block.type === 'paragraph' ? block.children : [])));
-		} else if (!closing && !attributes!.trim().endsWith('/')) open.push({ name, tag: value, children: [] });
-		else if (closing) {
-			const index = open.map((frame) => frame.name).lastIndexOf(name);
-			if (index >= 0) close(index);
-		}
-	}
-	while (open.length) close(open.length - 1);
-	return root;
+	const hast = toHast(
+		{ type: 'paragraph', children },
+		{ handlers: { ...TO_HAST_HANDLERS, inlineMath: keep, footnoteReference: keep, cite: keep, citeGroup: keep }, allowDangerousHtml: true },
+	);
+	const tree = rawHtmlToMdast(toHtml(hast, { allowDangerousHtml: true }), {
+		handlers: { data: (_state, node) => kept[Number(node.properties.value)] as ReturnType<Handle> },
+	});
+	return tree.children.flatMap((block) => (block.type === 'paragraph' ? block.children : []));
 }
 
 function flowWithoutHtml(children: Nodes[]): Nodes[] {
@@ -319,14 +288,8 @@ function flowWithoutHtml(children: Nodes[]): Nodes[] {
 			flow.push(node);
 			continue;
 		}
-		const value = node.value.trim();
-		if (HTML_COMMENT.test(value)) continue;
-		if (isAuthorText(value) || !HAS_HTML_TAG.test(value)) {
-			flow.push({ type: 'paragraph', children: [{ type: 'text', value: node.value }] });
-			continue;
-		}
 		// A figure's tags are nodes of their own around its Markdown media and caption: read the run as one HTML figure.
-		const end = /^<figure\b/iu.test(value)
+		const end = /^\s*<figure\b/iu.test(node.value)
 			? children.findIndex((candidate, at) => at >= index && candidate.type === 'html' && /<\/figure>/iu.test(candidate.value))
 			: index;
 		const html = children
@@ -337,7 +300,7 @@ function flowWithoutHtml(children: Nodes[]): Nodes[] {
 					: toHtml(toHast(part, { handlers: TO_HAST_HANDLERS, allowDangerousHtml: true }), { allowDangerousHtml: true }),
 			)
 			.join('\n');
-		flow.push(...htmlToMdast(html, { handlers: { figure: captionedFigure } }).children);
+		flow.push(...rawHtmlToMdast(html, { handlers: { figure: captionedFigure } }).children);
 		if (end > index) index = end;
 	}
 	return flow;
