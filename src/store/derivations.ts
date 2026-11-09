@@ -187,7 +187,7 @@ export async function claimHeldDerivations(db: NodePgDatabase, limit: number): P
  * A translation makes many model calls at once, so at most this many automatic ones run together; a reader's request
  * (`claimTranslation`) starts at once regardless.
  */
-const MAX_RUNNING_TRANSLATIONS = 10;
+const MAX_RUNNING_TRANSLATIONS = 30;
 
 /**
  * Gives each derivation no run holds, whose wait is over and attempts remain, to a new run, returned for the caller to

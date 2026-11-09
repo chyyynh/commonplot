@@ -1,7 +1,15 @@
 import type { WorkflowDynamicDelayContext } from 'cloudflare:workers';
 import { z } from 'zod';
 
-export const CORE_TEXT_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1017';
+/**
+ * Models the product's OpenRouter key runs, named `openrouter:<slug>`: the key is stored on the `product-ai` gateway
+ * (BYOK), so requests carry none, and OpenRouter has no per-minute cap on the account the way Workers AI and the
+ * gateway's Unified Billing do.
+ */
+const OPENROUTER_PREFIX = 'openrouter:';
+const PRODUCT_GATEWAY = 'product-ai';
+
+export const CORE_TEXT_MODEL = 'openrouter:deepseek/deepseek-v4-flash';
 
 // DeepSeek defaults to high effort, and even `low` can think through a whole batch's output budget and leave no
 // answer. Translation needs no reasoning, so it is off.
@@ -78,7 +86,26 @@ async function chatCompletion(env: AiEnv, model: string, metadata: GatewayMetada
 	const options = coreGatewayOptions(env, metadata);
 	let raw: unknown;
 	if (model.startsWith('@cf/')) {
-		raw = await env.AI.run(model as typeof CORE_TEXT_MODEL, body as never, options);
+		raw = await env.AI.run(model as '@cf/deepseek-ai/deepseek-v4.1-flash-1017', body as never, options);
+	} else if (model.startsWith(OPENROUTER_PREFIX)) {
+		const { reasoning_effort, ...query } = body;
+		const response = await env.AI.gateway(PRODUCT_GATEWAY).run(
+			{
+				provider: 'openrouter',
+				endpoint: 'chat/completions',
+				headers: { 'Content-Type': 'application/json' },
+				query: {
+					...query,
+					model: model.slice(OPENROUTER_PREFIX.length),
+					...(reasoning_effort ? { reasoning: reasoning_effort === 'none' ? { enabled: false } : { effort: reasoning_effort } } : {}),
+					// Only providers that honour the JSON schema.
+					provider: { require_parameters: true },
+				},
+			},
+			{ gateway: { ...options.gateway, id: PRODUCT_GATEWAY }, extraHeaders: options.extraHeaders, signal: options.signal },
+		);
+		if (!response.ok) throw new Error(`OpenRouter ${model} failed with ${response.status}: ${(await response.text()).slice(0, 300)}`);
+		raw = await response.json();
 	} else {
 		const response = await env.AI.run(model, body, { ...options, returnRawResponse: true });
 		if (!(response instanceof Response)) throw new Error(`AI Gateway returned no response for ${model}`);
@@ -102,7 +129,7 @@ export async function generateObject<Schema extends z.ZodType>(
 	{ output, ...request }: ChatRequest & { output: { name: string; description?: string; schema: Schema } },
 ) {
 	const { $schema: _, ...schema } = z.toJSONSchema(output.schema, { target: 'draft-07' });
-	// Native Workers AI takes a bare JSON Schema; the gateway's OpenAI-compatible providers take the named envelope.
+	// Native Workers AI takes a bare JSON Schema; OpenAI-compatible providers take the named envelope.
 	const jsonSchema = model.startsWith('@cf/')
 		? { title: output.name, ...(output.description ? { description: output.description } : {}), ...schema }
 		: { name: output.name, description: output.description, schema, strict: true };
