@@ -6,6 +6,7 @@ import {
 	claimStaleLeads,
 	failRequests,
 	promoteOrphanRequests,
+	reviveFailedMonitorRequests,
 	recordRequests,
 	type RequestLead,
 	type ResourceRequest,
@@ -30,7 +31,8 @@ export async function admitRequests(db: NodePgDatabase, requests: readonly Resou
 
 /**
  * Cron sweep: a lead whose workflow never started is started, one that ended without settling its requests fails them,
- * and waiting requests a settled lead left behind take over.
+ * waiting requests a settled lead left behind take over, and a monitor's failed entries are asked for again once their
+ * wait is over.
  */
 export async function reconcileRequests(db: NodePgDatabase) {
 	const stale = await claimStaleLeads(db, SWEEP_BATCH);
@@ -48,13 +50,15 @@ export async function reconcileRequests(db: NodePgDatabase) {
 		}),
 	);
 	const promoted = await promoteOrphanRequests(db, SWEEP_BATCH);
-	await startLeads(db, [...restarts, ...promoted]);
-	if (stale.length || promoted.length)
+	const revived = await reviveFailedMonitorRequests(db, SWEEP_BATCH);
+	await startLeads(db, [...restarts, ...promoted, ...revived]);
+	if (stale.length || promoted.length || revived.length)
 		console.info({
 			tag: 'REQUEST',
 			msg: 'Request sweep',
 			checked: stale.length,
 			restarted: restarts.length,
 			promoted: promoted.length,
+			revived: revived.length,
 		});
 }

@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { LIST_ONCE_MONITOR_KINDS } from '../contracts/monitors';
 import { IMPORT_WORKFLOW_PREFIX, type RequestTarget, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { lockKeys } from './db';
@@ -33,8 +34,10 @@ type RequestRow = Readonly<{
 
 export type RequestLead = Readonly<{ id: string; workflowId: string; params: ResourceProcessingTarget | null }>;
 
-/** Failed monitor requests wait this long, doubling per failure up to 30 days, before a monitor listing the URL asks again. */
+/** Failed monitor requests wait this long, doubling per failure up to 30 days, before they are asked for again. */
 const MONITOR_RETRY = sql`interval '1 day'`;
+/** A monitor's entry that failed this often is left failed; a monitor listing it again still revives it. */
+const MONITOR_RETRY_ATTEMPTS = 4;
 /** A lead whose workflow is quiet this long is checked; a waiting request this long without a lead takes over. */
 const STALE_REQUEST = sql`interval '10 minutes'`;
 
@@ -177,6 +180,39 @@ export async function settledMonitorRequestKeys(db: NodePgDatabase, monitorId: s
 		  AND (status <> 'failed' OR retry_after IS NULL OR retry_after > NOW())
 	`);
 	return new Set(rows.map(({ key }) => key));
+}
+
+/**
+ * Asks again for the entries of list-once monitors whose wait after a failure is over. A feed lists an entry on every
+ * check, which revives it; an X window only moves forward, so a tweet whose acquisition failed is never listed again and
+ * waits for this sweep. Returns the leads to start.
+ */
+export async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): Promise<RequestLead[]> {
+	const { rows: due } = await db.execute<{ targetKey: string }>(sql`
+		SELECT target_key AS "targetKey" FROM resource_requests
+		WHERE requester = 'monitor' AND status = 'failed' AND retry_after <= NOW() AND attempts < ${MONITOR_RETRY_ATTEMPTS}
+		  AND monitor_id IN (SELECT id FROM monitors WHERE kind = ANY(${sql.param([...LIST_ONCE_MONITOR_KINDS])}::text[]))
+		ORDER BY retry_after LIMIT ${limit}
+	`);
+	if (!due.length) return [];
+	return db.transaction(async (tx) => {
+		const keys = [...new Set(due.map(({ targetKey }) => targetKey))];
+		await lockKeys(tx, 'commonplot:request:', keys);
+		// Under the keys' locks: a request a monitor revived meanwhile is no longer failed and stays as it is.
+		const { rows } = await tx.execute<RequestRow>(sql`
+			UPDATE resource_requests SET
+				(status, workflow_id, error, retry_after, quality_score, updated_at) = ('pending', NULL, NULL, NULL, NULL, NOW())
+			WHERE requester = 'monitor' AND status = 'failed' AND retry_after <= NOW() AND attempts < ${MONITOR_RETRY_ATTEMPTS}
+			  AND monitor_id IN (SELECT id FROM monitors WHERE kind = ANY(${sql.param([...LIST_ONCE_MONITOR_KINDS])}::text[])) AND target_key = ANY(${sql.param(keys)}::text[])
+			RETURNING ${REQUEST_COLUMNS}
+		`);
+		const leads: RequestLead[] = [];
+		for (const row of rows) {
+			const lead = await claimLead(tx, row);
+			if (lead) leads.push(toLead(lead));
+		}
+		return leads;
+	});
 }
 
 /** A monitor listed a URL Core already has: its request is fulfilled without an acquisition. */

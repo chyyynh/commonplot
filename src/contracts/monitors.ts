@@ -6,6 +6,8 @@
 /** A feed (RSS, Atom or JSON Feed) by its URL, or a YouTube channel or an X account by its `entity_keys` account. */
 export const MONITOR_KINDS = ['feed', 'youtube', 'twitter'] as const;
 export type MonitorKind = (typeof MONITOR_KINDS)[number];
+/** Kinds whose check lists an entry once: a search window that only moves forward, where a feed lists its entries on every check. */
+export const LIST_ONCE_MONITOR_KINDS: readonly MonitorKind[] = ['twitter'];
 
 /** A paused monitor is one someone stopped; a failing one stays active and backs off on its own. */
 export const MONITOR_STATUSES = ['active', 'paused'] as const;
