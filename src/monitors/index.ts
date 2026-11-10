@@ -5,7 +5,7 @@ import type { MonitorKind } from '../contracts/monitors';
 import type { SourceResourceDraft } from '../contracts/processing-target';
 import { errorMessage } from '../services/response';
 import { claimDueMonitors, type DueMonitor, type MonitorInterval, recordMonitorCheck } from '../store/monitors';
-import { enqueueMonitorDrafts } from './admission';
+import { enqueueMonitorDrafts } from '../workflows/admission';
 import { feedMonitor, youtubeMonitor } from './feed';
 import { twitterMonitor } from './twitter';
 

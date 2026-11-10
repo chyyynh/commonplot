@@ -54,7 +54,7 @@ flowchart LR
   pg[("Postgres")]
   queue["resource-search-sync<br/>Queue + DLQ"]
   vec[("Vectorize<br/>bge-m3")]
-  tr["ResourceTranslationV2Workflow"]
+  tr["ResourceDerivationWorkflow"]
   app["Web：替提出要求的<br/>使用者存好 Resource"]
 
   sweep["同一個 cron：<br/>卡住的要求、<br/>到期的衍生資料、<br/>entity 比對"]
@@ -93,11 +93,12 @@ flowchart LR
 ```
 src/
 ├── contracts/   schema 與純規則：resource 身分、kind、語言、Markdown
-├── services/    外部系統：AI Gateway、Crossref、Images、Zotero、YouTube 字幕
+├── services/    外部系統：AI Gateway、Jev、Crossref、Images、Zotero、YouTube 字幕
+├── judge/       問 Jev 的三件事：這份文件是什麼、什麼語言、品質如何
 ├── adapters/    每個平台一個檔案，只負責抓取，不碰資料庫
-├── store/       所有 SQL：要求、resource、衍生資料、參考文獻、monitor
+├── store/       所有 SQL：要求、resource、衍生資料、翻譯、實體、參考文獻、monitor
+├── workflows/   處理、衍生資料、翻譯、實體、參考文獻、論文首頁、收件
 ├── monitors/    feed 和 X 的 monitor 與排程
-├── workflows/   處理、衍生資料、翻譯、參考文獻、收件
 ├── search/      corpus 向量、Queue consumer、檢索、回填
 └── index.ts     service RPC、cron 與 Queue 的進入點
 ```
@@ -123,7 +124,7 @@ Workflow、寫入和後續工作都不用改。
    ```
 2. **Secrets**
    ```bash
-   pnpm exec cf workers secrets update <NAME> --worker newsence-core --text <value>
+   pnpm exec cf workers secrets update <NAME> --worker newsence-core --type secret_text --text <value>
    ```
 3. **部署。** Workflow、Queue 和 container 都依 `cloudflare.config.ts` 建立。
    ```bash

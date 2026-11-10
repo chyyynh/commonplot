@@ -3,7 +3,7 @@ import { SourceResourceDraftSchema, type SourceResourceDraft } from '../contract
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { recordFulfilledMonitorRequests, settledMonitorRequestKeys } from '../store/requests';
 import { findResourcesByUrls } from '../store/resources';
-import { admitRequests } from '../workflows/requests';
+import { admitRequests } from './requests';
 
 /**
  * Crosses the discovery -> Resource boundary for every monitor. A monitor asks for each URL once: a URL it already asked

@@ -1,0 +1,103 @@
+import type { WorkflowStep } from 'cloudflare:workers';
+import { NonRetryableError } from 'cloudflare:workflows';
+import type { ReadDocument } from '../contracts/acquired-resource';
+import { stringifyMarkdown } from '../contracts/markdown';
+import { PDF_MIME } from '../contracts/storage-keys';
+import type { WorkCandidate } from '../services/crossref';
+import { askJev, mostLikely } from '../services/jev';
+import { errorMessage } from '../services/response';
+import { stepJson } from '../services/workflow-step';
+import { JEV_TEXT_CHARS, JUDGE_STEP } from './step';
+
+/** An error or bot-check page fails its acquisition only when Jev is this sure; a wrong guess would fail a real page. */
+const ERROR_PAGE_CONFIDENCE = 0.8;
+/** Jev picks a candidate work from this probability; on 41 PDFs every pick it made was right. */
+const WORK_CONFIDENCE = 0.8;
+
+/** What a page or PDF reads as, as Jev is asked (the wording the thresholds were measured with); each maps to a kind or fails. */
+const DOCUMENT_KINDS = {
+	article: 'A news story, blog post, essay or opinion piece',
+	thread: 'A discussion thread: a forum post, comments or replies',
+	paper: 'A scholarly research paper: a journal or conference article, preprint or working paper',
+	book: 'A book, a report (such as a survey, technical or policy report or white paper), or a slide deck',
+	page: 'Another web page: a code repository, documentation, encyclopedia entry, AI model card, product page or listing',
+	error: 'An error page: not found, server error or an empty page',
+	blocked: 'A blocked page: a login wall, paywall, captcha or bot check instead of the content',
+} as const;
+
+type Identification = { kind: 'blog' | 'document' | 'page'; work: WorkCandidate | null };
+
+/**
+ * One Jev call answers what a document is and, when the document names works it may be, which one. A kind is what the
+ * document is without a work: a PDF is a document; a web page an article, a thread among them, unless it reads as another kind of page.
+ * Jev failing reads as no answer. A `printedWork` is already settled, so Jev is not asked to pick and still reads error and
+ * blocked pages.
+ */
+export async function stageIdentify(
+	env: CoreEnv,
+	step: WorkflowStep,
+	document: ReadDocument,
+	candidates: readonly WorkCandidate[],
+	printedWork: WorkCandidate | null,
+	processingId: string,
+): Promise<Identification> {
+	const kindOf = (answer?: string): Identification['kind'] =>
+		document.fileType === PDF_MIME ? 'document' : answer === 'page' ? 'page' : 'blog';
+	const answers = await stepJson(step, 'identify-document-v1', JUDGE_STEP, async () => {
+		const questions = {
+			kind: { type: 'choice' as const, instructions: 'What kind of document is this?', criteria: DOCUMENT_KINDS },
+			...(candidates.length
+				? {
+						work: {
+							type: 'choice' as const,
+							instructions: 'Which of these published works is this document itself (not a work it cites)?',
+							criteria: {
+								...Object.fromEntries(
+									candidates.map(({ title, authors, year, venue }, index) => [
+										`w${index}`,
+										[title, authors.slice(0, 3).join(', '), year, venue].filter(Boolean).join(' · '),
+									]),
+								),
+								none: 'None of these; this document is not any of these works',
+							},
+						},
+					}
+				: {}),
+		};
+		const source = document.url ? `URL: ${document.url}` : 'Uploaded file';
+		const state = `Title: ${document.title ?? ''}\n${source}\n\n${stringifyMarkdown(document.tree).slice(0, JEV_TEXT_CHARS)}`;
+		const { answers } = await askJev(env, { feature: 'resource-identification', processing_id: processingId }, state, questions);
+		const probabilities = (id: string) => {
+			const answer = answers[id];
+			return answer && 'probabilities' in answer ? answer.probabilities : {};
+		};
+		return { kind: probabilities('kind'), work: probabilities('work') };
+	}).catch((error: unknown) => {
+		console.error({ tag: 'IDENTIFY', event: 'identify_failed', processing_id: processingId, error: errorMessage(error) });
+		return null;
+	});
+	if (!answers) return { kind: kindOf(), work: printedWork };
+	const [picked, workConfidence = 0] = mostLikely(answers.work) ?? [];
+	const work =
+		printedWork ??
+		(picked && picked !== 'none' && workConfidence >= WORK_CONFIDENCE ? (candidates[Number(picked.slice(1))] ?? null) : null);
+	const [answer = 'article', confidence = 0] = mostLikely(answers.kind) ?? [];
+	console.info({
+		tag: 'IDENTIFY',
+		event: 'document_identified',
+		processing_id: processingId,
+		url: document.url,
+		kind: answers.kind,
+		work: answers.work,
+		candidates: candidates.map(({ doi }) => doi),
+		picked: work?.doi ?? null,
+		printed: printedWork !== null,
+	});
+	// An upload is its owner's file whatever it reads as.
+	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && document.url !== null) {
+		throw new NonRetryableError(
+			`${answer === 'error' ? 'gone' : 'blocked'}: the page reads as ${answer === 'error' ? 'an error' : 'a blocked'} page (${confidence.toFixed(2)})`,
+		);
+	}
+	return { kind: kindOf(answer), work };
+}

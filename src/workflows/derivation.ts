@@ -10,7 +10,6 @@ import { RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { foreignWords, isTitleIn, isWrittenIn, isWrittenInOriginal } from '../contracts/resource-language';
 import { coreExports, createInstances, runState } from '../exports.ts';
 import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../services/ai-model';
-import { extractResourceEntities } from '../services/entities';
 import { namedErrorMessage } from '../services/response';
 import { STORAGE_STEP } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
@@ -27,6 +26,7 @@ import {
 	failDerivation,
 	loadDerivationSource,
 } from '../store/derivations';
+import { extractResourceEntities } from './entities';
 import { translateResource } from './translation';
 
 /** What this Workflow derives itself; translations run in their own. */

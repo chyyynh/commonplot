@@ -10,9 +10,10 @@ import { linkedResourceUrls, resourceLinks } from '../contracts/resource-links';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey } from '../contracts/storage-keys';
 import { lockKeys } from './db';
-import { type Derivation, heldDerivations, requireDerivations, requiredTranslations } from './derivations';
+import { type Derivation, heldDerivations, requireDerivations } from './derivations';
 import { kindWhere, READABLE_ORIGINAL_SQL } from './kind-sql';
 import { fulfillRequests } from './requests';
+import { requiredTranslations } from './translations';
 
 /** What persistence writes: the normalized Resource, its hosted images, and its quality score (null when not judged). */
 type HostedResource = NormalizedResource & HostedPreview & Readonly<{ qualityScore: number | null }>;

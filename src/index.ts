@@ -7,12 +7,12 @@ import type {} from './env';
 import { runMonitors } from './monitors';
 import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
 import { consumeSearchSyncBatch } from './search/sync-consumer';
-import { matchEntities } from './services/entities';
-import { stagePaperPage } from './services/paper-page';
 import { withCoreDb } from './store/db';
 import { importProgress } from './store/derivations';
 import { findResourcesByUrls } from './store/resources';
 import { sweepDerivations } from './workflows/derivation';
+import { matchEntities } from './workflows/entities';
+import { stagePaperPage } from './workflows/paper-page';
 import { admitRequests, reconcileRequests } from './workflows/requests';
 import { requestContentTranslation } from './workflows/translation';
 

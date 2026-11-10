@@ -56,7 +56,7 @@ flowchart LR
   pg[("Postgres")]
   queue["resource-search-sync<br/>Queue + DLQ"]
   vec[("Vectorize<br/>bge-m3")]
-  tr["ResourceTranslationV2Workflow"]
+  tr["ResourceDerivationWorkflow"]
   app["Web: file the Resource<br/>for the user who asked"]
 
   sweep["same cron:<br/>stalled requests,<br/>due derivations,<br/>entity matching"]
@@ -97,11 +97,12 @@ flowchart LR
 ```
 src/
 ├── contracts/   schemas and pure rules: resource identity, kinds, languages, Markdown
-├── services/    external systems: AI Gateway, Crossref, Images, Zotero, YouTube captions
+├── services/    external systems: AI Gateway, Jev, Crossref, Images, Zotero, YouTube captions
+├── judge/       what Jev is asked about a document: what it is, its language, its quality
 ├── adapters/    one file per platform, acquisition only, no database
-├── store/       all SQL: requests, resources, derivations, references, monitors
+├── store/       all SQL: requests, resources, derivations, translations, entities, references, monitors
+├── workflows/   processing, derivation, translation, entities, references, paper pages, request intake
 ├── monitors/    feed and X monitors and their runner
-├── workflows/   processing, derivation, translation, references, request intake
 ├── search/      corpus vectors, the Queue consumer, retrieval, backfill
 └── index.ts     service RPC, cron and Queue entrypoints
 ```
@@ -129,7 +130,7 @@ the commonplot app, which is not published.
    ```
 2. **Secrets**
    ```bash
-   pnpm exec cf workers secrets update <NAME> --worker newsence-core --text <value>
+   pnpm exec cf workers secrets update <NAME> --worker newsence-core --type secret_text --text <value>
    ```
 3. **Deploy.** Workflows, the Queue and the container are created from
    `cloudflare.config.ts`.

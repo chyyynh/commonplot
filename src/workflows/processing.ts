@@ -1,6 +1,6 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import { sql } from 'drizzle-orm';
-import { stageLanguage, stageQuality, stageResourceAcquisition } from '../adapters/acquire';
+import { stageResourceAcquisition } from '../adapters/acquire';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
@@ -8,13 +8,12 @@ import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '.
 import { MONITOR_QUALITY_MIN } from '../contracts/quality';
 import { creatorName, type ResourceKind } from '../contracts/resource-kinds';
 import { blobKey } from '../contracts/storage-keys';
-import { enqueueMonitorDrafts } from '../monitors/admission';
+import { stageLanguage } from '../judge/language';
+import { stageQuality } from '../judge/quality';
 import { stageResourceImages } from '../services/image-rehosting';
-import { stagePaperPage } from '../services/paper-page';
 import { errorMessage, namedErrorMessage } from '../services/response';
 import { STORAGE_STEP, timedStep } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
-import { loadTranslationCandidate } from '../store/derivations';
 import { failRequests, judgeMonitorRequests } from '../store/requests';
 import {
 	claimAcquisitionFence,
@@ -22,7 +21,10 @@ import {
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
 } from '../store/resources';
+import { loadTranslationCandidate } from '../store/translations';
+import { enqueueMonitorDrafts } from './admission';
 import { deriveResource } from './derivation';
+import { stagePaperPage } from './paper-page';
 import { stageResourceReferences } from './references';
 import { admitRequests } from './requests';
 import { admitTranslation } from './translation';

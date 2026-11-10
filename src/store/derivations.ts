@@ -1,17 +1,12 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
-import {
-	AUTOMATIC_TRANSLATION_LANGS,
-	CONTENT_TRANSLATION_LANGS,
-	type ContentTranslationLang,
-	type SummaryLang,
-} from '../contracts/languages';
+import type { ContentTranslationLang, SummaryLang } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
-import { entityKey, type ResourceEntity } from '../contracts/resource';
-import { type EntityType, RESOURCE_KINDS, type ResourceKind, type ResourcePlatform } from '../contracts/resource-kinds';
-import { isWrittenInOriginal } from '../contracts/resource-language';
-import { PDF_MIME } from '../contracts/storage-keys';
+import type { ResourceEntity } from '../contracts/resource';
+import type { ResourceKind, ResourcePlatform } from '../contracts/resource-kinds';
+import type { TranslatedContent } from '../services/translation';
+import { replaceResourceEntities } from './entities';
 
 /**
  * What Core derives from an original after it is written; each lands, fails and retries on its own. A `summary` row is
@@ -27,7 +22,7 @@ export type Derivation = Readonly<
 export type SummaryCard = Readonly<{ title?: string; summary: string }>;
 
 /** In a re-opened derivation's upsert: the text it has stays only while it read the same input. */
-const KEEP_TEXT_OF_SAME_INPUT = sql`title = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.title END,
+export const KEEP_TEXT_OF_SAME_INPUT_SQL = sql`title = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.title END,
 			summary = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.summary END,
 			tree = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.tree END`;
 
@@ -74,7 +69,7 @@ export async function requireDerivations(
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
 			(input_hash, status, attempts, run_id, retry_at, error, updated_at) =
 			(EXCLUDED.input_hash, 'pending', 0, EXCLUDED.run_id, EXCLUDED.retry_at, NULL, NOW()),
-			${KEEP_TEXT_OF_SAME_INPUT}
+			${KEEP_TEXT_OF_SAME_INPUT_SQL}
 		WHERE ${rederive}::boolean
 		   OR current.input_hash <> EXCLUDED.input_hash
 		   OR current.status = 'failed'
@@ -101,9 +96,6 @@ async function lockDerivedText(tx: NodePgDatabase, resourceId: string, inputHash
 
 /** What a derivation wrote: a card's title and summary, or a translation's tree and the Markdown made from it. */
 type DerivedText = Readonly<{ title?: string; summary?: string; translation?: TranslatedContent }>;
-
-/** A content translation, as the mdast tree of its original with each block translated. */
-export type TranslatedContent = Root;
 
 /** Settles a derivation as done, if run `runId` still holds it; without `text` it keeps the text it has. */
 export async function settleDerivation(
@@ -269,279 +261,6 @@ export async function loadDerivationSource(db: NodePgDatabase, resourceId: strin
 	if (!row) return null;
 	const { tree, ...source } = row;
 	return { ...source, content: tree ? stringifyMarkdown(tree).slice(0, DERIVATION_SOURCE_MAX_CHARS) : '' };
-}
-
-/**
- * Replaces what a Resource is about, and records each name the text used for each entity. Run inside the caller's transaction.
- */
-export async function replaceResourceEntities(db: NodePgDatabase, resourceId: string, entities: readonly ResourceEntity[]) {
-	await db.execute(sql`DELETE FROM resource_entities WHERE resource_id = ${resourceId}::uuid`);
-	if (!entities.length) return;
-	// Sorted keys lock entity rows in one order across concurrent writers.
-	const rows = entities
-		.map(({ names, ...entity }) => ({
-			...entity,
-			key: entity.key ?? entityKey(entity.name),
-			names: names.map((name) => ({ key: entityKey(name), name: name.toLowerCase() })).filter(({ key }) => key),
-		}))
-		.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-	await db.execute(sql`
-		WITH incoming AS (
-			SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
-			AS incoming(key text, name text, type text, weight real, names jsonb)
-		), stored AS (
-			INSERT INTO entities (key, name, type)
-			SELECT DISTINCT ON (key) key, name, type FROM incoming ORDER BY key, weight DESC
-			ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
-			RETURNING id, key
-		), linked AS (
-			INSERT INTO resource_entities (resource_id, entity_id, weight)
-			SELECT DISTINCT ON (stored.id) ${resourceId}::uuid, stored.id, incoming.weight
-			FROM incoming JOIN stored USING (key)
-			ORDER BY stored.id, incoming.weight DESC
-		)
-		INSERT INTO entity_names AS known (key, entity_id, name, uses)
-		SELECT DISTINCT ON (written.key, stored.id) written.key, stored.id, written.name, 1
-		FROM incoming JOIN stored USING (key)
-		CROSS JOIN jsonb_to_recordset(incoming.names) AS written(key text, name text)
-		ORDER BY written.key, stored.id
-		ON CONFLICT (key, entity_id) DO UPDATE SET uses = known.uses + 1
-	`);
-}
-
-/** The entities of the X accounts with these lowercase handles. */
-export async function listHandleEntities(db: NodePgDatabase, handles: readonly string[]) {
-	if (!handles.length) return [];
-	const result = await db.execute<{ handle: string; key: string; name: string; type: EntityType }>(sql`
-		SELECT lower(account.profile ->> 'handle') AS handle, entity.key, entity.name, entity.type
-		FROM entity_keys account JOIN entities entity ON entity.id = account.entity_id
-		WHERE account.scheme = 'twitter' AND lower(account.profile ->> 'handle') = ANY(${sql.param([...handles])}::text[])
-	`);
-	return result.rows;
-}
-
-export type EntityCandidate = Readonly<{
-	/** The name key or the name it was found by. */
-	query: string;
-	id: string;
-	key: string;
-	name: string;
-	type: EntityType;
-	/** How alike the name it was found by is to one of its names: 1 when the keys are the same. */
-	score: number;
-	/** How many Resources name it. */
-	uses: number;
-	/** The Resource most about it, so a reader can tell same-named entities apart. */
-	example: string | null;
-}>;
-
-/** How many stored names one name may find by trigrams, before the candidates are weighed. */
-const SIMILAR_NAMES = 30;
-
-/**
- * Stored entities that may be the names: those written with one of the keys, and those with a name sharing enough
- * trigrams with one of the lowercase names (`%`, pg_trgm's similarity of at least 0.3).
- */
-export async function listEntityCandidates(
-	db: NodePgDatabase,
-	keys: readonly string[],
-	names: readonly string[],
-): Promise<EntityCandidate[]> {
-	if (!keys.length && !names.length) return [];
-	const result = await db.execute<EntityCandidate>(sql`
-		WITH found AS (
-			SELECT key AS query, entity_id, 1::real AS score FROM entity_names WHERE key = ANY(${sql.param([...keys])}::text[])
-			UNION ALL
-			SELECT query.name, alike.entity_id, alike.score
-			FROM unnest(${sql.param([...names])}::text[]) AS query(name)
-			CROSS JOIN LATERAL (
-				SELECT entity_id, similarity(name, query.name) AS score FROM entity_names
-				WHERE name % query.name ORDER BY score DESC LIMIT ${SIMILAR_NAMES}
-			) alike
-		)
-		SELECT DISTINCT ON (found.query, e.id) found.query, e.id::text, e.key, e.name, e.type, found.score,
-		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = e.id) AS uses,
-		       -- An untitled Resource, such as a post, shows its summary instead.
-		       (SELECT left(COALESCE(r.title, (SELECT card.summary FROM resource_derivations card
-		         WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'
-		         ORDER BY card.lang = 'en' DESC LIMIT 1)), 120)
-		        FROM resource_entities top
-		        JOIN resources r ON r.id = top.resource_id
-		        WHERE top.entity_id = e.id
-		        ORDER BY top.weight DESC LIMIT 1) AS example
-		FROM found JOIN entities e ON e.id = found.entity_id
-		ORDER BY found.query, e.id, found.score DESC
-	`);
-	return result.rows;
-}
-
-// Translations: which Resources' content translates, and into what
-
-export type ResourceTranslationCandidate = Readonly<{
-	fileType: string | null;
-	kind: ResourceKind;
-	originalLang: string;
-	resourcePlatform: ResourcePlatform | null;
-	url: string | null;
-}>;
-
-/** The one translation policy: whose content may be translated into `lang`. */
-export function isTranslatable(candidate: ResourceTranslationCandidate, lang: ContentTranslationLang): boolean {
-	if (isWrittenInOriginal(candidate.originalLang, lang)) return false;
-	// Without a URL it is an upload, and of uploads only a document has text to translate.
-	if (candidate.url === null) return candidate.kind === 'document';
-	return (
-		RESOURCE_KINDS[candidate.kind].translatable &&
-		(candidate.fileType !== PDF_MIME || (candidate.kind === 'paper' && candidate.resourcePlatform === null))
-	);
-}
-
-const CANDIDATE_COLUMNS = sql`resource.id::text, resource.text_hash AS "textHash", resource.kind, resource.url,
-	resource.file_type AS "fileType", resource.resource_platform AS "resourcePlatform", resource.original_lang AS "originalLang"`;
-
-/** Longer automatic translations wait for a reader to request and pay for them. */
-const MAX_AUTOMATIC_CONTENT_CHARACTERS = 150_000;
-
-type ResourceTranslationInput = ResourceTranslationCandidate & {
-	id: string;
-	/** The card's title in the target language, else the original's; with `summary`, context for the content. */
-	title: string;
-	/** The card's summary in the target language, when derived already. */
-	summary: string | null;
-	/** The original's body, null without one. */
-	tree: Root | null;
-};
-
-/** What a translation of the text `inputHash` names reads; null once that text is replaced or it is not translatable. */
-export async function loadResourceTranslationInput(
-	db: NodePgDatabase,
-	resourceId: string,
-	inputHash: string,
-	lang: ContentTranslationLang,
-): Promise<ResourceTranslationInput | null> {
-	const result = await db.execute<ResourceTranslationInput>(sql`
-		SELECT
-			${CANDIDATE_COLUMNS},
-			COALESCE(NULLIF(BTRIM(card.title), ''), resource.title, '') AS title,
-			card.summary,
-			original.tree
-		FROM resources resource
-		LEFT JOIN resource_content original ON original.resource_id = resource.id
-		LEFT JOIN resource_derivations card
-		  ON card.resource_id = resource.id AND card.kind = 'summary' AND card.lang = ${lang} AND card.status = 'done'
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${inputHash}
-	`);
-	const row = result.rows[0];
-	return row && isTranslatable(row, lang) ? row : null;
-}
-
-/** Writes a content translation from run `runId`; false once that run no longer holds it, such as after the text changed. */
-export async function persistMachineTranslation(
-	db: NodePgDatabase,
-	resourceId: string,
-	lang: ContentTranslationLang,
-	runId: string,
-	translation: TranslatedContent,
-): Promise<boolean> {
-	return settleDerivation(db, resourceId, { kind: 'translation', lang }, runId, { translation });
-}
-
-/**
- * Monitor discoveries, and the subjects their carriers point at, translate in full into the automatic languages at the
- * operator's cost. Everything else translates its content only when a reader asks for it.
- */
-const AUTOMATIC_CONTENT_TRANSLATION_SQL = sql`(
-	EXISTS (
-		SELECT 1 FROM resource_requests discovery
-		WHERE discovery.requester = 'monitor' AND discovery.status = 'fulfilled'
-		  AND (discovery.resource_id = resource.id
-		       OR discovery.resource_id IN (SELECT carrier.id FROM resources carrier WHERE carrier.subject_resource_id = resource.id))
-	)
-	AND COALESCE(original.characters, 0) <= ${MAX_AUTOMATIC_CONTENT_CHARACTERS}
-)`;
-
-type StoredTranslationCandidate = ResourceTranslationCandidate &
-	Readonly<{
-		id: string;
-		textHash: string;
-		hasContent: boolean;
-		hasTranslatedContent: boolean;
-		settled: boolean;
-		automatic: boolean;
-		translated: boolean;
-	}>;
-
-/**
- * A stored Resource whose content translates into `lang`: whether it does so automatically, has a done translation
- * (`hasTranslatedContent`), has one settled with nothing to write (`settled` without content), or has a translation of
- * this text in any state (`translated`).
- */
-export async function loadTranslationCandidate(
-	db: NodePgDatabase,
-	resourceId: string,
-	lang: ContentTranslationLang,
-): Promise<StoredTranslationCandidate | null> {
-	const result = await db.execute<StoredTranslationCandidate>(sql`
-		SELECT ${CANDIDATE_COLUMNS},
-		       original.resource_id IS NOT NULL AS "hasContent",
-		       COALESCE(translation.status = 'done' AND translation.tree IS NOT NULL, false) AS "hasTranslatedContent",
-		       COALESCE(translation.status = 'done' AND translation.input_hash = resource.text_hash, false) AS settled,
-		       ${(AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang) ? AUTOMATIC_CONTENT_TRANSLATION_SQL : sql`false`} AS automatic,
-		       COALESCE(translation.input_hash = resource.text_hash, false) AS translated
-		FROM resources resource
-		LEFT JOIN resource_content original ON original.resource_id = resource.id
-		LEFT JOIN resource_derivations translation
-		  ON translation.resource_id = resource.id AND translation.kind = 'translation' AND translation.lang = ${lang}
-		WHERE resource.id = ${resourceId}::uuid
-		  AND resource.text_hash IS NOT NULL
-	`);
-	const row = result.rows[0];
-	return row && isTranslatable(row, lang) ? row : null;
-}
-
-/**
- * The content translations a written original waits for, in the transaction that wrote it: where its content
- * translates automatically, and every language a reader already asked for, of this text or the one it replaced. A
- * reader paid for that translation once, so new text is translated again on Core's account.
- */
-export async function requiredTranslations(tx: NodePgDatabase, resourceId: string): Promise<Derivation[]> {
-	const { rows } = await tx.execute<ResourceTranslationCandidate & { automatic: boolean; translatedLangs: string[] }>(sql`
-		SELECT ${CANDIDATE_COLUMNS}, ${AUTOMATIC_CONTENT_TRANSLATION_SQL} AS automatic,
-		       ARRAY(SELECT translation.lang FROM resource_derivations translation
-		             WHERE translation.resource_id = resource.id AND translation.kind = 'translation') AS "translatedLangs"
-		FROM resources resource
-		LEFT JOIN resource_content original ON original.resource_id = resource.id
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
-	`);
-	const row = rows[0];
-	if (!row) return [];
-	return CONTENT_TRANSLATION_LANGS.filter(
-		(lang) =>
-			isTranslatable(row, lang) &&
-			((row.automatic && (AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang)) || row.translatedLangs.includes(lang)),
-	).map((lang) => ({ kind: 'translation', lang }));
-}
-
-/**
- * Gives the `lang` translation of the text `textHash` names to a new run, returning its id, or null when it is done or
- * a run holds it. A first request opens its row, so the row alone says whether it is on its way; one that waits or
- * failed is claimed at once, since someone asked.
- */
-export async function claimTranslation(db: NodePgDatabase, resourceId: string, textHash: string, lang: ContentTranslationLang) {
-	const { rows } = await db.execute<{ runId: string }>(sql`
-		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, run_id, retry_at, error, updated_at)
-		SELECT resource.id, 'translation', ${lang}, resource.text_hash, 'pending', 1, ${DERIVATION_RUN_PREFIX} || gen_random_uuid(),
-		       NULL, NULL, NOW()
-		FROM resources resource
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${textHash}
-		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
-			(input_hash, status, run_id, retry_at, error, updated_at) = (EXCLUDED.input_hash, 'pending', EXCLUDED.run_id, NULL, NULL, NOW()),
-			attempts = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.attempts + 1 ELSE 1 END,
-			${KEEP_TEXT_OF_SAME_INPUT}
-		WHERE current.input_hash <> EXCLUDED.input_hash OR (current.run_id IS NULL AND current.status <> 'done')
-		RETURNING run_id AS "runId"
-	`);
-	return rows[0]?.runId ?? null;
 }
 
 /** What an import shows for the cards and content translations of the text `textHash` names: running while one is open, failed once one failed. */

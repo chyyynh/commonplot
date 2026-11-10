@@ -8,9 +8,11 @@ import pLimit from 'p-limit';
 import { z } from 'zod';
 import type { ContentTranslationLang } from '../contracts/languages';
 import { autolinkLiterals } from '../contracts/markdown';
-import type { TranslatedContent } from '../store/derivations';
 import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from './ai-model';
 import { errorMessage } from './response';
+
+/** A content translation, as the mdast tree of its original with each block translated. */
+export type TranslatedContent = Root;
 
 // Batches are sized by source length (about 1k source tokens) so a response stays far below its cap.
 // Small batches, since a batch takes as long as its output and the batches run side by side.

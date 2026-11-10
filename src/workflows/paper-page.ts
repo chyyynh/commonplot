@@ -1,11 +1,11 @@
 import { NonRetryableError } from 'cloudflare:workflows';
 import { PAPER_PAGE_SIZE } from '../contracts/image-mapping';
 import { blobKey } from '../contracts/storage-keys';
+import { hostedPaperPage } from '../services/image-rehosting';
+import { crawlerUserAgent, errorMessage, fetchOk, limitByteStream } from '../services/response';
+import { MAX_PDF_BYTES, renderPdfArea } from '../services/zotero-sdt-service';
 import { withCoreDb } from '../store/db';
 import { loadPaperPageSource, writePaperPage } from '../store/resources';
-import { hostedPaperPage } from './image-rehosting';
-import { crawlerUserAgent, errorMessage, fetchOk, limitByteStream } from './response';
-import { MAX_PDF_BYTES, renderPdfArea } from './zotero-sdt-service';
 
 const PDF_REQUEST_TIMEOUT_MS = 60_000;
 /**

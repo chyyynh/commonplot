@@ -10,14 +10,8 @@ import { errorMessage } from '../services/response';
 import { failureReason, translateContent } from '../services/translation';
 import { STORAGE_STEP, stepJson } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
-import {
-	claimTranslation,
-	failDerivation,
-	loadResourceTranslationInput,
-	loadTranslationCandidate,
-	persistMachineTranslation,
-	settleDerivation,
-} from '../store/derivations';
+import { failDerivation, settleDerivation } from '../store/derivations';
+import { claimTranslation, loadResourceTranslationInput, loadTranslationCandidate, persistMachineTranslation } from '../store/translations';
 import { derivationInstance } from './derivation';
 
 // Admission: a translation's row is the job, and whoever claims it starts its next attempt. Write time, a reader and

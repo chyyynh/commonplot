@@ -2,18 +2,14 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { AcquiredResource, AcquisitionInput, PlatformResource, ReadDocument } from '../contracts/acquired-resource';
 import { stringifyMarkdown } from '../contracts/markdown';
-import { type NormalizedResource, normalizeAcquiredResource } from '../contracts/normalize-resource';
+import { normalizeAcquiredResource } from '../contracts/normalize-resource';
 import { paperIdentifiersFromIdentity } from '../contracts/paper-identity';
-import { QUALITY_QUESTION, qualityState } from '../contracts/quality';
 import type { ResourceIdentifier } from '../contracts/resource';
 import type { ResourcePlatform } from '../contracts/resource-kinds';
-import { DETECTED_LANGUAGES } from '../contracts/resource-language';
 import { RESOURCE_PLATFORMS, resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
-import type { WorkCandidate } from '../services/crossref';
-import { askJev } from '../services/entities';
+import { stageIdentify } from '../judge/identify';
 import { errorMessage } from '../services/response';
-import { stepJson } from '../services/workflow-step';
 import { stagePdfDocument } from '../services/zotero-sdt-service.ts';
 import { stageHackerNewsAcquisition } from './hackernews';
 import { stageLessWrongAcquisition } from './lesswrong';
@@ -23,12 +19,6 @@ import { stageWebAcquisition } from './web';
 import { stageYouTubeAcquisition } from './youtube';
 
 const MAX_REDIRECTS = 3;
-const JEV_TEXT_CHARS = 3_000;
-const IDENTIFY_STEP = { retries: { limit: 2, delay: '5 seconds', backoff: 'exponential' }, timeout: '60 seconds' } as const;
-/** An error or bot-check page fails its acquisition only when Jev is this sure; a wrong guess would fail a real page. */
-const ERROR_PAGE_CONFIDENCE = 0.8;
-/** Jev picks a candidate work from this probability; on 41 PDFs every pick it made was right. */
-const WORK_CONFIDENCE = 0.8;
 
 /** How each platform's Resource is fetched, from the id `resolveResourceUrl` read. */
 const PLATFORM_ACQUISITION: Record<
@@ -40,94 +30,6 @@ const PLATFORM_ACQUISITION: Record<
 	twitter: stageTwitterAcquisition,
 	youtube: stageYouTubeAcquisition,
 };
-
-/** What a page or PDF reads as, as Jev is asked (the wording the thresholds were measured with); each maps to a kind or fails. */
-const DOCUMENT_KINDS = {
-	article: 'A news story, blog post, essay or opinion piece',
-	thread: 'A discussion thread: a forum post, comments or replies',
-	paper: 'A scholarly research paper: a journal or conference article, preprint or working paper',
-	book: 'A book, a report (such as a survey, technical or policy report or white paper), or a slide deck',
-	page: 'Another web page: a code repository, documentation, encyclopedia entry, AI model card, product page or listing',
-	error: 'An error page: not found, server error or an empty page',
-	blocked: 'A blocked page: a login wall, paywall, captcha or bot check instead of the content',
-} as const;
-
-type Identification = { kind: 'blog' | 'document' | 'page'; work: WorkCandidate | null };
-
-/**
- * One Jev call answers what a document is and, when the document names works it may be, which one. A kind is what the
- * document is without a work: a PDF is a document; a web page an article, a thread among them, unless it reads as another kind of page.
- * Jev failing reads as no answer. A `printedWork` is already settled, so Jev is not asked to pick and still reads error and
- * blocked pages.
- */
-async function stageIdentify(
-	env: CoreEnv,
-	step: WorkflowStep,
-	document: ReadDocument,
-	candidates: readonly WorkCandidate[],
-	printedWork: WorkCandidate | null,
-	processingId: string,
-): Promise<Identification> {
-	const kindOf = (answer?: string): Identification['kind'] =>
-		document.fileType === PDF_MIME ? 'document' : answer === 'page' ? 'page' : 'blog';
-	const answers = await stepJson(step, 'identify-document-v1', IDENTIFY_STEP, async () => {
-		const questions = {
-			kind: { type: 'choice' as const, instructions: 'What kind of document is this?', criteria: DOCUMENT_KINDS },
-			...(candidates.length
-				? {
-						work: {
-							type: 'choice' as const,
-							instructions: 'Which of these published works is this document itself (not a work it cites)?',
-							criteria: {
-								...Object.fromEntries(
-									candidates.map(({ title, authors, year, venue }, index) => [
-										`w${index}`,
-										[title, authors.slice(0, 3).join(', '), year, venue].filter(Boolean).join(' · '),
-									]),
-								),
-								none: 'None of these; this document is not any of these works',
-							},
-						},
-					}
-				: {}),
-		};
-		const source = document.url ? `URL: ${document.url}` : 'Uploaded file';
-		const state = `Title: ${document.title ?? ''}\n${source}\n\n${stringifyMarkdown(document.tree).slice(0, JEV_TEXT_CHARS)}`;
-		const { answers } = await askJev(env, { feature: 'resource-identification', processing_id: processingId }, state, questions);
-		const probabilities = (id: string) => {
-			const answer = answers[id];
-			return answer && 'probabilities' in answer ? answer.probabilities : {};
-		};
-		return { kind: probabilities('kind'), work: probabilities('work') };
-	}).catch((error: unknown) => {
-		console.error({ tag: 'IDENTIFY', event: 'identify_failed', processing_id: processingId, error: errorMessage(error) });
-		return null;
-	});
-	if (!answers) return { kind: kindOf(), work: printedWork };
-	const [picked, workConfidence = 0] = Object.entries(answers.work).sort((a, b) => b[1] - a[1])[0] ?? [];
-	const work =
-		printedWork ??
-		(picked && picked !== 'none' && workConfidence >= WORK_CONFIDENCE ? (candidates[Number(picked.slice(1))] ?? null) : null);
-	const [answer = 'article', confidence = 0] = Object.entries(answers.kind).sort((a, b) => b[1] - a[1])[0] ?? [];
-	console.info({
-		tag: 'IDENTIFY',
-		event: 'document_identified',
-		processing_id: processingId,
-		url: document.url,
-		kind: answers.kind,
-		work: answers.work,
-		candidates: candidates.map(({ doi }) => doi),
-		picked: work?.doi ?? null,
-		printed: printedWork !== null,
-	});
-	// An upload is its owner's file whatever it reads as.
-	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && document.url !== null) {
-		throw new NonRetryableError(
-			`${answer === 'error' ? 'gone' : 'blocked'}: the page reads as ${answer === 'error' ? 'an error' : 'a blocked'} page (${confidence.toFixed(2)})`,
-		);
-	}
-	return { kind: kindOf(answer), work };
-}
 
 /**
  * A page or PDF is a paper only when it is the full text of a work it names: one it prints whose record carries its title,
@@ -192,64 +94,6 @@ async function stageUrlAcquisition(
 	const page = await stageWebAcquisition(env, step, detected.url);
 	if ('redirect' in page) return redirect(page.redirect);
 	return stageDocument(env, step, page, input.processingId);
-}
-
-/**
- * The language an original is written in, as Jev reads its title and text: a detected language, `und` for any other
- * one or when Jev fails, `zxx` for no prose. Its top answer is taken however sure: on 400 stored originals it was right
- * wherever it disagreed with the stored language, and its unsure answers split a language with no prose. What a source
- * declares is not asked: X tags Chinese posts `ja`, and pages often keep a template's `en`.
- */
-export async function stageLanguage(
-	env: CoreEnv,
-	step: WorkflowStep,
-	resource: Readonly<{ title: string | null; content: string }>,
-	processingId: string,
-): Promise<string> {
-	const text = `${resource.title ?? ''}\n\n${resource.content}`.trim();
-	if (!/\p{L}/u.test(text)) return 'zxx';
-	const answer = await stepJson(step, 'identify-language-v1', IDENTIFY_STEP, async () => {
-		const { answers } = await askJev(env, { feature: 'resource-language', processing_id: processingId }, text.slice(0, JEV_TEXT_CHARS), {
-			language: {
-				type: 'choice',
-				instructions: 'What language is the document mainly written in (its prose, not names, code or quoted terms)?',
-				criteria: { ...DETECTED_LANGUAGES, other: 'Another language', none: 'No prose: code, data, numbers or an empty page' },
-			},
-		});
-		const language = answers.language;
-		return language && 'probabilities' in language ? language.probabilities : {};
-	}).catch((error: unknown) => {
-		console.error({ tag: 'IDENTIFY', event: 'language_failed', processing_id: processingId, error: errorMessage(error) });
-		return {};
-	});
-	const [picked = 'other'] = Object.entries(answer).sort((a, b) => b[1] - a[1])[0] ?? [];
-	return picked === 'other' ? 'und' : picked === 'none' ? 'zxx' : picked;
-}
-
-/** How likely a thoughtful reader is to save the Resource, judged on its full text up to Jev's limit: null when Jev fails, so a failure never keeps an entry out. */
-export async function stageQuality(
-	env: CoreEnv,
-	step: WorkflowStep,
-	resource: NormalizedResource,
-	processingId: string,
-): Promise<number | null> {
-	return step
-		.do('judge-quality-v1', IDENTIFY_STEP, async () => {
-			const { answers } = await askJev(
-				env,
-				{ feature: 'resource-quality', processing_id: processingId },
-				qualityState(resource.title, resource.content),
-				{
-					save: QUALITY_QUESTION,
-				},
-			);
-			const save = answers.save;
-			return save && 'noul' in save ? save.noul : null;
-		})
-		.catch((error: unknown) => {
-			console.error({ tag: 'IDENTIFY', event: 'quality_failed', processing_id: processingId, error: errorMessage(error) });
-			return null;
-		});
 }
 
 /** The acquired Resource, normalized; its language is identified apart, so its images can be hosted meanwhile. */

@@ -4,9 +4,13 @@ import { z } from 'zod';
 import { cleanText } from '../contracts/markdown';
 import { entityKey, type ResourceEntity } from '../contracts/resource';
 import { type EntityKeyScheme, type EntityType } from '../contracts/resource-kinds';
+import { askJev, type JevQuestion } from '../services/jev';
 import { withCoreDb } from '../store/db';
-import { type DerivationSource, type EntityCandidate, listEntityCandidates, listHandleEntities } from '../store/derivations';
+import type { DerivationSource } from '../store/derivations';
 import {
+	type EntityCandidate,
+	listEntityCandidates,
+	listHandleEntities,
 	claimUnmatchedEntities,
 	listJudgedEntities,
 	listFullNames,
@@ -17,11 +21,9 @@ import {
 	finishEntityMatch,
 	type UnmatchedEntity,
 } from '../store/entities';
-import { coreGatewayOptions, type GatewayMetadata } from './ai-model';
 
 const FASTINO_URL = 'https://api.fastino.ai/v1/chat/completions';
 const NER_MODEL = 'fastino/gliner2.5-multi-v1';
-const JEV_MODEL = 'typesafe/jev';
 const ENTITY_TEXT_MAX_LENGTH = 20_000;
 /** GLiNER reads 4,096 tokens at most; sentences are packed up to this many characters. */
 const NER_CHUNK_LENGTH = 1_500;
@@ -202,27 +204,6 @@ async function attachCandidates(spans: Map<string, Span>, text: string, env: Cor
 		span.lead = lead.includes(key);
 		span.candidates = found.slice(0, MAX_CANDIDATES);
 	}
-}
-
-const LinkAnswerSchema = z.union([
-	z.object({ choice: z.string(), probabilities: z.record(z.string(), z.number()) }),
-	z.object({ noul: z.number() }),
-]);
-const JevResultSchema = z.object({
-	result: z.object({
-		answers: z.record(z.string(), LinkAnswerSchema),
-		usage: z.object({ input_tokens: z.number() }),
-	}),
-});
-type JevQuestion = { type: 'choice'; instructions: string; criteria: Record<string, string> } | { type: 'noul'; instructions: string };
-
-/** One Jev call through the ingest gateway: each question's answer, and the input tokens it read. */
-export async function askJev(env: CoreEnv, metadata: GatewayMetadata, state: string, questions: Record<string, JevQuestion>) {
-	const { gateway, signal } = coreGatewayOptions(env, metadata);
-	const { result } = JevResultSchema.parse(
-		await env.AI.run(JEV_MODEL as keyof AiModels, { state, questions } as never, { gateway, signal }),
-	);
-	return result;
 }
 
 /** A product that keeps releasing is one entity: its versions, tiers and sizes are not entities of their own. */

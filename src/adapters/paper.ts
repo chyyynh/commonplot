@@ -18,7 +18,7 @@ import {
 } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
 import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from '../services/crossref';
-import { askJev } from '../services/entities';
+import { askJev } from '../services/jev';
 import { errorMessage, fetchOk, readBoundedResponseText } from '../services/response';
 import { stepJson } from '../services/workflow-step';
 import { stagePdfDocument, storePublicPdfResponse } from '../services/zotero-sdt-service.ts';
