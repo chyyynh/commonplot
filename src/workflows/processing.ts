@@ -6,7 +6,7 @@ import { resourceImageSources, withHostedImages } from '../contracts/image-mappi
 import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { MONITOR_QUALITY_MIN } from '../contracts/quality';
-import { creatorName } from '../contracts/resource-kinds';
+import { creatorName, type ResourceKind } from '../contracts/resource-kinds';
 import { blobKey } from '../contracts/storage-keys';
 import { enqueueMonitorDrafts } from '../monitors/admission';
 import { stageResourceImages } from '../services/image-rehosting';
@@ -35,6 +35,10 @@ type ResourceProcessingOutput =
 	| { outcome: 'ready'; resourceId: string; textHash: string }
 	| { outcome: 'superseded' }
 	| { outcome: 'rejected'; quality: number };
+
+/** What the persistence step commits, and the acquired Resource its follow-ups read. */
+type Persistence = Exclude<Awaited<ReturnType<typeof persistResolvedResource>>, { outcome: 'superseded' }>;
+type PublishedSource = Parameters<typeof persistResolvedResource>[1];
 
 /** What a run's `ingest_run` log line reports beside its step timings; the weekly ingest review reads these lines. */
 type IngestRun = {
@@ -118,35 +122,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		step: WorkflowStep,
 		run: IngestRun,
 	): Promise<ResourceProcessingOutput> {
-		// Read the stored side of a reacquisition here, so adapters never touch the database; Web describes the upload.
-		let input: AcquisitionInput;
-		switch (target.kind) {
-			case 'draft':
-				input = { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
-				break;
-			case 'reacquire': {
-				const source = await step.do('load-resource-reacquisition-source-v3', STORAGE_STEP, async () =>
-					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
-				);
-				input = { kind: 'url', ...source };
-				break;
-			}
-			case 'storedBlob': {
-				// Web owns the upload: it confirms this attempt and describes the bytes. Core only rechecks, when it commits, that the object is still ready.
-				const upload = await step.do('start-owned-pdf-attempt-v2', async () => {
-					const verified = await this.env.APP.verifyStoredBlobProcessing(target.objectId, instanceId);
-					return verified && { contentHash: verified.contentHash, fileName: verified.fileName };
-				});
-				if (!upload) {
-					// A newer attempt of the same upload, or one Web gave up on, waits behind this lead or retries on its own.
-					await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
-						withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
-					);
-					return { outcome: 'superseded' };
-				}
-				input = { kind: 'storedPdf', objectId: target.objectId, pdf: upload };
-			}
-		}
+		const input = await this.loadInput(target, instanceId, step);
+		if (!input) return { outcome: 'superseded' };
 		// An uploaded PDF identified as a paper publishes that paper, read from the upload.
 		const acquired = await stageResourceAcquisition(this.env, step, input, instanceId);
 		const imageSources = resourceImageSources([acquired]);
@@ -165,44 +142,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			chars: resource.content.length,
 			quality,
 		});
-		// An entry a reader would not save is kept out, unless someone besides monitors asked for it too.
-		if (quality !== null) {
-			const monitors = await step.do('judge-monitor-requests-v2', STORAGE_STEP, () =>
-				withCoreDb(this.env, (db) => judgeMonitorRequests(db, target.requestId, quality, MONITOR_QUALITY_MIN)),
-			);
-			if (monitors.length) {
-				// What a rejected post quotes or links may be worth reading on its own, so each monitor asks for it as an entry it
-				// found, judged by its own text.
-				const subjectUrl = resource.subjectUrl;
-				if (subjectUrl)
-					await step.do('request-rejected-subject-v1', STORAGE_STEP, () =>
-						withCoreDb(this.env, async (db) => {
-							for (const monitorId of new Set(monitors)) await enqueueMonitorDrafts(db, monitorId, [{ url: subjectUrl }]);
-						}),
-					);
-				return { outcome: 'rejected', quality };
-			}
-		}
-		// Where this attempt writes. Reacquiring an existing Resource claims a fencing token, so it commits only if no newer
-		// attempt has committed first. An upload runs one attempt at a time: an identified one writes its paper, and any
-		// other writes the upload's file Resource. Web then files whichever it is, as for a link.
-		const persistenceTarget: ResourcePersistenceTarget =
-			target.kind === 'draft'
-				? { kind: 'draft' }
-				: target.kind === 'reacquire'
-					? {
-							kind: 'existing',
-							resourceId: target.resourceId,
-							fence: await step.do('claim-acquisition-fence-v1', STORAGE_STEP, async () =>
-								withCoreDb(this.env, (db) => claimAcquisitionFence(db, target.resourceId)),
-							),
-							...(target.force ? { force: true } : {}),
-							...(target.rederive ? { rederive: true } : {}),
-						}
-					: resource.kind === 'paper'
-						? { kind: 'draft', uploadId: target.objectId }
-						: { kind: 'upload', objectId: target.objectId };
-
+		if (quality !== null && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
+			return { outcome: 'rejected', quality };
+		const persistenceTarget = await this.persistenceTarget(target, step, resource.kind);
 		console.info({
 			tag: 'WORKFLOW',
 			msg: 'Starting',
@@ -215,8 +157,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			...withHostedImages(resource, earlyImages ?? (await stageResourceImages(this.env, step, instanceId, imageSources))),
 			qualityScore: quality,
 		};
-		const persistence = await step.do('persist-resolved-resource-v10', STORAGE_STEP, async () =>
-			withCoreDb(this.env, (db) =>
+		const persistence = await step.do('persist-resolved-resource-v10', STORAGE_STEP, async () => ({
+			...(await withCoreDb(this.env, (db) =>
 				persistResolvedResource(
 					db,
 					hosted,
@@ -225,78 +167,166 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					instanceId,
 					async (contentHash) => (await this.env.R2.head(blobKey(contentHash))) !== null,
 				),
-			),
-		);
+			)),
+			// Read in the step, so a replayed run reports when the write landed rather than when it replayed.
+			writtenAt: Date.now(),
+		}));
 		if (persistence.outcome === 'superseded') return { outcome: 'superseded' };
-		run.writtenAt = Date.now();
-		const { id: resourceId, subjectResourceId, textHash, outcome, carriers, imports } = persistence;
-		// The Resource is published; its summary and entities are derived from what was written, and each handoff waits
-		// only for the derivations it reads.
-		const derivations = persistence.derivations
-			.filter((derivation) => derivation.kind !== 'translation')
-			.map((derivation) => ({
+		run.writtenAt = persistence.writtenAt;
+		await this.followUp(step, instanceId, hosted, persistence);
+		console.info({ tag: 'WORKFLOW', msg: 'Completed', resource_id: persistence.id, target_kind: target.kind });
+		return { outcome: 'ready', resourceId: persistence.id, textHash: persistence.textHash };
+	}
+
+	/**
+	 * What this run acquires; null when a newer attempt of the same upload replaced it. The stored side of a reacquisition
+	 * is read here, so adapters never touch the database; Web describes the upload.
+	 */
+	private async loadInput(target: ResourceProcessingTarget, instanceId: string, step: WorkflowStep): Promise<AcquisitionInput | null> {
+		switch (target.kind) {
+			case 'draft':
+				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
+			case 'reacquire': {
+				const source = await step.do('load-resource-reacquisition-source-v3', STORAGE_STEP, async () =>
+					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
+				);
+				return { kind: 'url', ...source };
+			}
+			case 'storedBlob': {
+				// Web owns the upload: it confirms this attempt and describes the bytes. Core only rechecks, when it commits, that the object is still ready.
+				const upload = await step.do('start-owned-pdf-attempt-v2', async () => {
+					const verified = await this.env.APP.verifyStoredBlobProcessing(target.objectId, instanceId);
+					return verified && { contentHash: verified.contentHash, fileName: verified.fileName };
+				});
+				if (upload) return { kind: 'storedPdf', objectId: target.objectId, pdf: upload };
+				// A newer attempt of the same upload, or one Web gave up on, waits behind this lead or retries on its own.
+				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
+					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
+				);
+				return null;
+			}
+		}
+	}
+
+	/**
+	 * Records a monitor entry's score; true when it is kept out: an entry a reader would not save, unless someone besides
+	 * monitors asked for it too. What a rejected post quotes or links may be worth reading on its own, so each monitor asks
+	 * for it as an entry it found, judged by its own text.
+	 */
+	private async rejectForMonitors(
+		target: ResourceProcessingTarget,
+		step: WorkflowStep,
+		subjectUrl: string | null | undefined,
+		quality: number,
+	) {
+		const monitors = await step.do('judge-monitor-requests-v2', STORAGE_STEP, () =>
+			withCoreDb(this.env, (db) => judgeMonitorRequests(db, target.requestId, quality, MONITOR_QUALITY_MIN)),
+		);
+		if (!monitors.length) return false;
+		if (subjectUrl)
+			await step.do('request-rejected-subject-v1', STORAGE_STEP, () =>
+				withCoreDb(this.env, async (db) => {
+					for (const monitorId of new Set(monitors)) await enqueueMonitorDrafts(db, monitorId, [{ url: subjectUrl }]);
+				}),
+			);
+		return true;
+	}
+
+	/**
+	 * Where this attempt writes. Reacquiring an existing Resource claims a fencing token, so it commits only if no newer
+	 * attempt has committed first. An upload runs one attempt at a time: an identified one writes its paper, and any
+	 * other writes the upload's file Resource. Web then files whichever it is, as for a link.
+	 */
+	private async persistenceTarget(
+		target: ResourceProcessingTarget,
+		step: WorkflowStep,
+		kind: ResourceKind,
+	): Promise<ResourcePersistenceTarget> {
+		switch (target.kind) {
+			case 'draft':
+				return { kind: 'draft' };
+			case 'reacquire':
+				return {
+					kind: 'existing',
+					resourceId: target.resourceId,
+					fence: await step.do('claim-acquisition-fence-v1', STORAGE_STEP, async () =>
+						withCoreDb(this.env, (db) => claimAcquisitionFence(db, target.resourceId)),
+					),
+					...(target.force ? { force: true } : {}),
+					...(target.rederive ? { rederive: true } : {}),
+				};
+			case 'storedBlob':
+				return kind === 'paper' ? { kind: 'draft', uploadId: target.objectId } : { kind: 'upload', objectId: target.objectId };
+		}
+	}
+
+	/**
+	 * What follows a published Resource. Its card and entities are derived from what was written, and each follow-up waits
+	 * only for the derivations it reads. Every one runs to completion even when another fails: the Resource is published,
+	 * so a lost follow-up is logged rather than failing the import that already landed.
+	 */
+	private async followUp(step: WorkflowStep, instanceId: string, hosted: PublishedSource, persistence: Persistence) {
+		const { id: resourceId, subjectResourceId, textHash, carriers, imports } = persistence;
+		const written = persistence.outcome === 'written';
+		const derivations = persistence.derivations.map((derivation) => ({
+			derivation,
+			done: deriveResource(
+				this.env,
+				step,
+				resourceId,
+				textHash,
+				{ ...hosted, description: hosted.summary, byline: hosted.creators.map(creatorName) },
 				derivation,
-				done: deriveResource(
-					this.env,
-					step,
-					resourceId,
-					textHash,
-					{ ...hosted, description: hosted.summary, byline: hosted.creators.map(creatorName) },
-					derivation,
-					instanceId,
-				),
-			}));
-		const summaries = Promise.all(derivations.flatMap(({ derivation, done }) => (derivation.kind === 'summary' ? [done] : [])));
-		const subjectUrl = resource.subjectUrl;
-		// Crossref enrichment runs beside the handoffs; the import settles only after it, since the Workflow returns last.
-		const references =
-			persistence.kind === 'paper' && outcome === 'written' && hosted.references?.some(({ doi, arxivId }) => !doi && !arxivId)
-				? stageResourceReferences(this.env, step, resourceId).catch((error: unknown) => {
-						console.error({ tag: 'WORKFLOW', msg: 'Reference enrichment failed', resource_id: resourceId, error: errorMessage(error) });
-					})
-				: undefined;
-		// A paper's card shows its first page; one that already has an image keeps it.
-		const paperPage =
-			persistence.kind === 'paper' && outcome === 'written'
-				? step
-						.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
-							await stagePaperPage(this.env, resourceId, { replace: false });
-						})
-						.catch((error: unknown) => {
-							console.error({ tag: 'WORKFLOW', msg: 'Paper page failed', resource_id: resourceId, error: errorMessage(error) });
-						})
-				: undefined;
-		// Attaching a subject rewrote its carrier's search document, and a replaced upload file's goes, so those sync too.
-		const searchSyncIds = [resourceId, ...carriers];
-		// Every handoff runs to completion even when an independent one fails.
-		const followups = await Promise.allSettled([
-			// Web files each user import that asked for this Resource where its user asked.
-			imports.length
-				? step.do('save-imported-resources-v1', STORAGE_STEP, async () => {
+				instanceId,
+			),
+		}));
+		const summary = (lang?: string) =>
+			Promise.all(
+				derivations.flatMap(({ derivation, done }) => (derivation.kind === 'summary' && (!lang || derivation.lang === lang) ? [done] : [])),
+			);
+		const subjectUrl = hosted.subjectUrl;
+		const followUps: Array<{ name: string; when: boolean; run: () => Promise<unknown> }> = [
+			{
+				// Web files each user import that asked for this Resource where its user asked.
+				name: 'save-imports',
+				when: imports.length > 0,
+				run: () =>
+					step.do('save-imported-resources-v1', STORAGE_STEP, async () => {
 						await this.env.APP.saveImportedResources(imports);
-					})
-				: undefined,
-			// Search documents lead with the summaries.
-			searchSyncIds.length
-				? summaries.then(() =>
-						step.do('enqueue-resolved-ai-search-sync-v3', STORAGE_STEP, async () => {
-							await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch(searchSyncIds.map((id) => ({ body: { resourceId: id } })));
-						}),
-					)
-				: undefined,
+					}),
+			},
+			{
+				// Search documents lead with the summaries. Attaching a subject rewrote its carrier's search document, and a
+				// replaced upload file's goes, so those sync too.
+				name: 'search-sync',
+				when: true,
+				run: async () => {
+					await summary();
+					await step.do('enqueue-resolved-ai-search-sync-v3', STORAGE_STEP, async () => {
+						await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch([resourceId, ...carriers].map((id) => ({ body: { resourceId: id } })));
+					});
+				},
+			},
 			// Content translates here where it does automatically, or to renew one a reader has; readers request the rest.
 			// Each waits for its language's card, whose title and summary it reads for the names to keep.
-			...CONTENT_TRANSLATION_LANGS.map(async (lang) => {
-				await derivations.find(({ derivation }) => derivation.kind === 'summary' && derivation.lang === lang)?.done;
-				return step.do(`start-resource-translation-${lang.toLowerCase()}-v1`, STORAGE_STEP, () =>
-					withCoreDb(this.env, async (db) => {
-						const candidate = await loadTranslationCandidate(db, resourceId, lang);
-						return candidate?.automatic || candidate?.translated ? admitTranslation(db, resourceId, candidate.textHash, lang) : false;
-					}),
-				);
-			}),
-			subjectUrl && outcome === 'written' && subjectResourceId === null
-				? step.do('request-subject-v1', STORAGE_STEP, async () => {
+			...CONTENT_TRANSLATION_LANGS.map((lang) => ({
+				name: `translation-${lang}`,
+				when: true,
+				run: async () => {
+					await summary(lang);
+					await step.do(`start-resource-translation-${lang.toLowerCase()}-v1`, STORAGE_STEP, () =>
+						withCoreDb(this.env, async (db) => {
+							const candidate = await loadTranslationCandidate(db, resourceId, lang);
+							return candidate?.automatic || candidate?.translated ? admitTranslation(db, resourceId, candidate.textHash, lang) : false;
+						}),
+					);
+				},
+			})),
+			{
+				name: 'subject',
+				when: !!subjectUrl && written && subjectResourceId === null,
+				run: () =>
+					step.do('request-subject-v1', STORAGE_STEP, async () => {
 						const leads = await withCoreDb(this.env, (db) =>
 							admitRequests(db, [
 								{
@@ -305,24 +335,37 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 									parentTextHash: textHash,
 									target: {
 										kind: 'draft',
-										url: subjectUrl,
+										url: subjectUrl!,
 										// Carrier-resolved hints only; the subject page still wins when it states its own date.
-										...(resource.publishedDate ? { sourceHints: { publishedDate: resource.publishedDate } } : {}),
+										...(hosted.publishedDate ? { sourceHints: { publishedDate: hosted.publishedDate } } : {}),
 									},
 								},
 							]),
 						);
 						return leads.map(({ workflowId }) => workflowId);
-					})
-				: undefined,
-		]);
-		await Promise.all(derivations.map(({ done }) => done));
-		await Promise.all([references, paperPage]);
-		// The Resource is published, so a lost handoff is logged rather than failing the import that already landed.
-		const failures = followups.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []));
-		if (failures.length) console.error({ tag: 'WORKFLOW', msg: 'Follow-up dispatch failed', resource_id: resourceId, errors: failures });
-
-		console.info({ tag: 'WORKFLOW', msg: 'Completed', resource_id: resourceId, target_kind: target.kind });
-		return { outcome: 'ready', resourceId, textHash };
+					}),
+			},
+			{
+				// Crossref fills in the citations that name no work.
+				name: 'references',
+				when: persistence.kind === 'paper' && written && !!hosted.references?.some(({ doi, arxivId }) => !doi && !arxivId),
+				run: () => stageResourceReferences(this.env, step, resourceId),
+			},
+			{
+				// A paper's card shows its first page; one that already has an image keeps it.
+				name: 'paper-page',
+				when: persistence.kind === 'paper' && written,
+				run: () =>
+					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
+						await stagePaperPage(this.env, resourceId, { replace: false });
+					}),
+			},
+		];
+		const due = followUps.filter(({ when }) => when);
+		const results = await Promise.allSettled([...due.map(({ run }) => run()), ...derivations.map(({ done }) => done)]);
+		const failures = results.flatMap((result, index) =>
+			result.status === 'rejected' ? [{ followUp: due[index]?.name ?? 'derivation', error: errorMessage(result.reason) }] : [],
+		);
+		if (failures.length) console.error({ tag: 'WORKFLOW', msg: 'Follow-up failed', resource_id: resourceId, failures });
 	}
 }

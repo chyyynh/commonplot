@@ -10,7 +10,7 @@ import { linkedResourceUrls, resourceLinks } from '../contracts/resource-links';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey } from '../contracts/storage-keys';
 import { lockKeys } from './db';
-import { type Derivation, requireDerivations, requiredTranslations } from './derivations';
+import { type Derivation, heldDerivations, requireDerivations, requiredTranslations } from './derivations';
 import { kindWhere, READABLE_ORIGINAL_SQL } from './kind-sql';
 import { fulfillRequests } from './requests';
 
@@ -318,6 +318,9 @@ export async function persistResolvedResource(
 	blobExists: (contentHash: string) => Promise<boolean>,
 ) {
 	return db.transaction(async (tx) => {
+		// A retried step whose commit already landed answers what that commit did, instead of writing again.
+		const replayed = await committedPersistence(tx, target, requestId, runId);
+		if (replayed) return replayed;
 		const claim = await claimRow(tx, resource, target, blobExists);
 		// A newer attempt that already committed did what these requests asked.
 		if (claim.settled) return { ...claim.settled, derivations: [], ...(await fulfillRequests(tx, requestId, claim.resourceId)) };
@@ -345,17 +348,55 @@ export async function persistResolvedResource(
 			fulfilled.carriers.push(...rows.map(({ id }) => id));
 		}
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
-		const derivations = required
-			? await requireDerivations(
-					tx,
-					claim.resourceId,
-					runId,
-					[...required, ...(await requiredTranslations(tx, claim.resourceId))],
-					target.kind === 'existing' && !!target.rederive,
-				)
-			: [];
-		return { ...committed(await lockResource(tx, claim.resourceId), claim.outcome), derivations, ...fulfilled };
+		if (required)
+			await requireDerivations(
+				tx,
+				claim.resourceId,
+				runId,
+				[...required, ...(await requiredTranslations(tx, claim.resourceId))],
+				target.kind === 'existing' && !!target.rederive,
+			);
+		return {
+			...committed(await lockResource(tx, claim.resourceId), claim.outcome),
+			derivations: await heldDerivations(tx, claim.resourceId, runId),
+			...fulfilled,
+		};
 	});
+}
+
+/**
+ * What run `runId`'s persistence committed, read back for a step retried after its commit landed; null when it has not
+ * committed. The run's lead request is settled only by that commit, and every row the commit wrote carries its
+ * transaction's time, which is how the Resource it wrote and the requests it settled are told from older ones.
+ */
+async function committedPersistence(tx: NodePgDatabase, target: ResourcePersistenceTarget, requestId: string, runId: string) {
+	const { rows } = await tx.execute<{ resourceId: string; written: boolean }>(sql`
+		SELECT lead.resource_id::text AS "resourceId", resource.updated_at = lead.updated_at AS written
+		FROM resource_requests lead JOIN resources resource ON resource.id = lead.resource_id
+		WHERE lead.id = ${requestId}::uuid AND lead.status <> 'pending' AND lead.workflow_id = ${runId}
+	`);
+	const lead = rows[0];
+	if (!lead) return null;
+	const stored = await lockResource(tx, lead.resourceId);
+	const outcome: PersistOutcome =
+		target.kind === 'existing' && stored.committedSeq > target.fence ? 'superseded' : lead.written ? 'written' : 'kept';
+	const settled = await tx.execute<{ id: string; requester: string; status: string; parentResourceId: string | null }>(sql`
+		SELECT settled.id::text, settled.requester, settled.status, settled.parent_resource_id::text AS "parentResourceId"
+		FROM resource_requests lead
+		JOIN resource_requests settled ON settled.target_key = lead.target_key AND settled.updated_at = lead.updated_at
+		WHERE lead.id = ${requestId}::uuid AND settled.status = 'fulfilled'
+	`);
+	console.info({ tag: 'PERSIST', msg: 'Replayed a committed write', resource_id: stored.id, run_id: runId, outcome });
+	return {
+		...committed(stored, outcome),
+		derivations: await heldDerivations(tx, stored.id, runId),
+		carriers: [
+			...settled.rows.flatMap(({ requester, parentResourceId }) => (requester === 'subject' && parentResourceId ? [parentResourceId] : [])),
+			// The file Resource an identified upload replaced is gone; its search document goes with this sync.
+			...(target.kind === 'draft' && target.uploadId ? [target.uploadId] : []),
+		],
+		imports: settled.rows.flatMap(({ id, requester }) => (requester === 'user' ? [id] : [])),
+	};
 }
 
 type RowClaim = Readonly<{
@@ -363,7 +404,7 @@ type RowClaim = Readonly<{
 	root: StoredResource | null;
 	outcome: PersistOutcome;
 	subjectCandidates: Awaited<ReturnType<typeof findResourceCandidates>>[number];
-	/** Set when a newer or identical attempt already committed, so nothing is written. */
+	/** Set when a newer attempt already committed, so nothing is written. */
 	settled?: ReturnType<typeof committed>;
 }>;
 
@@ -419,9 +460,6 @@ async function claimRow(
 		});
 		return { resourceId, root, outcome: 'superseded', subjectCandidates, settled: committed(root, 'superseded') };
 	}
-	// A retried step whose commit already landed replays it instead of writing again.
-	if (root && fence !== null && root.committedSeq === fence)
-		return { resourceId, root, outcome: 'written', subjectCandidates, settled: committed(root, 'written') };
 	// An uploaded copy of a paper also replaces a stored original it far outgrows, such as an abstract.
 	const outcome: PersistOutcome =
 		target.kind === 'upload' ||

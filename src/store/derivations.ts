@@ -48,7 +48,6 @@ const RUN_CHECK_AFTER = sql`interval '10 minutes'`;
  * text, and any other is dropped. That run holds the card and entities it derives itself; a translation waits for
  * whoever claims it first. One done for the same text stays done, and so does a translation of it already on its way,
  * unless `rederive` asks for all of them again; their text stays readable until the new one replaces it.
- * Returns those the acquisition now holds or that wait.
  */
 export async function requireDerivations(
 	tx: NodePgDatabase,
@@ -64,8 +63,8 @@ export async function requireDerivations(
 		WHERE resource_id = ${resourceId}::uuid
 		  AND (kind, lang) NOT IN (SELECT * FROM unnest(${sql.param(kinds)}::text[], ${sql.param(langs)}::text[]))
 	`);
-	if (!required.length) return [];
-	const { rows } = await tx.execute<Derivation>(sql`
+	if (!required.length) return;
+	await tx.execute(sql`
 		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, run_id, retry_at, error, updated_at)
 		SELECT resource.id, required.kind, required.lang, resource.text_hash, 'pending', 0,
 		       CASE WHEN required.kind = 'translation' THEN NULL ELSE ${runId} END,
@@ -80,7 +79,14 @@ export async function requireDerivations(
 		   OR current.input_hash <> EXCLUDED.input_hash
 		   OR current.status = 'failed'
 		   OR (current.status = 'pending' AND (current.kind <> 'translation' OR current.run_id IS NULL))
-		RETURNING kind, lang
+	`);
+}
+
+/** The derivations run `runId` holds and has yet to settle: the card and entities its acquisition derives itself. */
+export async function heldDerivations(tx: NodePgDatabase, resourceId: string, runId: string) {
+	const { rows } = await tx.execute<Exclude<Derivation, { kind: 'translation' }>>(sql`
+		SELECT kind, lang FROM resource_derivations
+		WHERE resource_id = ${resourceId}::uuid AND run_id = ${runId} AND status = 'pending' AND kind <> 'translation'
 	`);
 	return rows;
 }
