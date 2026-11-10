@@ -25,10 +25,6 @@ export function externalMediaUrl(rawUrl: string | null | undefined, baseUrl?: st
 	return url;
 }
 
-export function normalizedExternalMediaUrl(rawUrl: string | null | undefined, baseUrl?: string): string | null {
-	return externalMediaUrl(rawUrl, baseUrl)?.toString() ?? null;
-}
-
 function positiveInteger(value: string | null): number | null {
 	if (!value || !/^\d+$/.test(value)) return null;
 	const parsed = Number(value);

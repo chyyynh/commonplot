@@ -32,10 +32,21 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		console.info({ tag: 'CORE', msg: 'Scheduled', cron: event.cron });
 
 		// Each monitor keeps its own next check, so one cron serves every kind.
+		const jobs = { runMonitors, sweepDerivations, reconcileRequests, matchEntities };
 		this.ctx.waitUntil(
-			withCoreDb(this.env, (db) =>
-				Promise.allSettled([runMonitors(this.env, db), sweepDerivations(db), reconcileRequests(db), matchEntities(this.env, db)]),
-			),
+			withCoreDb(this.env, async (db) => {
+				const names = Object.keys(jobs) as Array<keyof typeof jobs>;
+				const results = await Promise.allSettled([
+					runMonitors(this.env, db),
+					sweepDerivations(db),
+					reconcileRequests(db),
+					matchEntities(this.env, db),
+				]);
+				for (const [index, result] of results.entries()) {
+					if (result.status === 'rejected')
+						console.error({ tag: 'CORE', msg: 'Scheduled job failed', job: names[index], error: String(result.reason) });
+				}
+			}),
 		);
 	}
 

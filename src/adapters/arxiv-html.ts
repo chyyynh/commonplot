@@ -66,7 +66,9 @@ function bibliography(document: Dom) {
 		const id = item.getAttribute('id');
 		if (!id) return [];
 		const tag = cleanText(item.querySelector('.ltx_tag_bibitem')?.textContent);
-		const label = tag.replace(/^[[(](.*)[\])]$/u, '$1') || null;
+		// The column holds 64 characters; a longer tag is not a citation label.
+		const bare = tag.replace(/^[[(](.*)[\])]$/u, '$1');
+		const label = bare && bare.length <= 64 ? bare : null;
 		// The entry itself; LaTeXML appends "External Links:" and back-links to the citing sections ("Cited by: §1").
 		const blocks = [...item.querySelectorAll('.ltx_bibblock')].filter(
 			(block) => !block.classList.contains('ltx_bib_cited') && !block.querySelector('.ltx_bib_links'),
