@@ -72,12 +72,12 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	/**
 	 * Records a user's import as a request named by the handle's UUID and starts its acquisition; dispatching it again
 	 * records nothing new. Web dispatches only committed uploads, and the Workflow rechecks ownership and the latest
-	 * attempt before provider execution. Web reads the import's progress from the request and saves its Resource.
+	 * attempt before provider execution. Web keeps the import itself, reads its progress from the request and files its Resource.
 	 */
 	async dispatchResourceImport(input: z.input<typeof ResourceImportDispatchSchema>): Promise<void> {
-		const { workflowId, userId, notebookId, label, payload } = ResourceImportDispatchSchema.parse(input);
+		const { workflowId, userId, payload } = ResourceImportDispatchSchema.parse(input);
 		const id = workflowId.slice(IMPORT_WORKFLOW_PREFIX.length);
-		await withCoreDb(this.env, (db) => admitRequests(db, [{ requester: 'user', id, userId, notebookId, label, target: payload }]));
+		await withCoreDb(this.env, (db) => admitRequests(db, [{ requester: 'user', id, userId, target: payload }]));
 	}
 
 	/** What Web's ready imports show for their cards and content translations, by Resource. */

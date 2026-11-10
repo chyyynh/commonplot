@@ -7,13 +7,13 @@ import { READABLE_ORIGINAL_SQL } from './kind-sql';
 
 /**
  * Who asked for a Resource. A monitor and a subject carrier ask once per URL; a user's import names its own request
- * id, which is the UUID in Web's handle for it, and records who asked, where Web files it, and what the inbox shows.
- * Web saves the Resource and reads the import's progress from this row.
+ * id, which is the UUID in Web's handle for it, and records who asked. Where it is filed and what the inbox shows are
+ * Web's own record of the import, which reads its progress from this row.
  */
 type Requester =
 	| Readonly<{ requester: 'monitor'; monitorId: string }>
 	| Readonly<{ requester: 'subject'; parentResourceId: string; parentTextHash: string }>
-	| Readonly<{ requester: 'user'; id: string; userId: string; notebookId: string | null; label: string }>
+	| Readonly<{ requester: 'user'; id: string; userId: string }>
 	| Readonly<{ requester: 'resync' }>;
 
 export type ResourceRequest = Requester & Readonly<{ target: RequestTarget }>;
@@ -74,8 +74,6 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 		parentTextHash: request.requester === 'subject' ? request.parentTextHash : null,
 		resourceId: target.kind === 'reacquire' ? target.resourceId : null,
 		userId: request.requester === 'user' ? request.userId : null,
-		notebookId: request.requester === 'user' ? request.notebookId : null,
-		label: request.requester === 'user' ? request.label : null,
 	};
 	// A monitor and a carrier ask for a URL once: asking again revives only a failed or settled request. Web redispatching
 	// an import finds the request it already recorded.
@@ -83,11 +81,11 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 	const { rows } = await tx.execute<RequestRow>(sql`
 		INSERT INTO resource_requests
 			(id, target_key, url, stored_object_id, hints, requester, monitor_id, parent_resource_id, parent_text_hash, resource_id,
-			 user_id, notebook_id, label)
+			 user_id)
 		VALUES (
 			COALESCE(${columns.id}::uuid, gen_random_uuid()), ${request.key}, ${columns.url}, ${objectId}::uuid, ${columns.hints}::jsonb,
 			${request.requester}, ${columns.monitorId}::uuid, ${columns.parentResourceId}::uuid, ${columns.parentTextHash},
-			${columns.resourceId}::uuid, ${columns.userId}, ${columns.notebookId}::uuid, ${columns.label}
+			${columns.resourceId}::uuid, ${columns.userId}
 		)
 		${
 			request.requester === 'monitor'

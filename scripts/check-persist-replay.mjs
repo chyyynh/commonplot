@@ -79,9 +79,7 @@ const check = (name, ok, detail) => {
 
 // 1. A new draft, then the same step again.
 const importA = crypto.randomUUID();
-const [leadA] = await recordRequests(db, [
-	{ requester: 'user', id: importA, userId: users[0], notebookId: null, label: 'a', target: { kind: 'draft', url } },
-]);
+const [leadA] = await recordRequests(db, [{ requester: 'user', id: importA, userId: users[0], target: { kind: 'draft', url } }]);
 const first = await persistResolvedResource(db, hosted('hello world, the first text'), { kind: 'draft' }, leadA.id, leadA.workflowId, blob);
 const again = await persistResolvedResource(db, hosted('hello world, the first text'), { kind: 'draft' }, leadA.id, leadA.workflowId, blob);
 check('draft: first run writes', first.outcome === 'written' && first.imports[0] === importA && first.derivations.length > 0, view(first));
@@ -89,9 +87,7 @@ check('draft: replay answers the same', same(first, again), { first: view(first)
 
 // 2. Another user's import of the same URL keeps the original; its replay names only that import.
 const importB = crypto.randomUUID();
-const [leadB] = await recordRequests(db, [
-	{ requester: 'user', id: importB, userId: users[1], notebookId: null, label: 'b', target: { kind: 'draft', url } },
-]);
+const [leadB] = await recordRequests(db, [{ requester: 'user', id: importB, userId: users[1], target: { kind: 'draft', url } }]);
 const kept = await persistResolvedResource(db, hosted('hello world, the first text'), { kind: 'draft' }, leadB.id, leadB.workflowId, blob);
 const keptAgain = await persistResolvedResource(
 	db,
