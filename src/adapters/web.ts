@@ -8,7 +8,7 @@ import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
 import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { captionedFigure, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
+import { captionedFigure, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -28,7 +28,7 @@ const FOOTNOTE_ID = /^fn:(.+)$/;
 // ("Site: Headline", "Headline − example.org"). A page h1 that is most of that
 // title is the headline itself, and a trailing segment naming the host is the site.
 function articleTitle(extracted: string, h1: string, url: string): string {
-	const title = cleanText(extracted);
+	const title = cleanText(decodeCharacterReferences(extracted));
 	const heading = cleanText(h1);
 	if (heading && title !== heading && title.includes(heading) && heading.length >= title.length * 0.6) return heading;
 	const host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();

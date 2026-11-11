@@ -102,6 +102,34 @@ export function cleanText(value: string | null | undefined): string {
 	return (value ?? '').replace(/\s+/gu, ' ').trim();
 }
 
+const NAMED_CHARACTERS: Record<string, string> = {
+	amp: '&',
+	lt: '<',
+	gt: '>',
+	quot: '"',
+	apos: "'",
+	nbsp: ' ',
+	ndash: '–',
+	mdash: '—',
+	lsquo: '‘',
+	rsquo: '’',
+	ldquo: '“',
+	rdquo: '”',
+	hellip: '…',
+};
+
+/**
+ * Text with its HTML character references read: a headline taken from a page's metadata keeps them (`India&#8217;s`),
+ * since nothing parsed it as HTML. A reference this does not know stays as written.
+ */
+export function decodeCharacterReferences(text: string): string {
+	return text.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/giu, (reference, code: string) => {
+		if (!code.startsWith('#')) return NAMED_CHARACTERS[code.toLowerCase()] ?? reference;
+		const point = code[1]?.toLowerCase() === 'x' ? Number.parseInt(code.slice(2), 16) : Number.parseInt(code.slice(1), 10);
+		return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : reference;
+	});
+}
+
 /** Markdown as a body's tree: no raw HTML and no source positions. */
 export function parseMarkdown(markdown: string): Root {
 	const tree = fromMarkdown(markdown, {
