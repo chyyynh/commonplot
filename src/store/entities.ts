@@ -133,10 +133,9 @@ export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerI
 		const { rows } = await tx.execute(sql`SELECT id FROM entities WHERE id IN (${loser}, ${winner}) ORDER BY id FOR UPDATE`);
 		if (rows.length < 2) return false;
 		await tx.execute(sql`
-			INSERT INTO resource_entities AS link (resource_id, entity_id, weight, subject)
-			SELECT resource_id, ${winner}, weight, subject FROM resource_entities WHERE entity_id = ${loser}
-			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
-				weight = GREATEST(link.weight, EXCLUDED.weight), subject = link.subject OR EXCLUDED.subject
+			INSERT INTO resource_entities AS link (resource_id, entity_id, subject)
+			SELECT resource_id, ${winner}, subject FROM resource_entities WHERE entity_id = ${loser}
+			ON CONFLICT (resource_id, entity_id) DO UPDATE SET subject = link.subject OR EXCLUDED.subject
 		`);
 		await tx.execute(sql`UPDATE entity_keys SET entity_id = ${winner} WHERE entity_id = ${loser}`);
 		await tx.execute(sql`
@@ -180,9 +179,8 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 			ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
 			RETURNING id, key
 		), linked AS (
-			-- The weight column is written until it is dropped.
-			INSERT INTO resource_entities (resource_id, entity_id, weight, subject)
-			SELECT DISTINCT ON (stored.id) ${resourceId}::uuid, stored.id, incoming.subject::int, incoming.subject
+			INSERT INTO resource_entities (resource_id, entity_id, subject)
+			SELECT DISTINCT ON (stored.id) ${resourceId}::uuid, stored.id, incoming.subject
 			FROM incoming JOIN stored USING (key)
 			ORDER BY stored.id, incoming.subject DESC
 		)
