@@ -12,6 +12,8 @@ const JevResultSchema = z.object({
 	result: z.object({
 		answers: z.record(z.string(), LinkAnswerSchema),
 		usage: z.object({ input_tokens: z.number() }),
+		/** The version that answered: thresholds are tuned against one. */
+		model: z.string().optional(),
 	}),
 });
 export type JevQuestion =

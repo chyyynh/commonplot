@@ -32,10 +32,11 @@ const LEAD_LENGTH = 400;
 const MAX_CANDIDATES = 10;
 /** Questions per Jev call; one of them asks what the text is about. */
 const MAX_LINK_QUESTIONS = 63;
-const MAX_SUBJECT_OPTIONS = 10;
 const MAX_ENTITIES = 16;
-/** Below this weight, the site or an author of the text is only its byline, not something it is about. */
-const CREDITED_MIN_WEIGHT = 0.1;
+/** Names asked whether the text is mainly about them: as many as the entities kept. */
+const MAX_SUBJECT_QUESTIONS = MAX_ENTITIES;
+/** Jev is this sure the text is mainly about a name before it is a subject; TypeSafe's starting point for a yes. */
+const SUBJECT_CONFIDENCE = 0.7;
 /** GLiNER is this sure a name is of its type before Jev is asked about a name no stored entity has. */
 const NAMED_CONFIDENCE = 0.8;
 /** A name becomes a new entity only when Jev is this sure it is a proper name; later texts link to it. */
@@ -75,6 +76,7 @@ type Span = {
 	/** Written as an @handle somewhere in the text. */
 	handle: boolean;
 	entity?: { name: string; type: EntityType; key?: string };
+	/** How sure Jev is that the text is mainly about this name. */
 	subject: number;
 };
 
@@ -250,8 +252,9 @@ function linkQuestion(span: Span): JevQuestion | null {
 }
 
 /**
- * One Jev call settles each name, leading and most repeated names first, and weighs which of them the
- * text is mainly about. Sets each settled span's entity and subject weight; returns the questions asked.
+ * One Jev call settles each name, leading and most repeated names first, and asks of each whether the text is mainly
+ * about it: one question a name, so a text may have several subjects or none. Sets each settled span's entity and how
+ * sure Jev is that it is a subject; returns the questions asked.
  */
 async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, processingId: string) {
 	const ranked = [...spans].sort((a, b) => Number(b.lead) - Number(a.lead) || b.count - a.count || b.confidence - a.confidence);
@@ -266,19 +269,15 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 		questions[id] = question;
 		asked.push({ id, span });
 	}
-	const options = ranked
+	const subjects = ranked
 		.filter((span) => span.entity || span.candidates.length || span.confidence >= NAMED_CONFIDENCE)
-		.slice(0, MAX_SUBJECT_OPTIONS);
-	if (options.length)
-		questions.subject = {
-			type: 'choice',
-			instructions: 'Which one of these is the text mainly about?',
-			criteria: {
-				...Object.fromEntries(options.map((span, index) => [`s${index}`, `"${span.text}"`])),
-				none: 'None of these; the text is mainly about something else',
-			},
+		.slice(0, MAX_SUBJECT_QUESTIONS);
+	for (const [index, span] of subjects.entries())
+		questions[`s${index}`] = {
+			type: 'noul',
+			instructions: `Is "${span.text}" what this text is mainly about, rather than something it only mentions?`,
 		};
-	if (!Object.keys(questions).length) return { questions: 0, tokens: 0 };
+	if (!Object.keys(questions).length) return { questions: 0, tokens: 0, model: undefined };
 
 	const result = await askJev(env, { feature: 'resource-entities', processing_id: processingId }, text, questions);
 	for (const { id, span } of asked) {
@@ -291,37 +290,41 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 				span.entity = { name: picked.name, type: picked.type, key: picked.key };
 		} else if (answer && 'noul' in answer && answer.noul >= NEW_ENTITY_CONFIDENCE) span.entity = { name: span.text, type: span.type };
 	}
-	const subject = result.answers.subject;
-	if (subject && 'probabilities' in subject) options.forEach((span, index) => (span.subject = subject.probabilities[`s${index}`] ?? 0));
-	return { questions: Object.keys(questions).length, tokens: result.usage.input_tokens };
+	for (const [index, span] of subjects.entries()) {
+		const answer = result.answers[`s${index}`];
+		if (answer && 'noul' in answer) span.subject = answer.noul;
+	}
+	return { questions: Object.keys(questions).length, tokens: result.usage.input_tokens, model: result.model };
 }
 
 /**
- * Settled names that are one entity add up their subject weight; the most central entities are kept. The site and
- * the authors (`credited`) are kept only when the text is about them, as a company's blog is about its own models.
+ * Settled names that are one entity are one entity, a subject when the text is mainly about any of its names; subjects
+ * and then the most named are kept. The site and the authors (`credited`) are kept only as subjects, as a company's
+ * blog is about its own models.
  */
-function weighEntities(spans: Iterable<Span>, credited: readonly string[]): ResourceEntity[] {
-	const entities = new Map<string, { name: string; type: EntityType; weight: number; key?: string; names: string[] }>();
+function collectEntities(spans: Iterable<Span>, credited: readonly string[]): ResourceEntity[] {
+	const entities = new Map<string, { name: string; type: EntityType; subject: boolean; key?: string; names: string[]; count: number }>();
 	for (const span of spans) {
 		if (!span.entity) continue;
 		const key = span.entity.key ?? entityKey(span.entity.name);
-		const entity = entities.get(key) ?? { ...span.entity, weight: 0, names: [] };
-		entity.weight = Math.min(1, entity.weight + span.subject);
+		const entity = entities.get(key) ?? { ...span.entity, subject: false, names: [], count: 0 };
+		entity.subject ||= span.subject >= SUBJECT_CONFIDENCE;
+		entity.count += span.count;
 		entity.names.push(span.text);
 		entities.set(key, entity);
 	}
 	const creditedKeys = new Set(credited.map(entityKey));
 	return [...entities.values()]
-		.filter((entity) => entity.weight >= CREDITED_MIN_WEIGHT || !creditedKeys.has(entityKey(entity.name)))
-		.map((entity) => ({ ...entity, weight: Math.round(entity.weight * 1000) / 1000 }))
-		.sort((a, b) => b.weight - a.weight)
-		.slice(0, MAX_ENTITIES);
+		.filter((entity) => entity.subject || !creditedKeys.has(entityKey(entity.name)))
+		.sort((a, b) => Number(b.subject) - Number(a.subject) || b.count - a.count)
+		.slice(0, MAX_ENTITIES)
+		.map(({ count: _, ...entity }) => entity);
 }
 
 /**
  * Relates corpus originals through the named things they share. GLiNER finds the names, stored entities
  * written with the same or a similar name are the candidates, and one Jev call picks the candidate each name is,
- * tells a new name from a generic term, and weighs what the text is mainly about.
+ * tells a new name from a generic term, and says which names the text is mainly about.
  */
 export async function extractResourceEntities(
 	resource: Pick<DerivationSource, 'title' | 'content' | 'source' | 'byline'>,
@@ -336,7 +339,7 @@ export async function extractResourceEntities(
 	const spans = collectSpans(chunks.map(({ found }) => found));
 	await attachCandidates(spans, text, env);
 	const link = await settleSpans(spans.values(), text, env, processingId);
-	const entities = weighEntities(spans.values(), [resource.source, ...resource.byline]);
+	const entities = collectEntities(spans.values(), [resource.source, ...resource.byline]);
 	console.info({
 		tag: 'AI',
 		event: 'entities_completed',
@@ -346,7 +349,9 @@ export async function extractResourceEntities(
 		questions: link.questions,
 		ner_tokens: chunks.reduce((sum, { tokens }) => sum + tokens, 0),
 		link_tokens: link.tokens,
+		link_model: link.model,
 		entities: entities.length,
+		subjects: entities.filter(({ subject }) => subject).length,
 	});
 	return entities;
 }

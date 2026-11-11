@@ -43,11 +43,11 @@ export function entityKey(name: string): string {
 	return (specific ? bare : normalized).replace(/[\s\p{Pd}_.·・'’"]+/gu, '');
 }
 
-/** `weight`: how much the Resource is about the entity, from 0 (named in passing) to 1 (its sole subject). */
+/** `subject`: the Resource is mainly about the entity, rather than naming it in passing. */
 export type ResourceEntity = Readonly<{
 	name: string;
 	type: EntityType;
-	weight: number;
+	subject: boolean;
 	/** The stored entity's key when it is not its name's, as for an X account named by its @handle. */
 	key?: string;
 	/** The names the text wrote it with, which find it again in later texts. */

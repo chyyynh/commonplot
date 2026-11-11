@@ -43,7 +43,7 @@ export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number):
 		       CASE WHEN account.scheme IS NULL THEN ARRAY(
 		         SELECT r.title FROM resource_entities used JOIN resources r ON r.id = used.resource_id
 		         WHERE used.entity_id = claimed.id AND r.title IS NOT NULL
-		         ORDER BY used.weight DESC LIMIT 3
+		         ORDER BY used.subject DESC, r.published_date DESC NULLS LAST LIMIT 3
 		       ) ELSE array_remove(ARRAY(
 		         -- An untitled Resource, such as a post, shows its summary instead.
 		         SELECT COALESCE(r.title, (SELECT left(card.summary, 120) FROM resource_derivations card
@@ -123,7 +123,7 @@ export async function recordDistinct(db: NodePgDatabase, id: string, others: rea
 }
 
 /**
- * Merges `loserId` into `winnerId`: its links (keeping the higher weight), accounts, names and followers move to the
+ * Merges `loserId` into `winnerId`: its links (a subject of either stays one), accounts, names and followers move to the
  * winner, and it is deleted with what stayed on it. False when either is gone, merged by another sweep meanwhile.
  */
 export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerId: string) {
@@ -133,9 +133,10 @@ export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerI
 		const { rows } = await tx.execute(sql`SELECT id FROM entities WHERE id IN (${loser}, ${winner}) ORDER BY id FOR UPDATE`);
 		if (rows.length < 2) return false;
 		await tx.execute(sql`
-			INSERT INTO resource_entities AS link (resource_id, entity_id, weight)
-			SELECT resource_id, ${winner}, weight FROM resource_entities WHERE entity_id = ${loser}
-			ON CONFLICT (resource_id, entity_id) DO UPDATE SET weight = GREATEST(link.weight, EXCLUDED.weight)
+			INSERT INTO resource_entities AS link (resource_id, entity_id, weight, subject)
+			SELECT resource_id, ${winner}, weight, subject FROM resource_entities WHERE entity_id = ${loser}
+			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
+				weight = GREATEST(link.weight, EXCLUDED.weight), subject = link.subject OR EXCLUDED.subject
 		`);
 		await tx.execute(sql`UPDATE entity_keys SET entity_id = ${winner} WHERE entity_id = ${loser}`);
 		await tx.execute(sql`
@@ -172,17 +173,18 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 	await db.execute(sql`
 		WITH incoming AS (
 			SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
-			AS incoming(key text, name text, type text, weight real, names jsonb)
+			AS incoming(key text, name text, type text, subject boolean, names jsonb)
 		), stored AS (
 			INSERT INTO entities (key, name, type)
-			SELECT DISTINCT ON (key) key, name, type FROM incoming ORDER BY key, weight DESC
+			SELECT DISTINCT ON (key) key, name, type FROM incoming ORDER BY key, subject DESC
 			ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
 			RETURNING id, key
 		), linked AS (
-			INSERT INTO resource_entities (resource_id, entity_id, weight)
-			SELECT DISTINCT ON (stored.id) ${resourceId}::uuid, stored.id, incoming.weight
+			-- The weight column is written until it is dropped.
+			INSERT INTO resource_entities (resource_id, entity_id, weight, subject)
+			SELECT DISTINCT ON (stored.id) ${resourceId}::uuid, stored.id, incoming.subject::int, incoming.subject
 			FROM incoming JOIN stored USING (key)
-			ORDER BY stored.id, incoming.weight DESC
+			ORDER BY stored.id, incoming.subject DESC
 		)
 		INSERT INTO entity_names AS known (key, entity_id, name, uses)
 		SELECT DISTINCT ON (written.key, stored.id) written.key, stored.id, written.name, 1
@@ -252,7 +254,7 @@ export async function listEntityCandidates(
 		        FROM resource_entities top
 		        JOIN resources r ON r.id = top.resource_id
 		        WHERE top.entity_id = e.id
-		        ORDER BY top.weight DESC LIMIT 1) AS example
+		        ORDER BY top.subject DESC, r.published_date DESC NULLS LAST LIMIT 1) AS example
 		FROM found JOIN entities e ON e.id = found.entity_id
 		ORDER BY found.query, e.id, found.score DESC
 	`);
