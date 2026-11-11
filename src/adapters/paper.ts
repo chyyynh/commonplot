@@ -309,6 +309,21 @@ async function stageFullTextCheck(
 	return passed;
 }
 
+/** The PDF a stored paper keeps, read again when no better source answers; unreadable only means this source has nothing. */
+async function stageStoredPaperPdf(env: CoreEnv, step: WorkflowStep, input: { pdfHash: string; processingId: string }) {
+	try {
+		return await stagePdfDocument(env, step, {
+			url: null,
+			fileName: null,
+			inputContentHash: input.pdfHash,
+			sourceLabel: `Stored PDF ${input.pdfHash}`,
+		});
+	} catch (error) {
+		console.error({ tag: 'PAPER_CONTENT', event: 'stored_pdf_failed', processing_id: input.processingId, error: errorMessage(error) });
+		return null;
+	}
+}
+
 /**
  * A paper is its full text; null when no source holds one that passes its check. Without an OpenAlex record, the work its
  * PDF was identified as describes it. The paper lives at its canonical identifier URL, not at the source it was read from:
@@ -322,6 +337,8 @@ export async function stagePaper(
 		identifiers: readonly ResourceIdentifier[];
 		pdf?: ReadDocument;
 		readPage?: () => Promise<ReadDocument | null>;
+		/** The PDF the stored paper keeps, when this reacquires one. */
+		storedPdfHash?: string;
 		candidate?: WorkCandidate;
 		processingId: string;
 	},
@@ -341,14 +358,17 @@ export async function stagePaper(
 			? { text, source }
 			: null;
 	// A PDF in hand is the only source: an upload is that paper or stays a file. Otherwise, best first, arXiv's HTML, which its
-	// identifier makes that paper's own, a licensed PDF, then the paper's web page.
+	// identifier makes that paper's own, a licensed PDF, the PDF the stored paper keeps (a publisher may no longer serve what
+	// it once did, or what a reader uploaded), then the paper's web page.
 	const readFullText = async () => {
 		if (input.pdf) return checked(input.pdf, 'pdf');
 		const html = identity.arxivId ? await stageArxivFullText(step, identity.arxivId, processingId) : null;
 		if (html) return { text: html as FullText, source: 'arxiv_html' as const };
 		const contentPdfUrl = work?.contentPdfUrl;
 		const pdf = contentPdfUrl ? await stagePaperPdfContent(env, step, { contentPdfUrl, processingId }) : null;
-		return (await checked(pdf, 'openalex_pdf')) ?? checked((await input.readPage?.()) ?? null, 'page');
+		const stored = async () =>
+			input.storedPdfHash ? checked(await stageStoredPaperPdf(env, step, { pdfHash: input.storedPdfHash, processingId }), 'pdf') : null;
+		return (await checked(pdf, 'openalex_pdf')) ?? (await stored()) ?? checked((await input.readPage?.()) ?? null, 'page');
 	};
 	const fullText = await readFullText();
 	if (!fullText) return null;

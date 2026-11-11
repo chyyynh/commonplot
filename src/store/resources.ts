@@ -536,8 +536,8 @@ export async function claimAcquisitionFence(db: NodePgDatabase, resourceId: stri
 
 /** The external URL and identifiers a reacquisition starts from. */
 export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ url: string | null; identifiers: unknown }>(sql`
-		SELECT resource.url, COALESCE((
+	const { rows } = await db.execute<{ url: string | null; pdfHash: string | null; identifiers: unknown }>(sql`
+		SELECT resource.url, resource.pdf_hash AS "pdfHash", COALESCE((
 			SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
 				ORDER BY scheme, preferred DESC, value)
 			-- A Hacker News thread that discussed it is not how it is fetched.
@@ -548,7 +548,8 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	if (!rows[0]) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
 	const url = ResourceUrlSchema.safeParse(rows[0].url).data;
 	if (!url) throw new NonRetryableError(`Resource ${resourceId} has no valid external HTTP URL and cannot be reacquired`);
-	return { url, identifiers: ResourceIdentifiersSchema.parse(rows[0].identifiers) };
+	const { pdfHash } = rows[0];
+	return { url, identifiers: ResourceIdentifiersSchema.parse(rows[0].identifiers), ...(pdfHash ? { storedPdfHash: pdfHash } : {}) };
 }
 
 /** Where a paper's PDF is: stored by its bytes, or only linked. */

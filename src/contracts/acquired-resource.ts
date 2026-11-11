@@ -74,6 +74,8 @@ export type AcquisitionInput = Readonly<
 			kind: 'url';
 			url: string;
 			identifiers?: ResourceIdentifier[];
+			/** The PDF a stored paper already keeps, by its bytes: a reacquisition reads it before the paper's web page. */
+			storedPdfHash?: string;
 			sourceHints?: SourceHints;
 	  }
 	| { kind: 'storedPdf'; objectId: string; pdf: StoredPdf }

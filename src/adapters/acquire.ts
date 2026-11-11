@@ -64,7 +64,7 @@ async function readPaperPage(env: CoreEnv, step: WorkflowStep, url: string, proc
 async function stageUrlAcquisition(
 	env: CoreEnv,
 	step: WorkflowStep,
-	input: { processingId: string; url: string; identifiers?: ResourceIdentifier[]; redirects?: number },
+	input: { processingId: string; url: string; identifiers?: ResourceIdentifier[]; storedPdfHash?: string; redirects?: number },
 ): Promise<AcquiredResource> {
 	const detected = resolveResourceUrl(input.url);
 	if (!detected) throw new NonRetryableError('Resource URL must be HTTP(S) without credentials');
@@ -86,6 +86,7 @@ async function stageUrlAcquisition(
 		const paper = await stagePaper(env, step, {
 			identifiers: paperIdentifiers,
 			readPage: () => readPaperPage(env, step, detected.url, input.processingId),
+			...(input.storedPdfHash ? { storedPdfHash: input.storedPdfHash } : {}),
 			processingId: input.processingId,
 		});
 		if (!paper) throw new NonRetryableError(`No full text found for ${detected.url}`);
