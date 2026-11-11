@@ -358,17 +358,20 @@ export async function stagePaper(
 			? { text, source }
 			: null;
 	// A PDF in hand is the only source: an upload is that paper or stays a file. Otherwise, best first, arXiv's HTML, which its
-	// identifier makes that paper's own, a licensed PDF, the PDF the stored paper keeps (a publisher may no longer serve what
-	// it once did, or what a reader uploaded), then the paper's web page.
+	// identifier makes that paper's own, the PDF the stored paper keeps (what its PDF view shows, and a publisher may no longer
+	// serve it), a licensed PDF, then the paper's web page.
 	const readFullText = async () => {
 		if (input.pdf) return checked(input.pdf, 'pdf');
 		const html = identity.arxivId ? await stageArxivFullText(step, identity.arxivId, processingId) : null;
 		if (html) return { text: html as FullText, source: 'arxiv_html' as const };
+		const { storedPdfHash } = input;
+		const stored = storedPdfHash
+			? await checked(await stageStoredPaperPdf(env, step, { pdfHash: storedPdfHash, processingId }), 'pdf')
+			: null;
+		if (stored) return stored;
 		const contentPdfUrl = work?.contentPdfUrl;
 		const pdf = contentPdfUrl ? await stagePaperPdfContent(env, step, { contentPdfUrl, processingId }) : null;
-		const stored = async () =>
-			input.storedPdfHash ? checked(await stageStoredPaperPdf(env, step, { pdfHash: input.storedPdfHash, processingId }), 'pdf') : null;
-		return (await checked(pdf, 'openalex_pdf')) ?? (await stored()) ?? checked((await input.readPage?.()) ?? null, 'page');
+		return (await checked(pdf, 'openalex_pdf')) ?? checked((await input.readPage?.()) ?? null, 'page');
 	};
 	const fullText = await readFullText();
 	if (!fullText) return null;
