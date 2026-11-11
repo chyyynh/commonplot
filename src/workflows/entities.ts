@@ -47,6 +47,11 @@ const NAMED_CONFIDENCE = 0.8;
 const NEW_ENTITY_CONFIDENCE = 0.8;
 /** Jev picks a stored candidate only with at least this probability. */
 const CANDIDATE_CONFIDENCE = 0.5;
+/**
+ * A candidate named exactly as the text writes it needs only this much: entities named alike (a company, its product,
+ * its account) share Jev's answer among them, and "Anthropic" at 0.42 beside two of those is still Anthropic.
+ */
+const SAME_NAME_CONFIDENCE = 0.3;
 
 type NamedType = Exclude<EntityType, 'concept'>;
 
@@ -294,8 +299,9 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 		// A name unsure between stored candidates is neither: only one that is none of them may be new.
 		if (which && 'choice' in which && which.choice !== 'none') {
 			const picked = span.candidates[Number(which.choice.slice(1))];
-			if (picked && (which.probabilities[which.choice] ?? 0) >= CANDIDATE_CONFIDENCE)
-				span.entity = { name: picked.name, type: picked.type, key: picked.key };
+			const sure = which.probabilities[which.choice] ?? 0;
+			const needed = picked && entityKey(picked.name) === entityKey(span.text) ? SAME_NAME_CONFIDENCE : CANDIDATE_CONFIDENCE;
+			if (picked && sure >= needed) span.entity = { name: picked.name, type: picked.type, key: picked.key };
 		} else if (named && 'noul' in named && named.noul >= NEW_ENTITY_CONFIDENCE) span.entity = { name: span.text, type: span.type };
 	}
 	for (const [index, span] of subjects.entries()) {
