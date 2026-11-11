@@ -43,7 +43,7 @@ export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number):
 		       CASE WHEN account.scheme IS NULL THEN ARRAY(
 		         SELECT r.title FROM resource_entities used JOIN resources r ON r.id = used.resource_id
 		         WHERE used.entity_id = claimed.id AND r.title IS NOT NULL
-		         ORDER BY used.subject DESC, r.published_date DESC NULLS LAST LIMIT 3
+		         ORDER BY used.subject DESC LIMIT 3
 		       ) ELSE array_remove(ARRAY(
 		         -- An untitled Resource, such as a post, shows its summary instead.
 		         SELECT COALESCE(r.title, (SELECT left(card.summary, 120) FROM resource_derivations card
@@ -251,10 +251,9 @@ export async function listEntityCandidates(
 		       (SELECT left(COALESCE(r.title, (SELECT card.summary FROM resource_derivations card
 		         WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'
 		         ORDER BY card.lang = 'en' DESC LIMIT 1)), 120)
-		        FROM resource_entities top
-		        JOIN resources r ON r.id = top.resource_id
-		        WHERE top.entity_id = e.id
-		        ORDER BY top.subject DESC, r.published_date DESC NULLS LAST LIMIT 1) AS example
+		        FROM resources r
+		        -- One link is picked before its Resource is read: ordering by the Resources read every one an entity has.
+		        WHERE r.id = (SELECT top.resource_id FROM resource_entities top WHERE top.entity_id = e.id ORDER BY top.subject DESC LIMIT 1)) AS example
 		FROM found JOIN entities e ON e.id = found.entity_id
 		ORDER BY found.query, e.id, found.score DESC
 	`);
