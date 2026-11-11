@@ -95,17 +95,11 @@ const isOneWordName = (name: string) => !/\s/u.test(name.replace(/^(?:mr|mrs|ms|
 
 /**
  * Whether a stored candidate may be the name. A person written in full is never a stored one-word person: Mike
- * Mustapha is not "Mike", which would gather everyone called Mike. An account may be, as a handle is one word.
+ * Mustapha is not "Mike", which would gather everyone called Mike, nor an account whose name is "mike".
  */
 function mayBe(span: Span, candidate: EntityCandidate) {
 	if (!LINKABLE_TYPES[span.type].includes(candidate.type)) return false;
-	return !(
-		span.type === 'person' &&
-		candidate.type === 'person' &&
-		!isOneWordName(span.text) &&
-		isOneWordName(candidate.name) &&
-		!candidate.account
-	);
+	return !(span.type === 'person' && candidate.type === 'person' && !isOneWordName(span.text) && isOneWordName(candidate.name));
 }
 
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' });

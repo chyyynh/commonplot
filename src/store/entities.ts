@@ -215,8 +215,6 @@ export type EntityCandidate = Readonly<{
 	score: number;
 	/** How many Resources name it. */
 	uses: number;
-	/** Whether it is an account somewhere, which may be named by one word such as a handle. */
-	account: boolean;
 	/** The Resource most about it, so a reader can tell same-named entities apart. */
 	example: string | null;
 }>;
@@ -247,7 +245,6 @@ export async function listEntityCandidates(
 		)
 		SELECT DISTINCT ON (found.query, e.id) found.query, e.id::text, e.key, e.name, e.type, found.score,
 		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = e.id) AS uses,
-		       EXISTS (SELECT 1 FROM entity_keys account WHERE account.entity_id = e.id) AS account,
 		       -- An untitled Resource, such as a post, shows its summary instead.
 		       (SELECT left(COALESCE(r.title, (SELECT card.summary FROM resource_derivations card
 		         WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'

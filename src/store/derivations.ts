@@ -170,6 +170,23 @@ export type DerivationRun = Derivation & Readonly<{ resourceId: string; inputHas
 const RUN_COLUMNS = sql`derivation.resource_id::text AS "resourceId", derivation.kind, derivation.lang,
 	derivation.input_hash AS "inputHash", derivation.run_id AS "runId"`;
 
+/**
+ * Gives a Resource's entities to a new run, to derive them again from the text it has; the entities it has stay until
+ * that run replaces them. Null when a run holds them already or the Resource has none to derive.
+ */
+export async function claimEntities(db: NodePgDatabase, resourceId: string): Promise<DerivationRun | null> {
+	const { rows } = await db.execute<DerivationRun>(sql`
+		UPDATE resource_derivations derivation SET
+			status = 'pending', run_id = ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), attempts = 1,
+			retry_at = NULL, error = NULL, updated_at = NOW()
+		FROM resources resource
+		WHERE derivation.resource_id = ${resourceId}::uuid AND derivation.kind = 'entities' AND derivation.run_id IS NULL
+		  AND resource.id = derivation.resource_id AND resource.text_hash = derivation.input_hash
+		RETURNING ${RUN_COLUMNS}
+	`);
+	return rows[0] ?? null;
+}
+
 /** Held derivations unsettled a while, touched so the next sweep checks others first; their runs are asked about. */
 export async function claimHeldDerivations(db: NodePgDatabase, limit: number): Promise<DerivationRun[]> {
 	const { rows } = await db.execute<DerivationRun>(sql`

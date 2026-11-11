@@ -15,6 +15,7 @@ import { STORAGE_STEP } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
 	claimDueDerivations,
+	claimEntities,
 	claimHeldDerivations,
 	completeEntities,
 	completeSummary,
@@ -115,6 +116,14 @@ export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, Reso
 		}
 		return { status: 'written' as const };
 	}
+}
+
+/** Starts a run that derives a Resource's entities again from its stored text; its id, or null when one already runs. */
+export async function rederiveEntities(env: CoreEnv, resourceId: string) {
+	const run = await withCoreDb(env, (db) => claimEntities(db, resourceId));
+	if (!run) return null;
+	await createInstances(coreExports.ResourceDerivationWorkflow, [derivationInstance(run)]);
+	return run.runId;
 }
 
 // Sized to regenerate every titled Resource's summaries within a day of a summary prompt change.

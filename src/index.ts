@@ -10,7 +10,7 @@ import { consumeSearchSyncBatch } from './search/sync-consumer';
 import { withCoreDb } from './store/db';
 import { importProgress } from './store/derivations';
 import { findResourcesByUrls } from './store/resources';
-import { sweepDerivations } from './workflows/derivation';
+import { rederiveEntities, sweepDerivations } from './workflows/derivation';
 import { matchEntities } from './workflows/entities';
 import { stagePaperPage } from './workflows/paper-page';
 import { admitRequests, reconcileRequests } from './workflows/requests';
@@ -99,11 +99,16 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	 * Reacquire a URL-backed resource through the enrichment workflow. A much shorter result keeps
 	 * the stored original unless `force` is set, e.g. when the source itself was cut down; `rederive`
 	 * derives its cards and translations again even when the text is unchanged. A resync already in
-	 * flight for the Resource is joined rather than repeated.
+	 * flight for the Resource is joined rather than repeated. `entities` alone reacquires nothing: it
+	 * derives only the Resource's entities again from the text it has, after a change to how they are found.
 	 */
-	async resyncResource(resourceId: string, options: { force?: boolean; rederive?: boolean } = {}) {
+	async resyncResource(resourceId: string, options: { force?: boolean; rederive?: boolean; entities?: boolean } = {}) {
 		const id = z.uuid().parse(resourceId);
-		const { force, rederive } = z.strictObject({ force: z.boolean().optional(), rederive: z.boolean().optional() }).parse(options);
+		const { force, rederive, entities } = z
+			.strictObject({ force: z.boolean().optional(), rederive: z.boolean().optional(), entities: z.boolean().optional() })
+			.refine((given) => !given.entities || !(given.force || given.rederive), '`entities` is used alone')
+			.parse(options);
+		if (entities) return rederiveEntities(this.env, id);
 		const leads = await withCoreDb(this.env, (db) =>
 			admitRequests(db, [
 				{
