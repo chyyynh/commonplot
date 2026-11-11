@@ -232,27 +232,26 @@ const candidateCriterion = ({ name, type, example }: EntityCandidate) => `${name
 /** Whether a name no stored entity has may become one: GLiNER is sure of it, even when the text names it once. */
 const mayBeNew = (span: Span) => span.confidence >= NAMED_CONFIDENCE && span.type !== 'place';
 
+/** Which stored candidate a name is, if any. */
+function candidateQuestion(span: Span): JevQuestion {
+	const criteria: Record<string, string> = Object.fromEntries(
+		span.candidates.map((candidate, index) => [`c${index}`, candidateCriterion(candidate)]),
+	);
+	criteria.none = `None of these, or "${span.text}" is not a specific named thing here`;
+	return { type: 'choice', instructions: `Which of these does "${span.text}" in the text refer to? ${PRODUCT_LINE_RULE}`, criteria };
+}
+
 /**
- * The question that settles a name: which stored candidate it is, or whether a new one is a proper name. A name that
- * is none of its candidates may still be a new entity (`other`), which is asked apart from its not being a name at all.
+ * Whether a name is a proper name of its own, which makes it a new entity when it is no stored one. It is asked apart
+ * from the candidates: as one more of their options it took probability from the right one, and a version of a product
+ * became an entity beside its line.
  */
-function linkQuestion(span: Span): JevQuestion | null {
-	if (span.candidates.length) {
-		const criteria: Record<string, string> = Object.fromEntries(
-			span.candidates.map((candidate, index) => [`c${index}`, candidateCriterion(candidate)]),
-		);
-		if (mayBeNew(span)) {
-			criteria.other = `A different specific ${span.type} named "${span.text}", none of the above`;
-			criteria.none = `"${span.text}" is not the name of a specific ${span.type} here`;
-		} else criteria.none = `None of these, or "${span.text}" is not a specific named thing here`;
-		return { type: 'choice', instructions: `Which of these does "${span.text}" in the text refer to? ${PRODUCT_LINE_RULE}`, criteria };
-	}
-	if (mayBeNew(span))
-		return {
-			type: 'noul',
-			instructions: `Is "${span.text}" the proper name of one specific ${span.type}, rather than a generic term, role, feature or description?`,
-		};
-	return null;
+function namedQuestion(span: Span): JevQuestion {
+	const generic =
+		span.type === 'product'
+			? 'a generic term, feature or description, or a version, tier or size of another product'
+			: 'a generic term, role, feature or description';
+	return { type: 'noul', instructions: `Is "${span.text}" the proper name of one specific ${span.type}, rather than ${generic}?` };
 }
 
 /**
@@ -266,11 +265,10 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 	const asked: { id: string; span: Span }[] = [];
 	for (const span of ranked) {
 		if (asked.length >= MAX_LINK_QUESTIONS) break;
-		if (span.entity) continue;
-		const question = linkQuestion(span);
-		if (!question) continue;
+		if (span.entity || !(span.candidates.length || mayBeNew(span))) continue;
 		const id = `q${asked.length}`;
-		questions[id] = question;
+		if (span.candidates.length) questions[id] = candidateQuestion(span);
+		if (mayBeNew(span)) questions[`n${asked.length}`] = namedQuestion(span);
 		asked.push({ id, span });
 	}
 	const subjects = ranked
@@ -285,14 +283,14 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 
 	const result = await askJev(env, { feature: 'resource-entities', processing_id: processingId }, text, questions);
 	for (const { id, span } of asked) {
-		const answer = result.answers[id];
-		if (answer && 'choice' in answer && answer.choice === 'other') {
-			if ((answer.probabilities.other ?? 0) >= NEW_ENTITY_CONFIDENCE) span.entity = { name: span.text, type: span.type };
-		} else if (answer && 'choice' in answer && answer.choice !== 'none') {
-			const picked = span.candidates[Number(answer.choice.slice(1))];
-			if (picked && (answer.probabilities[answer.choice] ?? 0) >= CANDIDATE_CONFIDENCE)
+		const which = result.answers[id];
+		const named = result.answers[`n${id.slice(1)}`];
+		// A name unsure between stored candidates is neither: only one that is none of them may be new.
+		if (which && 'choice' in which && which.choice !== 'none') {
+			const picked = span.candidates[Number(which.choice.slice(1))];
+			if (picked && (which.probabilities[which.choice] ?? 0) >= CANDIDATE_CONFIDENCE)
 				span.entity = { name: picked.name, type: picked.type, key: picked.key };
-		} else if (answer && 'noul' in answer && answer.noul >= NEW_ENTITY_CONFIDENCE) span.entity = { name: span.text, type: span.type };
+		} else if (named && 'noul' in named && named.noul >= NEW_ENTITY_CONFIDENCE) span.entity = { name: span.text, type: span.type };
 	}
 	for (const [index, span] of subjects.entries()) {
 		const answer = result.answers[`s${index}`];
