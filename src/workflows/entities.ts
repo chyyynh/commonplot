@@ -90,6 +90,24 @@ function lookupKeys(name: string) {
 	return [...new Set(keys.flatMap((key) => [key, key.endsWith('s') ? key.slice(0, -1) : `${key}s`]))];
 }
 
+/** A person named by one word, with or without a title: Kim, Mike, Mr. Jeon. */
+const isOneWordName = (name: string) => !/\s/u.test(name.replace(/^(?:mr|mrs|ms|dr|prof)\.?\s+/iu, '').trim());
+
+/**
+ * Whether a stored candidate may be the name. A person written in full is never a stored one-word person: Mike
+ * Mustapha is not "Mike", which would gather everyone called Mike. An account may be, as a handle is one word.
+ */
+function mayBe(span: Span, candidate: EntityCandidate) {
+	if (!LINKABLE_TYPES[span.type].includes(candidate.type)) return false;
+	return !(
+		span.type === 'person' &&
+		candidate.type === 'person' &&
+		!isOneWordName(span.text) &&
+		isOneWordName(candidate.name) &&
+		!candidate.account
+	);
+}
+
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' });
 
 function textChunks(text: string) {
@@ -196,9 +214,7 @@ async function attachCandidates(spans: Map<string, Span>, text: string, env: Cor
 	}
 	for (const [key, span] of spans) {
 		const queries = new Set([...lookupKeys(key), span.text.toLowerCase()]);
-		let found = rankCandidates(
-			stored.filter((candidate) => queries.has(candidate.query) && LINKABLE_TYPES[span.type].includes(candidate.type)),
-		);
+		let found = rankCandidates(stored.filter((candidate) => queries.has(candidate.query) && mayBe(span, candidate)));
 		// Single-use variants are noise once a name has several candidates.
 		if (found.some(({ uses }) => uses >= 2)) found = found.filter(({ uses }) => uses >= 2);
 		span.lead = lead.includes(key);
@@ -213,16 +229,25 @@ const PRODUCT_LINE_RULE =
 /** One stored candidate as Jev reads it among the choices. */
 const candidateCriterion = ({ name, type, example }: EntityCandidate) => `${name}, a ${type}${example ? `, as in "${example}"` : ''}`;
 
-/** The question that settles a name: which stored candidate it is, or whether a new one is a proper name. */
+/** Whether a name no stored entity has may become one: GLiNER is sure of it, and the text leads with it or repeats it. */
+const mayBeNew = (span: Span) => span.confidence >= NAMED_CONFIDENCE && span.type !== 'place' && (span.lead || span.count >= 2);
+
+/**
+ * The question that settles a name: which stored candidate it is, or whether a new one is a proper name. A name that
+ * is none of its candidates may still be a new entity (`other`), which is asked apart from its not being a name at all.
+ */
 function linkQuestion(span: Span): JevQuestion | null {
 	if (span.candidates.length) {
 		const criteria: Record<string, string> = Object.fromEntries(
 			span.candidates.map((candidate, index) => [`c${index}`, candidateCriterion(candidate)]),
 		);
-		criteria.none = `None of these, or "${span.text}" is not a specific named thing here`;
+		if (mayBeNew(span)) {
+			criteria.other = `A different specific ${span.type} named "${span.text}", none of the above`;
+			criteria.none = `"${span.text}" is not the name of a specific ${span.type} here`;
+		} else criteria.none = `None of these, or "${span.text}" is not a specific named thing here`;
 		return { type: 'choice', instructions: `Which of these does "${span.text}" in the text refer to? ${PRODUCT_LINE_RULE}`, criteria };
 	}
-	if (span.confidence >= NAMED_CONFIDENCE && span.type !== 'place' && (span.lead || span.count >= 2))
+	if (mayBeNew(span))
 		return {
 			type: 'noul',
 			instructions: `Is "${span.text}" the proper name of one specific ${span.type}, rather than a generic term, role, feature or description?`,
@@ -264,7 +289,9 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 	const result = await askJev(env, { feature: 'resource-entities', processing_id: processingId }, text, questions);
 	for (const { id, span } of asked) {
 		const answer = result.answers[id];
-		if (answer && 'choice' in answer && answer.choice !== 'none') {
+		if (answer && 'choice' in answer && answer.choice === 'other') {
+			if ((answer.probabilities.other ?? 0) >= NEW_ENTITY_CONFIDENCE) span.entity = { name: span.text, type: span.type };
+		} else if (answer && 'choice' in answer && answer.choice !== 'none') {
 			const picked = span.candidates[Number(answer.choice.slice(1))];
 			if (picked && (answer.probabilities[answer.choice] ?? 0) >= CANDIDATE_CONFIDENCE)
 				span.entity = { name: picked.name, type: picked.type, key: picked.key };
