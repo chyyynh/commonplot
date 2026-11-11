@@ -32,11 +32,15 @@ const LEAD_LENGTH = 400;
 const MAX_CANDIDATES = 10;
 /** Questions per Jev call; one of them asks what the text is about. */
 const MAX_LINK_QUESTIONS = 63;
-const MAX_ENTITIES = 16;
-/** Names asked whether the text is mainly about them: as many as the entities kept. */
-const MAX_SUBJECT_QUESTIONS = MAX_ENTITIES;
-/** Jev is this sure the text is mainly about a name before it is a subject; TypeSafe's starting point for a yes. */
-const SUBJECT_CONFIDENCE = 0.7;
+/** Entities kept for one text: a long piece names more, and the least named of them are left out. */
+const MAX_ENTITIES = 32;
+/** Names asked whether they are a main subject: the leading and most repeated ones, where subjects are. */
+const MAX_SUBJECT_QUESTIONS = 16;
+/**
+ * Jev is this sure a name is one of the text's main subjects before it is one. Asked that way both parties of a deal
+ * score near 1, where "mainly about" split them under any threshold; people quoted in it reach 0.8, so the bar is 0.9.
+ */
+const SUBJECT_CONFIDENCE = 0.9;
 /** GLiNER is this sure a name is of its type before Jev is asked about a name no stored entity has. */
 const NAMED_CONFIDENCE = 0.8;
 /** A name becomes a new entity only when Jev is this sure it is a proper name; later texts link to it. */
@@ -225,8 +229,8 @@ const PRODUCT_LINE_RULE =
 /** One stored candidate as Jev reads it among the choices. */
 const candidateCriterion = ({ name, type, example }: EntityCandidate) => `${name}, a ${type}${example ? `, as in "${example}"` : ''}`;
 
-/** Whether a name no stored entity has may become one: GLiNER is sure of it, and the text leads with it or repeats it. */
-const mayBeNew = (span: Span) => span.confidence >= NAMED_CONFIDENCE && span.type !== 'place' && (span.lead || span.count >= 2);
+/** Whether a name no stored entity has may become one: GLiNER is sure of it, even when the text names it once. */
+const mayBeNew = (span: Span) => span.confidence >= NAMED_CONFIDENCE && span.type !== 'place';
 
 /**
  * The question that settles a name: which stored candidate it is, or whether a new one is a proper name. A name that
@@ -252,8 +256,8 @@ function linkQuestion(span: Span): JevQuestion | null {
 }
 
 /**
- * One Jev call settles each name, leading and most repeated names first, and asks of each whether the text is mainly
- * about it: one question a name, so a text may have several subjects or none. Sets each settled span's entity and how
+ * One Jev call settles each name, leading and most repeated names first, and asks of each whether it is one of the
+ * text's main subjects: one question a name, so a text may have several subjects or none. Sets each settled span's entity and how
  * sure Jev is that it is a subject; returns the questions asked.
  */
 async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, processingId: string) {
@@ -275,7 +279,7 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 	for (const [index, span] of subjects.entries())
 		questions[`s${index}`] = {
 			type: 'noul',
-			instructions: `Is "${span.text}" what this text is mainly about, rather than something it only mentions?`,
+			instructions: `Is "${span.text}" one of the main subjects of this text, rather than something it only mentions in passing?`,
 		};
 	if (!Object.keys(questions).length) return { questions: 0, tokens: 0, model: undefined };
 
