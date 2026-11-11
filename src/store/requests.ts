@@ -305,7 +305,8 @@ export async function fulfillRequests(tx: NodePgDatabase, requestId: string, res
 
 /**
  * Fails the lead and every request waiting on its key, or only the lead when `alone`. A request whose Resource is
- * already written is fulfilled instead. A monitor request retries after a doubling wait; any other gives up.
+ * already written is fulfilled instead. A monitor request retries after a doubling wait; any other gives up. A lead that
+ * already settled changes nothing: the requests pending on its key by then wait on another acquisition.
  */
 export async function failRequests(db: NodePgDatabase, requestId: string, error: string, alone = false) {
 	await db.transaction(async (tx) => {
@@ -316,7 +317,9 @@ export async function failRequests(db: NodePgDatabase, requestId: string, error:
 			attempts = attempts + 1, error = LEFT(${error}, 500), updated_at = NOW(),
 			retry_after = CASE WHEN requester = 'monitor' THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
 		WHERE status = 'pending'
-		  AND (id = ${requestId}::uuid OR (${!alone} AND target_key = (SELECT target_key FROM resource_requests WHERE id = ${requestId}::uuid)))
+		  AND (id = ${requestId}::uuid OR (${!alone} AND target_key = (
+			SELECT target_key FROM resource_requests WHERE id = ${requestId}::uuid AND status = 'pending'
+		  )))
 		`);
 	});
 }

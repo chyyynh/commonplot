@@ -196,7 +196,7 @@ const MAX_RUNNING_TRANSLATIONS = 200;
 
 /**
  * Gives each derivation no run holds, whose wait is over and attempts remain, to a new run, returned for the caller to
- * start; translations only while fewer than `MAX_RUNNING_TRANSLATIONS` run.
+ * start; translations only while fewer than `MAX_RUNNING_TRANSLATIONS` run, and none before its language's card settles.
  */
 export async function claimDueDerivations(db: NodePgDatabase, limit: number): Promise<DerivationRun[]> {
 	const { rows } = await db.execute<DerivationRun>(sql`
@@ -214,6 +214,11 @@ export async function claimDueDerivations(db: NodePgDatabase, limit: number): Pr
 			    JOIN resources translated ON translated.id = waiting.resource_id AND translated.text_hash = waiting.input_hash
 			    WHERE waiting.kind = 'translation' AND waiting.run_id IS NULL AND waiting.status <> 'done'
 			      AND waiting.retry_at <= NOW() AND waiting.attempts < ${MAX_DERIVATION_ATTEMPTS}
+			      -- A translation reads its language's card for the names to keep, so it waits while that card is being written.
+			      AND NOT EXISTS (
+			        SELECT 1 FROM resource_derivations card
+			        WHERE card.resource_id = waiting.resource_id AND card.kind = 'summary' AND card.lang = waiting.lang AND card.status = 'pending'
+			      )
 			    ORDER BY waiting.retry_at
 			    LIMIT GREATEST(0, ${MAX_RUNNING_TRANSLATIONS} - (
 			      SELECT count(*) FROM resource_derivations running WHERE running.kind = 'translation' AND running.run_id IS NOT NULL
