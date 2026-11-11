@@ -15,6 +15,18 @@
 			{
 				"allow": ["error", "warn", "info", "debug"]
 			}
-		]
+		],
+		"typescript/no-misused-promises": "error",
+		"typescript/switch-exhaustiveness-check": "error",
+		"typescript/no-floating-promises": "error",
+		"typescript/await-thenable": "error",
+		"typescript/consistent-type-exports": "error",
+		"typescript/no-base-to-string": "error",
+		"typescript/only-throw-error": "error",
+		"typescript/prefer-promise-reject-errors": "error",
+		"typescript/no-deprecated": "error"
+	},
+	"options": {
+		"typeAware": true
 	}
 }

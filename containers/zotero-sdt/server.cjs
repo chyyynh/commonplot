@@ -158,7 +158,7 @@ function sendJson(response, status, body) {
 const { openStructuredDocumentTextPack } = require(resolve(BUILD_DIR, 'structured-document-text.js'));
 const client = new DocumentWorkerClient();
 let activeRequests = 0;
-const server = createServer(async (request, response) => {
+async function handle(request, response) {
 	if (activeRequests >= MAX_PENDING_REQUESTS + 1) return sendJson(response, 503, { error: 'PDF service is busy.' });
 	activeRequests++;
 	try {
@@ -229,7 +229,9 @@ const server = createServer(async (request, response) => {
 	} finally {
 		activeRequests--;
 	}
-});
+}
+// `handle` answers every failure itself, so nothing is left to reject here.
+const server = createServer((request, response) => void handle(request, response));
 
 function validCropBatch(crops) {
 	return (
@@ -290,7 +292,7 @@ async function writeRow(response, row) {
 		};
 		const onError = (error) => {
 			cleanup();
-			reject(error);
+			reject(error instanceof Error ? error : new Error(String(error)));
 		};
 		response.once('drain', onDone);
 		response.once('close', onDone);
