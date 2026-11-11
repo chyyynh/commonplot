@@ -229,8 +229,14 @@ const PRODUCT_LINE_RULE =
 /** One stored candidate as Jev reads it among the choices. */
 const candidateCriterion = ({ name, type, example }: EntityCandidate) => `${name}, a ${type}${example ? `, as in "${example}"` : ''}`;
 
-/** Whether a name no stored entity has may become one: GLiNER is sure of it, even when the text names it once. */
-const mayBeNew = (span: Span) => span.confidence >= NAMED_CONFIDENCE && span.type !== 'place';
+/**
+ * Whether a name no stored entity has may become one: GLiNER is sure of it, even when the text names it once. A person
+ * named by one word (Bob, Ella) is too little to tell people apart unless the text leads with the name or repeats it.
+ */
+const mayBeNew = (span: Span) =>
+	span.confidence >= NAMED_CONFIDENCE &&
+	span.type !== 'place' &&
+	(span.type !== 'person' || !isOneWordName(span.text) || span.lead || span.count >= 2);
 
 /** Which stored candidate a name is, if any. */
 function candidateQuestion(span: Span): JevQuestion {
