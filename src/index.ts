@@ -123,7 +123,7 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 
 	/**
 	 * Cleans a stored article of what its site added to the page, from the text it has, for one that arrived before
-	 * acquisition did so. Reports the blocks asked about and removed; its cards and translations follow on their own.
+	 * acquisition did so. Reports the blocks asked about and removed; its cards stay, and its translations lose the same blocks.
 	 */
 	cleanResource(resourceId: string) {
 		return cleanStoredArticle(this.env, z.uuid().parse(resourceId));

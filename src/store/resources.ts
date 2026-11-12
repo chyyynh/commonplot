@@ -321,13 +321,22 @@ export async function loadStoredBody(db: NodePgDatabase, resourceId: string) {
 }
 
 /**
- * Replaces a stored original's body with `tree`, a part of it, while it is still the text `textHash` names: the links
- * that left with the removed blocks go, and its cards, entities and translations wait for the new text, which the
- * derivation sweep starts. False when the original changed meanwhile.
+ * Replaces a stored original's body with `tree`, which is that body without its blocks at `removed`, while it is
+ * still the text `textHash` names. The links that left with those blocks go. What was derived from the old text
+ * stays and now names the new one: a card and entities read the article, which is all still there, and a
+ * translation, which matches its original block for block, loses the same blocks. False when the original changed
+ * meanwhile.
  */
-export async function replaceStoredBody(db: NodePgDatabase, resourceId: string, textHash: string, tree: Root): Promise<boolean> {
+export async function replaceStoredBody(
+	db: NodePgDatabase,
+	resourceId: string,
+	textHash: string,
+	tree: Root,
+	removed: readonly number[],
+): Promise<boolean> {
 	const content = stringifyMarkdown(tree);
 	const remaining = resourceLinks(tree, []).map(({ normalizedUrl }) => normalizedUrl);
+	const blocksBefore = tree.children.length + removed.length;
 	return db.transaction(async (tx) => {
 		const stored = await lockResource(tx, resourceId);
 		if (stored.textHash !== textHash) return false;
@@ -343,21 +352,25 @@ export async function replaceStoredBody(db: NodePgDatabase, resourceId: string, 
 			DELETE FROM resource_links
 			WHERE source_resource_id = ${resourceId}::uuid AND normalized_url <> ALL(${sql.param(remaining)}::text[])
 		`);
-		await requireDerivations(tx, resourceId, STORED_BODY_HOLDER, [
-			...originalDerivations(stored.kind),
-			...(await requiredTranslations(tx, resourceId)),
-		]);
-		// No acquisition run derives these: released, they are due at once and the sweep gives each to a run.
 		await tx.execute(sql`
-			UPDATE resource_derivations SET run_id = NULL, retry_at = NOW()
-			WHERE resource_id = ${resourceId}::uuid AND run_id = ${STORED_BODY_HOLDER}
+			UPDATE resource_derivations derivation SET
+				input_hash = resource.text_hash,
+				tree = CASE
+					WHEN derivation.kind = 'translation' AND jsonb_array_length(derivation.tree->'children') = ${blocksBefore}::integer
+					THEN jsonb_set(derivation.tree, '{children}', COALESCE((
+						SELECT jsonb_agg(kept.block ORDER BY kept.position)
+						FROM jsonb_array_elements(derivation.tree->'children') WITH ORDINALITY AS kept(block, position)
+						WHERE kept.position - 1 <> ALL(${sql.param([...removed])}::integer[])
+					), '[]'::jsonb))
+					ELSE derivation.tree
+				END,
+				updated_at = NOW()
+			FROM resources resource
+			WHERE resource.id = ${resourceId}::uuid AND derivation.resource_id = resource.id AND derivation.input_hash = ${textHash}
 		`);
 		return true;
 	});
 }
-
-/** Holds a replaced body's derivations inside its transaction only. */
-const STORED_BODY_HOLDER = 'stored-body';
 
 /**
  * Writes an acquired Resource in one transaction, in three parts: `claimRow` decides which row it is and whether its
