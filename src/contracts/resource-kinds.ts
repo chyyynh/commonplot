@@ -91,8 +91,6 @@ export const RESOURCE_KINDS = {
 	},
 	/** A PDF that is not a paper: fetched from a URL, or uploaded. */
 	document: { metadata: z.null(), medium: 'text', titled: true, translatable: false, sitePreview: false, searchable: true },
-	/** A generated audio file, such as a podcast. */
-	audio: { metadata: z.null(), medium: 'audio', titled: true, translatable: false, sitePreview: false, searchable: false },
 	image: { metadata: z.null(), medium: 'image', titled: true, translatable: false, sitePreview: false, searchable: false },
 } as const satisfies Record<
 	string,
@@ -107,7 +105,7 @@ export const RESOURCE_KINDS = {
 >;
 
 export type ResourceKind = keyof typeof RESOURCE_KINDS;
-export type ResourceMedium = 'text' | 'video' | 'audio' | 'image';
+export type ResourceMedium = 'text' | 'video' | 'image';
 export type ResourceKindMetadata = z.infer<(typeof RESOURCE_KINDS)[ResourceKind]['metadata']>;
 export const RESOURCE_KIND_NAMES = Object.keys(RESOURCE_KINDS) as ResourceKind[];
 
