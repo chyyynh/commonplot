@@ -3,7 +3,10 @@
 import type { Nodes, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 
-/** An article's first blocks are its own opening, however much one reads like a greeting or a pitch. */
+/**
+ * What a site puts ahead of an article comes first: a subscription notice, a sponsor, where the newsletter it ran in
+ * is. Asked of 3,608 opening blocks, Jev named 44 and none was an article's own lead.
+ */
 const OPENING_BLOCKS = 2;
 /** What a site appends comes last. */
 const CLOSING_BLOCKS = 5;
@@ -37,18 +40,18 @@ function linkedChars(node: Nodes): number {
 
 export type BoilerplateCandidate = Readonly<{ index: number; text: string }>;
 
-/** The top-level blocks worth asking about: the last few, and short ones that are mostly a link; never the opening, a picture, or the line under one. */
+/** The top-level blocks worth asking about: the first and last few, and short ones that are mostly a link; never a picture or the line under one. */
 export function boilerplateCandidates(tree: Root): BoilerplateCandidate[] {
 	const blocks = tree.children;
 	return blocks
 		.flatMap((node, index) => {
 			const text = squash(toString(node));
-			if (index < OPENING_BLOCKS || text.length < MIN_BLOCK_CHARS || holds(node, 'image')) return [];
+			if (text.length < MIN_BLOCK_CHARS || holds(node, 'image')) return [];
 			const previous = blocks[index - 1];
 			if (previous && holds(previous, 'image') && text.length < CAPTION_MAX_CHARS) return [];
-			const closing = index >= blocks.length - CLOSING_BLOCKS;
+			const edge = index < OPENING_BLOCKS || index >= blocks.length - CLOSING_BLOCKS;
 			const linkLine = text.length < LINK_BLOCK_MAX_CHARS && linkedChars(node) / text.length >= LINK_BLOCK_MIN_SHARE;
-			return closing || linkLine ? [{ index, text }] : [];
+			return edge || linkLine ? [{ index, text }] : [];
 		})
 		.slice(0, MAX_ASKED_BLOCKS);
 }
