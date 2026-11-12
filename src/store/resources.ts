@@ -1,8 +1,10 @@
 import { NonRetryableError } from 'cloudflare:workflows';
 import { type SQL, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import type { Root } from 'mdast';
 import type { HostedPreview } from '../contracts/image-mapping';
 import { SUMMARY_LANGS } from '../contracts/languages';
+import { stringifyMarkdown } from '../contracts/markdown';
 import type { NormalizedResource } from '../contracts/normalize-resource';
 import { entityKey, ResourceIdentifiersSchema } from '../contracts/resource';
 import { creatorName, type EntityKeyProfile, type ResourceKind, type ResourcePlatform, RESOURCE_KINDS } from '../contracts/resource-kinds';
@@ -297,12 +299,65 @@ async function writeCanonicalResource(
 			WHERE resource_id = ${resourceId}::uuid
 		`);
 	}
-	// Every titled Resource is summarized in each reader language, whatever its source said about itself.
-	return [
-		...(RESOURCE_KINDS[resource.kind].titled ? SUMMARY_LANGS.map((lang) => ({ kind: 'summary' as const, lang })) : []),
-		{ kind: 'entities' as const, lang: '' as const },
-	] satisfies Derivation[];
+	return originalDerivations(resource.kind);
 }
+
+/** What an original needs derived besides translations: every titled Resource is summarized in each reader language, whatever its source said about itself. */
+function originalDerivations(kind: ResourceKind): Derivation[] {
+	return [
+		...(RESOURCE_KINDS[kind].titled ? SUMMARY_LANGS.map((lang) => ({ kind: 'summary' as const, lang })) : []),
+		{ kind: 'entities' as const, lang: '' as const },
+	];
+}
+
+/** A stored article's title and body, with the text they are, for cleaning it where it is. */
+export async function loadStoredBody(db: NodePgDatabase, resourceId: string) {
+	const { rows } = await db.execute<{ kind: ResourceKind; title: string | null; textHash: string; tree: Root }>(sql`
+		SELECT resource.kind, resource.title, resource.text_hash AS "textHash", body.tree
+		FROM resources resource JOIN resource_content body ON body.resource_id = resource.id
+		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL AND body.tree IS NOT NULL
+	`);
+	return rows[0] ?? null;
+}
+
+/**
+ * Replaces a stored original's body with `tree`, a part of it, while it is still the text `textHash` names: the links
+ * that left with the removed blocks go, and its cards, entities and translations wait for the new text, which the
+ * derivation sweep starts. False when the original changed meanwhile.
+ */
+export async function replaceStoredBody(db: NodePgDatabase, resourceId: string, textHash: string, tree: Root): Promise<boolean> {
+	const content = stringifyMarkdown(tree);
+	const remaining = resourceLinks(tree, []).map(({ normalizedUrl }) => normalizedUrl);
+	return db.transaction(async (tx) => {
+		const stored = await lockResource(tx, resourceId);
+		if (stored.textHash !== textHash) return false;
+		await tx.execute(sql`
+			UPDATE resource_content SET (tree, characters) = (${JSON.stringify(tree)}::jsonb, char_length(${content}::text))
+			WHERE resource_id = ${resourceId}::uuid
+		`);
+		await tx.execute(sql`
+			UPDATE resources SET text_hash = MD5(jsonb_build_array(original_lang, title, ${content}::text)::text), updated_at = NOW()
+			WHERE id = ${resourceId}::uuid
+		`);
+		await tx.execute(sql`
+			DELETE FROM resource_links
+			WHERE source_resource_id = ${resourceId}::uuid AND normalized_url <> ALL(${sql.param(remaining)}::text[])
+		`);
+		await requireDerivations(tx, resourceId, STORED_BODY_HOLDER, [
+			...originalDerivations(stored.kind),
+			...(await requiredTranslations(tx, resourceId)),
+		]);
+		// No acquisition run derives these: released, they are due at once and the sweep gives each to a run.
+		await tx.execute(sql`
+			UPDATE resource_derivations SET run_id = NULL, retry_at = NOW()
+			WHERE resource_id = ${resourceId}::uuid AND run_id = ${STORED_BODY_HOLDER}
+		`);
+		return true;
+	});
+}
+
+/** Holds a replaced body's derivations inside its transaction only. */
+const STORED_BODY_HOLDER = 'stored-body';
 
 /**
  * Writes an acquired Resource in one transaction, in three parts: `claimRow` decides which row it is and whether its

@@ -10,6 +10,7 @@ import { consumeSearchSyncBatch } from './search/sync-consumer';
 import { withCoreDb } from './store/db';
 import { importProgress } from './store/derivations';
 import { findResourcesByUrls } from './store/resources';
+import { cleanStoredArticle } from './workflows/boilerplate';
 import { rederiveEntities, sweepDerivations } from './workflows/derivation';
 import { matchEntities } from './workflows/entities';
 import { stagePaperPage } from './workflows/paper-page';
@@ -118,6 +119,14 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 			]),
 		);
 		return leads[0]?.workflowId ?? null;
+	}
+
+	/**
+	 * Cleans a stored article of what its site added to the page, from the text it has, for one that arrived before
+	 * acquisition did so. Reports the blocks asked about and removed; its cards and translations follow on their own.
+	 */
+	cleanResource(resourceId: string) {
+		return cleanStoredArticle(this.env, z.uuid().parse(resourceId));
 	}
 
 	/** Renders a corpus paper's first page over its image, for papers that arrived before this and after a design change. */

@@ -8,6 +8,7 @@ import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '.
 import { MONITOR_QUALITY_MIN } from '../contracts/quality';
 import { creatorName, type ResourceKind } from '../contracts/resource-kinds';
 import { blobKey } from '../contracts/storage-keys';
+import { stageBoilerplate } from '../judge/boilerplate';
 import { stageLanguage } from '../judge/language';
 import { stageQuality } from '../judge/quality';
 import { stageResourceImages } from '../services/image-rehosting';
@@ -49,6 +50,9 @@ type IngestRun = {
 	contentSource?: string;
 	chars?: number;
 	quality?: number | null;
+	/** An article's blocks Jev was asked about, and those removed as the site's own. */
+	boilerplateAsked?: number;
+	boilerplateRemoved?: number;
 	writtenAt?: number;
 };
 
@@ -95,6 +99,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					content_source: run.contentSource ?? null,
 					chars: run.chars ?? null,
 					quality: run.quality ?? null,
+					boilerplate_asked: run.boilerplateAsked ?? null,
+					boilerplate_removed: run.boilerplateRemoved ?? null,
 					// From the Workflow's creation, so queueing counts: when the import could first show as ready.
 					written_ms: run.writtenAt ? run.writtenAt - event.timestamp.getTime() : null,
 					total_ms: Date.now() - event.timestamp.getTime(),
@@ -127,7 +133,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const input = await this.loadInput(target, instanceId, step);
 		if (!input) return { outcome: 'superseded' };
 		// An uploaded PDF identified as a paper publishes that paper, read from the upload.
-		const acquired = await stageResourceAcquisition(this.env, step, input, instanceId);
+		const cleaned = await stageBoilerplate(this.env, step, await stageResourceAcquisition(this.env, step, input, instanceId), instanceId);
+		// What a site adds to an article's page is gone before anything reads the article: its language, quality, images, links and cards.
+		const acquired = cleaned.resource;
 		const imageSources = resourceImageSources([acquired]);
 		// A monitor's entry is judged before its images are hosted, so a rejected one stores none. Whoever else asked chose it
 		// already: its images are hosted while its language is identified.
@@ -143,6 +151,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			contentSource: resource.contentSource,
 			chars: resource.content.length,
 			quality,
+			boilerplateAsked: cleaned.asked,
+			boilerplateRemoved: cleaned.removed,
 		});
 		if (quality !== null && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
 			return { outcome: 'rejected', quality };
