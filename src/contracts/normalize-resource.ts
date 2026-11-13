@@ -31,11 +31,9 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 		throw new TypeError('An untitled kind has no title or summary; every other Resource requires a title');
 	}
 	const tree = title ? bodyWithoutTitle(resource.tree, title) : resource.tree;
-	// The one place a Resource's Markdown is generated, for search, enrichment and LLM reads.
-	const content = stringifyMarkdown(tree);
 	const kindMetadata = RESOURCE_KINDS[resource.kind].metadata.parse(resource.kindMetadata);
 	// A post may be its media alone, such as a photo or GIF without a caption.
-	if (!content && !(kindMetadata && 'attachments' in kindMetadata && kindMetadata.attachments.length))
+	if (!stringifyMarkdown(tree) && !(kindMetadata && 'attachments' in kindMetadata && kindMetadata.attachments.length))
 		throw new TypeError('Resolved Resource requires content');
 	const source = resource.source.trim();
 	if (!source) throw new TypeError('Resolved Resource requires a source name');
@@ -66,7 +64,6 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 		...resource,
 		title,
 		summary,
-		content,
 		tree,
 		source,
 		resourceIdentifiers: identifiers,

@@ -1,9 +1,10 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
+import type { Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import { z } from 'zod';
 import type { AcquiredResource, PaperContentSource, ReadDocument } from '../contracts/acquired-resource';
-import { stringifyMarkdown } from '../contracts/markdown';
+import { cleanText, stringifyMarkdown } from '../contracts/markdown';
 import {
 	canonicalPaperUrl,
 	isPaperIdentifierScheme,
@@ -428,12 +429,13 @@ export function printedWorkMatch(printed: NonNullable<ReadDocument['printed']>, 
 }
 
 /** A document's opening as plain text: its byline, affiliation and venue line tell a generic title's work apart. */
-function documentLead(content: string) {
-	return content
-		.replace(/<[^>]*>|[*_#`>|[\]()]/g, ' ')
-		.replace(/\s+/g, ' ')
-		.trim()
-		.slice(0, DOCUMENT_LEAD_CHARS);
+function documentLead(tree: Root) {
+	let lead = '';
+	for (const block of tree.children) {
+		if (lead.length >= DOCUMENT_LEAD_CHARS) break;
+		lead += ` ${toString(block, { includeImageAlt: false })}`;
+	}
+	return cleanText(lead).slice(0, DOCUMENT_LEAD_CHARS);
 }
 
 /**
@@ -443,13 +445,13 @@ function documentLead(content: string) {
 export async function stageWorkCandidates(
 	step: WorkflowStep,
 	printed: NonNullable<ReadDocument['printed']>,
-	content: string,
+	tree: Root,
 	processingId: string,
 ) {
 	const dois = printedDois(printed);
 	if (!dois.length && !printed.title) return [];
 	return stepJson(step, 'find-work-candidates-v2', PAPER_METADATA_STEP, async () => {
-		const lead = documentLead(content);
+		const lead = documentLead(tree);
 		const found = await Promise.allSettled([
 			...dois.map((doi) => lookupDoiWork(doi)),
 			printed.title ? searchCrossrefWorks(printed.title) : [],

@@ -1,5 +1,5 @@
-// Core's one Markdown dialect (math, GFM, CJK-friendly emphasis): the Markdown written beside every
-// stored tree for search, enrichment and LLM reads, and the parser for sources that arrive as Markdown.
+// A Resource body's tree, and Core's one Markdown dialect (math, GFM, CJK-friendly emphasis): the Markdown a stored
+// tree is written out as for search, enrichment and LLM reads, and the parser for sources that arrive as Markdown.
 import type { Element, ElementContent } from 'hast';
 import { fromHtml } from 'hast-util-from-html';
 import { toHtml } from 'hast-util-to-html';
@@ -194,13 +194,21 @@ export function autolinkLiterals(tree: Nodes): void {
 	for (const transform of GFM_TRANSFORMS) transform(tree as Root);
 }
 
+/** Each body's Markdown, written out once: a body is not changed after it is built, a changed one is a new root. */
+const WRITTEN = new WeakMap<Root, string>();
+
 /**
- * Serializes `tree`, first turning bare URLs in its text into links in place, as GFM reads them from Markdown; left as
- * text, the serializer escapes them to `https\://` and they stop being links. The linked tree serializes the same, so a body's
- * Markdown, written beside its tree, may be generated again at any step.
+ * `tree` as Markdown, leaving it as it is. A bare URL in its text is escaped to `https\://`, so a body has its own
+ * linked already (`resourceBody`).
  */
 export function stringifyMarkdown(tree: Nodes): string {
-	autolinkLiterals(tree);
+	if (tree.type !== 'root') return writeMarkdown(tree);
+	let markdown = WRITTEN.get(tree);
+	if (markdown === undefined) WRITTEN.set(tree, (markdown = writeMarkdown(tree)));
+	return markdown;
+}
+
+function writeMarkdown(tree: Nodes): string {
 	return toMarkdown(tree, {
 		bullet: '-',
 		extensions: [mathToMarkdown(), GFM_TO_MARKDOWN, CJK_MARKDOWN, cjkFriendlyGfmStrikethroughToMarkdown()],
@@ -359,10 +367,11 @@ export function withoutPositions(node: Nodes): void {
 
 // A Resource body or translation as stored: its tree, built by an adapter.
 
-/** A body an adapter built as a tree, as stored: no positions, and adjacent citations as one `citeGroup`. */
+/** A body an adapter built as a tree, as stored: no positions, adjacent citations as one `citeGroup`, and bare URLs as links. */
 export function resourceBody(tree: Root): Root {
 	withoutPositions(tree);
 	groupCites(tree);
+	autolinkLiterals(tree);
 	return tree;
 }
 

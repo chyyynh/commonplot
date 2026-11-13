@@ -1,4 +1,6 @@
 import type { WorkflowStep } from 'cloudflare:workers';
+import type { Root } from 'mdast';
+import { stringifyMarkdown } from '../contracts/markdown';
 import { DETECTED_LANGUAGES } from '../contracts/resource-language';
 import { askJev, mostLikely } from '../services/jev';
 import { errorMessage } from '../services/response';
@@ -14,10 +16,10 @@ import { JEV_TEXT_CHARS, JUDGE_STEP } from './step';
 export async function stageLanguage(
 	env: CoreEnv,
 	step: WorkflowStep,
-	resource: Readonly<{ title: string | null; content: string }>,
+	resource: Readonly<{ title: string | null; tree: Root }>,
 	processingId: string,
 ): Promise<string> {
-	const text = `${resource.title ?? ''}\n\n${resource.content}`.trim();
+	const text = `${resource.title ?? ''}\n\n${stringifyMarkdown(resource.tree)}`.trim();
 	if (!/\p{L}/u.test(text)) return 'zxx';
 	const answer = await stepJson(step, 'identify-language-v1', JUDGE_STEP, async () => {
 		const { answers } = await askJev(env, { feature: 'resource-language', processing_id: processingId }, text.slice(0, JEV_TEXT_CHARS), {

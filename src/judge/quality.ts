@@ -1,4 +1,5 @@
 import type { WorkflowStep } from 'cloudflare:workers';
+import { stringifyMarkdown } from '../contracts/markdown';
 import type { NormalizedResource } from '../contracts/normalize-resource';
 import { QUALITY_QUESTION, qualityState } from '../contracts/quality';
 import { askJev } from '../services/jev';
@@ -17,7 +18,7 @@ export async function stageQuality(
 			const { answers } = await askJev(
 				env,
 				{ feature: 'resource-quality', processing_id: processingId },
-				qualityState(resource.title, resource.content),
+				qualityState(resource.title, stringifyMarkdown(resource.tree)),
 				{
 					save: QUALITY_QUESTION,
 				},

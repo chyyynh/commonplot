@@ -1,7 +1,6 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import type { Root } from 'mdast';
 import { BOILERPLATE_MAX_OWN, boilerplateCandidates, boilerplateQuestion, boilerplateState, withoutBlocks } from '../contracts/boilerplate';
-import { stringifyMarkdown } from '../contracts/markdown';
 import type { ResourceKind } from '../contracts/resource-kinds';
 import { askJev } from '../services/jev';
 import { errorMessage } from '../services/response';
@@ -42,7 +41,7 @@ export const hasBoilerplate = (resource: { kind: ResourceKind }) => resource.kin
  * An acquired article without what its site added to the page, and what was asked and removed. A failed judgement
  * leaves the article whole: cleaning never keeps one out.
  */
-export async function stageBoilerplate<T extends { kind: ResourceKind; title: string | null; tree: Root; content: string }>(
+export async function stageBoilerplate<T extends { kind: ResourceKind; title: string | null; tree: Root }>(
 	env: CoreEnv,
 	step: WorkflowStep,
 	resource: T,
@@ -58,5 +57,5 @@ export async function stageBoilerplate<T extends { kind: ResourceKind; title: st
 		});
 	const tree = withoutBlocks(resource.tree, found.removed);
 	if (!tree) return { resource, asked: found.asked, removed: 0 };
-	return { resource: { ...resource, tree, content: stringifyMarkdown(tree) }, asked: found.asked, removed: found.removed.length };
+	return { resource: { ...resource, tree }, asked: found.asked, removed: found.removed.length };
 }

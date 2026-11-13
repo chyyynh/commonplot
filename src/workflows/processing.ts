@@ -4,6 +4,7 @@ import { stageResourceAcquisition } from '../adapters/acquire';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
+import { stringifyMarkdown } from '../contracts/markdown';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { MONITOR_QUALITY_MIN } from '../contracts/quality';
 import { creatorName, type ResourceKind } from '../contracts/resource-kinds';
@@ -149,7 +150,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			resourceKind: resource.kind,
 			resourcePlatform: resource.resourcePlatform,
 			contentSource: resource.contentSource,
-			chars: resource.content.length,
+			chars: stringifyMarkdown(resource.tree).length,
 			quality,
 			boilerplateAsked: cleaned.asked,
 			boilerplateRemoved: cleaned.removed,
@@ -287,7 +288,12 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				step,
 				resourceId,
 				textHash,
-				{ ...hosted, description: hosted.summary, byline: hosted.creators.map(creatorName) },
+				{
+					...hosted,
+					content: stringifyMarkdown(hosted.tree),
+					description: hosted.summary,
+					byline: hosted.creators.map(creatorName),
+				},
 				derivation,
 				instanceId,
 			),

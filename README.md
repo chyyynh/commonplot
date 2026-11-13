@@ -24,7 +24,7 @@ Claude and ChatGPT.
 
 | Input | How it is acquired |
 | --- | --- |
-| Web page | Fetch, follow redirects, extract the article as Markdown; a PDF response goes to the PDF parser |
+| Web page | Fetch, follow redirects, extract the article as its document tree; a PDF response goes to the PDF parser |
 | PDF (link or upload) | Zotero document worker (a Cloudflare Container) for text, figures and bibliography; first-page identifiers resolved through OpenAlex or Crossref |
 | Paper | DOI, arXiv or OpenAlex identity → OpenAlex metadata and open-access full text; references searched on Crossref |
 | X / Twitter | twitterapi.io: post or article, media, and the link it shares |

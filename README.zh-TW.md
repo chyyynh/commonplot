@@ -22,7 +22,7 @@ Resource：抓取並解析內容，認出它是什麼（論文的 DOI、影片�
 
 | 輸入 | 怎麼取得 |
 | --- | --- |
-| 網頁 | 抓取、跟隨轉址，把正文轉成 Markdown；回應是 PDF 就交給 PDF parser |
+| 網頁 | 抓取、跟隨轉址，把正文轉成文件樹；回應是 PDF 就交給 PDF parser |
 | PDF（連結或上傳） | Zotero document worker（Cloudflare Container）取出正文、圖和參考文獻；第一頁的識別碼透過 OpenAlex 或 Crossref 確認 |
 | 論文 | DOI、arXiv 或 OpenAlex 識別碼 → OpenAlex 書目與開放取用全文；參考文獻到 Crossref 查 |
 | X / Twitter | twitterapi.io：貼文或長文、媒體，以及它分享的連結 |

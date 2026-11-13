@@ -144,7 +144,7 @@ function readableText(element: DomElement | null | undefined): string {
 	return cleanText(copy.textContent);
 }
 
-/** Convert arXiv's LaTeXML rendering to the Markdown shape PDF parsing produces. */
+/** Convert arXiv's LaTeXML rendering to the document shape PDF parsing produces. */
 function arxivHtmlDocument(html: string, url: string) {
 	const document = new DOMParser().parseFromString(html, 'text/html');
 	const article = document.querySelector('article.ltx_document');

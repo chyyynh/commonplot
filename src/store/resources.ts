@@ -230,11 +230,12 @@ async function writeCanonicalResource(
 		(SELECT MD5(jsonb_build_array(lang, title, content)::text) FROM incoming),
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
 	`;
-	const tree = resource.content ? JSON.stringify(resource.tree) : null;
+	const content = stringifyMarkdown(resource.tree);
+	const tree = content ? JSON.stringify(resource.tree) : null;
 	// The cleanup excludes the incoming language: no CTE deletes a row another CTE writes.
 	const written = await db.execute(sql`
 		WITH incoming AS (
-			SELECT ${resource.originalLang}::text AS lang, ${resource.title}::text AS title, ${resource.content}::text AS content
+			SELECT ${resource.originalLang}::text AS lang, ${resource.title}::text AS title, ${content}::text AS content
 		), written_resource AS (
 			${
 				!existing
@@ -533,10 +534,11 @@ async function claimRow(
 	const outcome: PersistOutcome =
 		target.kind === 'upload' ||
 		!root?.hasOriginal ||
-		(target.kind === 'existing' && (target.force || resource.content.length >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO)) ||
+		(target.kind === 'existing' &&
+			(target.force || stringifyMarkdown(resource.tree).length >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO)) ||
 		(target.kind === 'draft' &&
 			target.uploadId !== undefined &&
-			resource.content.length * MIN_REACQUIRED_CONTENT_RATIO > root.originalChars)
+			stringifyMarkdown(resource.tree).length * MIN_REACQUIRED_CONTENT_RATIO > root.originalChars)
 			? 'written'
 			: 'kept';
 	return { resourceId, root, outcome, subjectCandidates };
@@ -582,7 +584,7 @@ async function writeOriginal(
 				ON CONFLICT (scheme, value) DO NOTHING
 			`);
 		// A kept full text without a PDF of its own, such as arXiv HTML, still gains a copy of about its length for the PDF view.
-		if (resource.pdfHash && resource.content.length >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO)
+		if (resource.pdfHash && stringifyMarkdown(resource.tree).length >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO)
 			await tx.execute(sql`UPDATE resources SET pdf_hash = ${resource.pdfHash} WHERE id = ${resourceId}::uuid AND pdf_hash IS NULL`);
 	}
 	return null;

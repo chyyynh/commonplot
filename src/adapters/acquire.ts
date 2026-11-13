@@ -1,7 +1,6 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { AcquiredResource, AcquisitionInput, PlatformResource, ReadDocument } from '../contracts/acquired-resource';
-import { stringifyMarkdown } from '../contracts/markdown';
 import { normalizeAcquiredResource } from '../contracts/normalize-resource';
 import { paperIdentifiersFromIdentity } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
@@ -38,7 +37,7 @@ const PLATFORM_ACQUISITION: Record<
  */
 async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDocument, processingId: string): Promise<AcquiredResource> {
 	const { printed, ...read } = document;
-	const candidates = printed ? await stageWorkCandidates(step, printed, stringifyMarkdown(read.tree), processingId) : [];
+	const candidates = printed ? await stageWorkCandidates(step, printed, read.tree, processingId) : [];
 	const printedWork = printed ? printedWorkMatch(printed, candidates) : null;
 	const { kind, work } = await stageIdentify(env, step, document, printedWork ? [] : candidates, printedWork, processingId);
 	if (work) {
