@@ -15,7 +15,8 @@ const NULL_IMAGE_DIMENSIONS = { height: null, width: null } as const;
 const MAX_INLINE_IMAGES = 20;
 const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
 const IMAGE_UPLOAD_CONCURRENCY = 4;
-const INLINE_RASTER_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,([a-z0-9+/=]+)$/i;
+/** An embedded image Hosted Images takes: a raster, or an SVG, which it serves sanitized. */
+const INLINE_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml);base64,([a-z0-9+/=]+)$/i;
 const HOSTED_RESOURCE_IMAGE_PATTERN = /^https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+\/resource-[a-f0-9]{64}\/public$/;
 
 type ImageDimensions = Readonly<Pick<HostedResourceImage, 'height' | 'width'>>;
@@ -150,29 +151,29 @@ function markdownImages(node: Nodes, found: Image[] = []): Image[] {
 
 /**
  * Pages can embed images as `data:` URIs, which have no source to link. Hosted Images keeps
- * the first bounded set of raster images, rewritten in `tree`; the rest are dropped from it.
+ * the first `most` of them, rewritten in `tree`; the rest are dropped from it.
  */
-export async function rehostInlineImages(images: ImagesBinding, tree: Root): Promise<void> {
+export async function rehostInlineImages(images: ImagesBinding, tree: Root, most = MAX_INLINE_IMAGES): Promise<void> {
 	const inline = markdownImages(tree).filter((image) => image.url.startsWith('data:'));
 	if (!inline.length) return;
 	const kept = [
 		...new Set(
 			inline.flatMap((image) => {
-				const base64 = INLINE_RASTER_IMAGE.exec(image.url)?.[1];
+				const base64 = INLINE_IMAGE.exec(image.url)?.[1];
 				return base64 && Buffer.byteLength(base64, 'base64') <= MAX_INLINE_IMAGE_BYTES ? [image.url] : [];
 			}),
 		),
-	].slice(0, MAX_INLINE_IMAGES);
+	].slice(0, most);
 	const limit = pLimit(IMAGE_UPLOAD_CONCURRENCY);
 	const uploads = await Promise.all(
 		kept.map((dataUrl) =>
 			limit(async () => {
-				const bytes = new Uint8Array(Buffer.from(INLINE_RASTER_IMAGE.exec(dataUrl)![1]!, 'base64'));
+				const bytes = new Uint8Array(Buffer.from(INLINE_IMAGE.exec(dataUrl)![1]!, 'base64'));
 				// Content-addressed, so the same embedded image is stored once however often it is acquired.
 				// An image Images cannot read or store is dropped alone; the page still reads.
 				const url = await storedImage(images, `resource-${hash('sha256', bytes, 'hex')}`, async () => ({
 					bytes: bytes.buffer,
-					filename: 'inline-image',
+					filename: dataUrl.startsWith('data:image/svg+xml') ? 'inline-image.svg' : 'inline-image',
 				}))
 					.then(deliveryUrl)
 					.catch((error: unknown) => {

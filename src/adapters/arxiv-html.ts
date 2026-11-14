@@ -8,9 +8,11 @@ import { toString } from 'mdast-util-to-string';
 import { captionedFigure, carried, citeOf, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
+import { rehostInlineImages } from '../services/image-rehosting';
 import { crawlerUserAgent } from '../services/response';
 import { fetchOk, limitByteStream } from '../services/response';
 import { stepJson } from '../services/workflow-step';
+import { latexmlDrawings } from './latexml-drawing';
 
 const ARXIV_HTML_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '120 seconds' } as const;
 const ARXIV_HTML_TIMEOUT_MS = 60_000;
@@ -18,6 +20,9 @@ const ARXIV_HTML_MAX_BYTES = 40 * 1024 * 1024;
 const ARXIV_USER_AGENT = crawlerUserAgent();
 const MIN_ARXIV_BODY_CHARS = 2_000;
 const MAX_REFERENCES = 1_000;
+const DRAWING_DATA_URL = 'data:image/svg+xml;base64,';
+/** A paper draws more figures than a page embeds images; past this many the rest are dropped. */
+const MAX_DRAWINGS = 80;
 /** Front matter the paper's metadata already describes, and LaTeXML conversion residue. */
 const REMOVED_SELECTORS = [
 	'h1.ltx_title_document',
@@ -177,6 +182,19 @@ function arxivHtmlDocument(html: string, url: string) {
 	const referenceKeys = new Map(references.map(({ id }, index) => [id, String(index + 1)]));
 	const notes: { id: string; html: string }[] = [];
 
+	// A drawing set in the page becomes an image of its own file, hosted with the paper's other embedded images. The two
+	// parsers must agree on which drawings there are, or none is taken.
+	const pictures = [...article.querySelectorAll('svg.ltx_picture')].filter((picture) => !picture.parentElement?.closest('svg'));
+	const drawings = pictures.length ? latexmlDrawings(html) : [];
+	if (drawings.length === pictures.length) {
+		for (const [index, picture] of pictures.entries()) {
+			const drawing = drawings[index];
+			if (!drawing) continue;
+			const image = document.createElement('img', {});
+			image.setAttribute('src', `${DRAWING_DATA_URL}${Buffer.from(drawing).toString('base64')}`);
+			picture.replaceWith(image);
+		}
+	}
 	for (const element of article.querySelectorAll(REMOVED_SELECTORS)) element.remove();
 	// A listing is set a token a span, its lines numbered: its text is one code block, and one set inline is code.
 	for (const number of article.querySelectorAll('.ltx_tag_listingline')) number.remove();
@@ -266,12 +284,13 @@ function arxivHtmlDocument(html: string, url: string) {
 		object.replaceWith(image);
 	}
 	for (const image of article.querySelectorAll('img')) {
-		const source = URL.parse(image.getAttribute('src') ?? '', url);
-		if (!source || source.protocol !== 'https:') {
+		const drawn = image.getAttribute('src')?.startsWith(DRAWING_DATA_URL);
+		const source = drawn ? null : URL.parse(image.getAttribute('src') ?? '', url);
+		if (!drawn && (!source || source.protocol !== 'https:')) {
 			image.remove();
 			continue;
 		}
-		image.setAttribute('src', source.toString());
+		if (source) image.setAttribute('src', source.toString());
 		const alt = cleanText(image.getAttribute('alt'));
 		if (!alt || /^(?:Refer to caption|\[?Uncaptioned image\]?)$/u.test(alt))
 			image.setAttribute('alt', readableText(image.closest('figure')?.querySelector('figcaption')));
@@ -295,7 +314,7 @@ function arxivHtmlDocument(html: string, url: string) {
 	return { title, authors, tree: body, references: references.map(({ id: _id, ...reference }) => reference) };
 }
 
-async function fetchArxivHtml(arxivId: string) {
+async function fetchArxivHtml(env: CoreEnv, arxivId: string) {
 	// A 404 is a paper arXiv has no HTML rendering for.
 	const response = await fetchOk(`https://arxiv.org/html/${arxivId}`, {
 		label: 'arXiv HTML request',
@@ -308,12 +327,14 @@ async function fetchArxivHtml(arxivId: string) {
 	const body =
 		response.body &&
 		limitByteStream(response.body, ARXIV_HTML_MAX_BYTES, () => new NonRetryableError(`arXiv HTML exceeded ${ARXIV_HTML_MAX_BYTES} bytes`));
-	return arxivHtmlDocument(await new Response(body).text(), response.url || `https://arxiv.org/html/${arxivId}`);
+	const document = arxivHtmlDocument(await new Response(body).text(), response.url || `https://arxiv.org/html/${arxivId}`);
+	if (document) await rehostInlineImages(env.IMAGES, document.tree, MAX_DRAWINGS);
+	return document;
 }
 
 /** arXiv's own HTML rendering of the paper, as a paper's full text; null when arXiv has none. */
-export async function stageArxivHtmlAcquisition(step: WorkflowStep, arxivId: string) {
-	const document = await stepJson(step, 'acquire-arxiv-html-v8', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
+export async function stageArxivHtmlAcquisition(env: CoreEnv, step: WorkflowStep, arxivId: string) {
+	const document = await stepJson(step, 'acquire-arxiv-html-v9', ARXIV_HTML_STEP, () => fetchArxivHtml(env, arxivId));
 	if (!document) return null;
 	const { authors, ...fullText } = document;
 	return { ...fullText, creators: authors.map((literal) => ({ role: 'author' as const, literal })) };

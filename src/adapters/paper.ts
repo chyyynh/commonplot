@@ -255,9 +255,9 @@ async function stagePaperMetadata(env: CoreEnv, step: WorkflowStep, input: { ide
 }
 
 /** arXiv's HTML rendering, which needs no metadata, so a paper OpenAlex has not indexed yet still reads. */
-async function stageArxivFullText(step: WorkflowStep, arxivId: string, processingId: string) {
+async function stageArxivFullText(env: CoreEnv, step: WorkflowStep, arxivId: string, processingId: string) {
 	try {
-		return await stageArxivHtmlAcquisition(step, arxivId);
+		return await stageArxivHtmlAcquisition(env, step, arxivId);
 	} catch (error) {
 		console.error({
 			tag: 'PAPER_CONTENT',
@@ -363,7 +363,7 @@ export async function stagePaper(
 	// serve it), a licensed PDF, then the paper's web page.
 	const readFullText = async () => {
 		if (input.pdf) return checked(input.pdf, 'pdf');
-		const html = identity.arxivId ? await stageArxivFullText(step, identity.arxivId, processingId) : null;
+		const html = identity.arxivId ? await stageArxivFullText(env, step, identity.arxivId, processingId) : null;
 		if (html) return { text: html as FullText, source: 'arxiv_html' as const };
 		const { storedPdfHash } = input;
 		const stored = storedPdfHash
