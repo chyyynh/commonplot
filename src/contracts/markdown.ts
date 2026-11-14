@@ -574,22 +574,35 @@ function allowedUrl(url: string, schemes: ReadonlySet<string>): boolean {
  */
 function withSafeUrls(node: Parents): void {
 	node.children = (node.children as Nodes[]).flatMap((child): Nodes[] => {
-		if ('children' in child) withSafeUrls(child);
+		if (child.type === 'link') withSafeUrls(child);
 		if (child.type === 'link') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : child.children;
 		if (child.type === 'definition') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : [];
 		if (child.type === 'image') return allowedUrl(child.url, IMAGE_SCHEMES) ? [child] : [];
+		if (!('children' in child)) return [child];
+		const held = child.children.length;
+		withSafeUrls(child);
 		// A paragraph that was only such an image has nothing left to say.
-		return child.type === 'paragraph' && !child.children.length ? [] : [child];
+		return child.type === 'paragraph' && held && !child.children.length ? [] : [child];
 	}) as typeof node.children;
 }
 
 /**
- * A body an adapter built as a tree, as stored: no positions or parser hints, only links and images of the web,
- * adjacent citations as one `citeGroup`, and bare URLs as links.
+ * `tree` as a body may be shown: without what a parser left on its nodes, which a renderer would take for the
+ * element to draw, and with only links and images of the web. A stored body is already so; a reader applies it again
+ * to whatever tree it is handed.
  */
-export function resourceBody(tree: Root): Root {
+export function safeBody(tree: Root): Root {
 	withoutSourceData(tree);
 	withSafeUrls(tree);
+	return tree;
+}
+
+/**
+ * A body an adapter built as a tree, as stored: safe to show, adjacent citations as one `citeGroup`, and bare URLs
+ * as links.
+ */
+export function resourceBody(tree: Root): Root {
+	safeBody(tree);
 	groupCites(tree);
 	autolinkLiterals(tree);
 	return tree;
