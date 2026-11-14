@@ -3,7 +3,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Element as HastElement } from 'hast';
 import { toText } from 'hast-util-to-text';
 import { DOMParser } from 'linkedom';
-import type { FootnoteDefinition, PhrasingContent, Root } from 'mdast';
+import type { FootnoteDefinition, Nodes, Parents, PhrasingContent, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import { captionedFigure, carried, citeOf, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
@@ -96,8 +96,26 @@ function bibliography(document: Dom) {
 	});
 }
 
+/** Typewriter text set a word a span reads as one run of code, not a row of them. */
+function joinCode(node: Parents): void {
+	const children: Nodes[] = [];
+	for (const child of node.children as Nodes[]) {
+		const previous = children.at(-1);
+		const before = children.at(-2);
+		if (child.type === 'inlineCode' && previous?.type === 'inlineCode') previous.value += child.value;
+		else if (child.type === 'inlineCode' && previous?.type === 'text' && !previous.value.trim() && before?.type === 'inlineCode') {
+			before.value += previous.value + child.value;
+			children.pop();
+		} else {
+			if ('children' in child) joinCode(child);
+			children.push(child);
+		}
+	}
+	node.children = children as typeof node.children;
+}
+
 function arxivMdast(html: string): Root {
-	return htmlToMdast(html, {
+	const tree = htmlToMdast(html, {
 		handlers: {
 			figure: captionedFigure,
 			span(state, node: HastElement) {
@@ -117,6 +135,8 @@ function arxivMdast(html: string): Root {
 			},
 		},
 	});
+	joinCode(tree);
+	return tree;
 }
 
 /** Visible text with math as its TeX source, for image descriptions. */
@@ -158,6 +178,23 @@ function arxivHtmlDocument(html: string, url: string) {
 	const notes: { id: string; html: string }[] = [];
 
 	for (const element of article.querySelectorAll(REMOVED_SELECTORS)) element.remove();
+	// A listing is set a token a span, its lines numbered: its text is one code block, and one set inline is code.
+	for (const number of article.querySelectorAll('.ltx_tag_listingline')) number.remove();
+	for (const listing of article.querySelectorAll('div.ltx_listing')) {
+		const code = document.createElement('code', {});
+		// A line's own text is in its spans; what lies between them is the page's indentation.
+		code.textContent = [...listing.querySelectorAll('.ltx_listingline')]
+			.map((line) => [...line.children].map((token) => token.textContent ?? '').join(''))
+			.join('\n');
+		const block = document.createElement('pre', {});
+		block.append(code);
+		listing.replaceWith(block);
+	}
+	for (const line of article.querySelectorAll('.ltx_listingline')) {
+		const code = document.createElement('code', {});
+		code.textContent = line.textContent ?? '';
+		line.replaceWith(code);
+	}
 	// LaTeXML prints each item's bullet or number as text, which the list itself already shows; a label an author
 	// chose, such as "(a)", stays.
 	for (const tag of article.querySelectorAll('li > .ltx_tag_item')) {
