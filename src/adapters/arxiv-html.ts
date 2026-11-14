@@ -184,7 +184,7 @@ function drawnText(document: Dom, drawing: DomElement, tag: 'blockquote' | 'div'
 		if (!inner.isConnected || inner.parentElement?.closest('svg')) continue;
 		unwrapped(inner).replaceWith(drawnText(document, inner, 'div'));
 	}
-	for (const piece of Array.from(box.children)) {
+	for (const piece of Array.from(box.children) as DomElement[]) {
 		// A line of verbatim text is a paragraph of its own, and an empty one a blank line.
 		const lines = [...piece.querySelectorAll('.ltx_p')].filter((line) => !line.parentElement?.closest('.ltx_p'));
 		if (lines.length && lines.every((line) => !cleanText(line.textContent) || line.querySelector('.ltx_verbatim'))) {
