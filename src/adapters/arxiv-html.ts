@@ -20,6 +20,9 @@ const ARXIV_USER_AGENT = crawlerUserAgent();
 const MIN_ARXIV_BODY_CHARS = 2_000;
 const MAX_REFERENCES = 1_000;
 const MAX_FIGURE_ALT_CHARS = 500;
+/** A drawing is a box of text when one of its pieces of text is this long and this share of all it holds. */
+const BOXED_TEXT_MIN_CHARS = 100;
+const BOXED_TEXT_MIN_SHARE = 0.75;
 /** The PDF is parsed and its figures drawn by a container that may be starting. */
 const PDF_FIGURES_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
 /** Front matter the paper's metadata already describes, and LaTeXML conversion residue. */
@@ -35,8 +38,9 @@ const REMOVED_SELECTORS = [
 	'.ltx_bibliography',
 	'.ltx_pagination',
 	'.ltx_rule',
-	// linkedom writes an empty <span> inside <svg> as self-closing, which HTML parsers read as open: the <svg> never
-	// ends, and every section after it would vanish with the figure.
+	// A drawing LaTeX made, its text astray in the page; one that only frames text is already that text
+	// (`unboxText`). linkedom also writes an empty <span> inside <svg> as self-closing, which HTML parsers read as
+	// open: the <svg> never ends, and every section after it would vanish with the figure.
 	'svg',
 	'script',
 	'style',
@@ -163,6 +167,51 @@ function readableText(element: DomElement | null | undefined): string {
 	return cleanText(copy.textContent);
 }
 
+/**
+ * A framed box of text (a prompt, a takeaway, a problem statement) reaches the page as a drawing: the frame, and the
+ * text as page markup set inside it. That text is the paper's own, so the box becomes a quotation of it, or a code
+ * block where the paper set it verbatim. A diagram's text is many short labels, and stays with its drawing.
+ */
+function unboxText(document: Dom, article: DomElement): void {
+	for (const drawing of article.querySelectorAll('svg')) {
+		const texts = [...drawing.querySelectorAll('foreignObject')];
+		const lengths = texts.map((text) => cleanText(text.textContent).length);
+		const longest = Math.max(0, ...lengths);
+		if (longest < BOXED_TEXT_MIN_CHARS || longest < BOXED_TEXT_MIN_SHARE * lengths.reduce((sum, length) => sum + length, 0)) continue;
+		const quote = document.createElement('blockquote', {});
+		for (const text of texts) {
+			// A line of verbatim text is a paragraph of its own, and an empty one a blank line.
+			const lines = [...text.querySelectorAll('.ltx_p')].filter((line) => !line.parentElement?.closest('.ltx_p'));
+			if (lines.length && lines.every((line) => !cleanText(line.textContent) || line.querySelector('.ltx_verbatim'))) {
+				const code = document.createElement('code', {});
+				code.textContent = lines.map((line) => (line.textContent ?? '').replace(/\s*\n\s*/gu, '').trimEnd()).join('\n');
+				const block = document.createElement('pre', {});
+				block.append(code);
+				quote.append(block);
+				continue;
+			}
+			// The page sets a box's paragraphs and listings as spans, since they stand inside a drawing.
+			for (const [selector, tag] of [
+				['span.ltx_p', 'p'],
+				['span.ltx_listing', 'div'],
+			] as const) {
+				for (const span of text.querySelectorAll(selector)) {
+					if (span.querySelector(selector)) continue;
+					const block = document.createElement(tag, {});
+					block.setAttribute('class', span.getAttribute('class') ?? '');
+					block.append(...span.childNodes);
+					span.replaceWith(block);
+				}
+			}
+			quote.append(...text.childNodes);
+		}
+		const only = quote.children.length === 1 && quote.firstElementChild?.tagName === 'PRE' ? quote.firstElementChild : quote;
+		const wrapper = drawing.parentElement;
+		// The page wraps a drawing in an inline box, which a quotation cannot stand inside.
+		(wrapper?.classList.contains('ltx_inline-block') && wrapper.children.length === 1 ? wrapper : drawing).replaceWith(only);
+	}
+}
+
 /** Convert arXiv's LaTeXML rendering to the document shape PDF parsing produces. */
 function arxivHtmlDocument(html: string, url: string) {
 	const document = new DOMParser().parseFromString(html, 'text/html');
@@ -189,6 +238,7 @@ function arxivHtmlDocument(html: string, url: string) {
 	const referenceKeys = new Map(references.map(({ id }, index) => [id, String(index + 1)]));
 	const notes: { id: string; html: string }[] = [];
 
+	unboxText(document, article);
 	for (const element of article.querySelectorAll(REMOVED_SELECTORS)) element.remove();
 	// A listing is set a token a span, its lines numbered: its text is one code block, and one set inline is code.
 	for (const number of article.querySelectorAll('.ltx_tag_listingline')) number.remove();
@@ -217,9 +267,10 @@ function arxivHtmlDocument(html: string, url: string) {
 		replacement.textContent = cleanText(heading.textContent) || 'Abstract';
 		heading.replaceWith(replacement);
 	}
-	// Display equations are tables of cells; one TeX block per equation keeps its number as \tag.
-	for (const table of article.querySelectorAll('table.ltx_equation, table.ltx_equationgroup')) {
-		const rows = [...table.querySelectorAll('tr')]
+	// Display equations are tables of cells (of spans, in a box of text); one TeX block per equation keeps its number
+	// as \tag.
+	for (const table of article.querySelectorAll('.ltx_eqn_table')) {
+		const rows = [...table.querySelectorAll('.ltx_eqn_row')]
 			.map((row) => [...row.querySelectorAll('math')].map(mathTex).filter(Boolean).join(' '))
 			.filter(Boolean);
 		const tag = cleanText(table.querySelector('.ltx_tag_equation')?.textContent).replace(/^\((.*)\)$/u, '$1');
@@ -327,7 +378,7 @@ async function fetchArxivHtml(arxivId: string) {
 function figuresWithoutPictures(tree: Root): Map<string, Container> {
 	const figures = new Map<string, Container>();
 	const shown = (node: Nodes): boolean =>
-		['image', 'table', 'code', 'math'].includes(node.type) || ('children' in node && node.children.some(shown));
+		['image', 'table', 'code', 'math', 'blockquote'].includes(node.type) || ('children' in node && node.children.some(shown));
 	const visit = (node: Nodes) => {
 		if (node.type === 'container' && node.kind === 'figure') {
 			const caption = node.children.find((child) => child.type === 'caption');
