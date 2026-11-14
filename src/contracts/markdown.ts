@@ -555,9 +555,41 @@ function withoutSourceData(node: Nodes): void {
 
 // A Resource body or translation as stored: its tree, built by an adapter.
 
-/** A body an adapter built as a tree, as stored: no positions or parser hints, adjacent citations as one `citeGroup`, and bare URLs as links. */
+/** Where a link may lead and what an image may load; a URL without a scheme is relative to its page. */
+const LINK_SCHEMES = new Set(['http', 'https', 'mailto']);
+const IMAGE_SCHEMES = new Set(['http', 'https']);
+
+function allowedUrl(url: string, schemes: ReadonlySet<string>): boolean {
+	// A browser reads a scheme through the whitespace and control characters written into it.
+	const written = [...url].filter((character) => character > ' ').join('');
+	const colon = written.indexOf(':');
+	const path = written.search(/[/?#]/u);
+	return colon < 0 || (path >= 0 && path < colon) || schemes.has(written.slice(0, colon).toLowerCase());
+}
+
+/**
+ * A body's links and images are a page's own, and a page may write one that runs script where it is opened
+ * (`javascript:`) or carries its bytes (`data:`). A link that leads anywhere else than the web or a mailbox stays as
+ * its words, and an image from anywhere else than the web is left out, so a body is safe wherever it is shown.
+ */
+function withSafeUrls(node: Parents): void {
+	node.children = (node.children as Nodes[]).flatMap((child): Nodes[] => {
+		if ('children' in child) withSafeUrls(child);
+		if (child.type === 'link') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : child.children;
+		if (child.type === 'definition') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : [];
+		if (child.type === 'image') return allowedUrl(child.url, IMAGE_SCHEMES) ? [child] : [];
+		// A paragraph that was only such an image has nothing left to say.
+		return child.type === 'paragraph' && !child.children.length ? [] : [child];
+	}) as typeof node.children;
+}
+
+/**
+ * A body an adapter built as a tree, as stored: no positions or parser hints, only links and images of the web,
+ * adjacent citations as one `citeGroup`, and bare URLs as links.
+ */
 export function resourceBody(tree: Root): Root {
 	withoutSourceData(tree);
+	withSafeUrls(tree);
 	groupCites(tree);
 	autolinkLiterals(tree);
 	return tree;
