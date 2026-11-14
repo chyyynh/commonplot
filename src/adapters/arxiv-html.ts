@@ -1,8 +1,9 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { Element as HastElement } from 'hast';
+import { toText } from 'hast-util-to-text';
 import { DOMParser } from 'linkedom';
-import type { FootnoteDefinition, Root } from 'mdast';
+import type { FootnoteDefinition, PhrasingContent, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import { captionedFigure, carried, citeOf, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
@@ -104,7 +105,15 @@ function arxivMdast(html: string): Root {
 				if (typeof dataMath === 'string') return { type: dataDisplay === 'block' ? 'math' : 'inlineMath', value: dataMath };
 				if (typeof dataCites === 'string') return dataCites.split(' ').map((ordinal) => carried(citeOf(Number(ordinal))));
 				if (typeof dataNote === 'string') return { type: 'footnoteReference', identifier: dataNote };
-				return state.all(node);
+				// LaTeXML sets \textbf, \textit and \texttt as classes on a span.
+				const fonts = Array.isArray(node.properties.className) ? node.properties.className : [];
+				if (fonts.includes('ltx_font_typewriter') && !node.children.some((child) => child.type === 'element'))
+					return { type: 'inlineCode', value: toText(node) };
+				let children = state.all(node) as PhrasingContent[];
+				if (!children.some((child) => child.type !== 'text' || child.value.trim())) return children;
+				if (fonts.includes('ltx_font_italic')) children = [{ type: 'emphasis', children }];
+				if (fonts.includes('ltx_font_bold')) children = [{ type: 'strong', children }];
+				return children;
 			},
 		},
 	});
@@ -149,6 +158,11 @@ function arxivHtmlDocument(html: string, url: string) {
 	const notes: { id: string; html: string }[] = [];
 
 	for (const element of article.querySelectorAll(REMOVED_SELECTORS)) element.remove();
+	// LaTeXML prints each item's bullet or number as text, which the list itself already shows; a label an author
+	// chose, such as "(a)", stays.
+	for (const tag of article.querySelectorAll('li > .ltx_tag_item')) {
+		if (/^(?:[•∙◦–\-*]?|\(?\d+[.)]?)$/u.test(cleanText(tag.textContent))) tag.remove();
+	}
 	for (const heading of article.querySelectorAll('h6.ltx_title_abstract')) {
 		const replacement = document.createElement('h2', {});
 		replacement.textContent = cleanText(heading.textContent) || 'Abstract';
