@@ -5,14 +5,13 @@ import { toText } from 'hast-util-to-text';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Nodes, Parents, PhrasingContent, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
-import { captionedFigure, carried, citeOf, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
+import { type Container, captionedFigure, carried, citeOf, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
-import { rehostInlineImages } from '../services/image-rehosting';
 import { crawlerUserAgent } from '../services/response';
-import { fetchOk, limitByteStream } from '../services/response';
+import { errorMessage, fetchOk, limitByteStream } from '../services/response';
 import { stepJson } from '../services/workflow-step';
-import { latexmlDrawings } from './latexml-drawing';
+import { hostPdfFigures, MAX_PDF_BYTES } from '../services/zotero-sdt-service.ts';
 
 const ARXIV_HTML_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '120 seconds' } as const;
 const ARXIV_HTML_TIMEOUT_MS = 60_000;
@@ -20,9 +19,9 @@ const ARXIV_HTML_MAX_BYTES = 40 * 1024 * 1024;
 const ARXIV_USER_AGENT = crawlerUserAgent();
 const MIN_ARXIV_BODY_CHARS = 2_000;
 const MAX_REFERENCES = 1_000;
-const DRAWING_DATA_URL = 'data:image/svg+xml;base64,';
-/** A paper draws more figures than a page embeds images; past this many the rest are dropped. */
-const MAX_DRAWINGS = 80;
+const MAX_FIGURE_ALT_CHARS = 500;
+/** The PDF is parsed and its figures drawn by a container that may be starting. */
+const PDF_FIGURES_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
 /** Front matter the paper's metadata already describes, and LaTeXML conversion residue. */
 const REMOVED_SELECTORS = [
 	'h1.ltx_title_document',
@@ -182,19 +181,6 @@ function arxivHtmlDocument(html: string, url: string) {
 	const referenceKeys = new Map(references.map(({ id }, index) => [id, String(index + 1)]));
 	const notes: { id: string; html: string }[] = [];
 
-	// A drawing set in the page becomes an image of its own file, hosted with the paper's other embedded images. The two
-	// parsers must agree on which drawings there are, or none is taken.
-	const pictures = [...article.querySelectorAll('svg.ltx_picture')].filter((picture) => !picture.parentElement?.closest('svg'));
-	const drawings = pictures.length ? latexmlDrawings(html) : [];
-	if (drawings.length === pictures.length) {
-		for (const [index, picture] of pictures.entries()) {
-			const drawing = drawings[index];
-			if (!drawing) continue;
-			const image = document.createElement('img', {});
-			image.setAttribute('src', `${DRAWING_DATA_URL}${Buffer.from(drawing).toString('base64')}`);
-			picture.replaceWith(image);
-		}
-	}
 	for (const element of article.querySelectorAll(REMOVED_SELECTORS)) element.remove();
 	// A listing is set a token a span, its lines numbered: its text is one code block, and one set inline is code.
 	for (const number of article.querySelectorAll('.ltx_tag_listingline')) number.remove();
@@ -284,13 +270,12 @@ function arxivHtmlDocument(html: string, url: string) {
 		object.replaceWith(image);
 	}
 	for (const image of article.querySelectorAll('img')) {
-		const drawn = image.getAttribute('src')?.startsWith(DRAWING_DATA_URL);
-		const source = drawn ? null : URL.parse(image.getAttribute('src') ?? '', url);
-		if (!drawn && (!source || source.protocol !== 'https:')) {
+		const source = URL.parse(image.getAttribute('src') ?? '', url);
+		if (!source || source.protocol !== 'https:') {
 			image.remove();
 			continue;
 		}
-		if (source) image.setAttribute('src', source.toString());
+		image.setAttribute('src', source.toString());
 		const alt = cleanText(image.getAttribute('alt'));
 		if (!alt || /^(?:Refer to caption|\[?Uncaptioned image\]?)$/u.test(alt))
 			image.setAttribute('alt', readableText(image.closest('figure')?.querySelector('figcaption')));
@@ -314,7 +299,7 @@ function arxivHtmlDocument(html: string, url: string) {
 	return { title, authors, tree: body, references: references.map(({ id: _id, ...reference }) => reference) };
 }
 
-async function fetchArxivHtml(env: CoreEnv, arxivId: string) {
+async function fetchArxivHtml(arxivId: string) {
 	// A 404 is a paper arXiv has no HTML rendering for.
 	const response = await fetchOk(`https://arxiv.org/html/${arxivId}`, {
 		label: 'arXiv HTML request',
@@ -327,15 +312,66 @@ async function fetchArxivHtml(env: CoreEnv, arxivId: string) {
 	const body =
 		response.body &&
 		limitByteStream(response.body, ARXIV_HTML_MAX_BYTES, () => new NonRetryableError(`arXiv HTML exceeded ${ARXIV_HTML_MAX_BYTES} bytes`));
-	const document = arxivHtmlDocument(await new Response(body).text(), response.url || `https://arxiv.org/html/${arxivId}`);
-	if (document) await rehostInlineImages(env.IMAGES, document.tree, MAX_DRAWINGS);
-	return document;
+	return arxivHtmlDocument(await new Response(body).text(), response.url || `https://arxiv.org/html/${arxivId}`);
+}
+
+/** The body's numbered figures that hold a caption and nothing to look at, by the name a PDF's figures go by. */
+function figuresWithoutPictures(tree: Root): Map<string, Container> {
+	const figures = new Map<string, Container>();
+	const shown = (node: Nodes): boolean =>
+		['image', 'table', 'code', 'math'].includes(node.type) || ('children' in node && node.children.some(shown));
+	const visit = (node: Nodes) => {
+		if (node.type === 'container' && node.kind === 'figure') {
+			const caption = node.children.find((child) => child.type === 'caption');
+			const number = /^(?:figure|fig\.?)\s*(\d+(?:\.\d+)*)/iu.exec(caption ? cleanText(toString(caption)) : '')?.[1];
+			if (number && !figures.has(`Figure ${number}`) && !shown({ ...node, children: node.children.filter((child) => child !== caption) }))
+				figures.set(`Figure ${number}`, node);
+			// A figure's panels are part of it, not figures to fill themselves.
+			return;
+		}
+		if ('children' in node) for (const child of node.children) visit(child);
+	};
+	visit(tree);
+	return figures;
+}
+
+/**
+ * arXiv's HTML does not draw every figure: a picture LaTeX itself draws (TikZ, pgfplots) comes out as markup of the
+ * page with its text astray, which is not kept. Those figures take their pictures from the paper's PDF, where they are
+ * as the authors set them. Without the PDF they stay a caption alone.
+ */
+async function stagePdfFigures(env: CoreEnv, step: WorkflowStep, arxivId: string, tree: Root): Promise<void> {
+	const figures = figuresWithoutPictures(tree);
+	if (!figures.size) return;
+	try {
+		const hosted = await stepJson(step, 'arxiv-pdf-figures-v1', PDF_FIGURES_STEP, async () => {
+			const response = await fetchOk(`https://arxiv.org/pdf/${arxivId}`, {
+				label: 'arXiv PDF request',
+				timeoutMs: ARXIV_HTML_TIMEOUT_MS,
+				permanent: [400, 403, 404, 410],
+				headers: { Accept: 'application/pdf', 'User-Agent': ARXIV_USER_AGENT },
+			});
+			if (!response.body) throw new Error('arXiv PDF response has no body');
+			const body = limitByteStream(response.body, MAX_PDF_BYTES, () => new NonRetryableError(`arXiv PDF exceeded ${MAX_PDF_BYTES} bytes`));
+			return hostPdfFigures(env, await new Response(body).arrayBuffer(), [...figures.keys()], `arXiv PDF ${arxivId}`);
+		});
+		for (const [name, figure] of figures) {
+			const url = hosted[name];
+			if (!url) continue;
+			const caption = figure.children.find((child) => child.type === 'caption');
+			const alt = caption ? cleanText(toString(caption)).slice(0, MAX_FIGURE_ALT_CHARS) : name;
+			figure.children.unshift({ type: 'paragraph', children: [{ type: 'image', url, alt }] });
+		}
+	} catch (error) {
+		console.warn({ tag: 'PAPER_CONTENT', event: 'arxiv_pdf_figures_failed', arxiv_id: arxivId, error: errorMessage(error) });
+	}
 }
 
 /** arXiv's own HTML rendering of the paper, as a paper's full text; null when arXiv has none. */
 export async function stageArxivHtmlAcquisition(env: CoreEnv, step: WorkflowStep, arxivId: string) {
-	const document = await stepJson(step, 'acquire-arxiv-html-v9', ARXIV_HTML_STEP, () => fetchArxivHtml(env, arxivId));
+	const document = await stepJson(step, 'acquire-arxiv-html-v8', ARXIV_HTML_STEP, () => fetchArxivHtml(arxivId));
 	if (!document) return null;
+	await stagePdfFigures(env, step, arxivId, document.tree);
 	const { authors, ...fullText } = document;
 	return { ...fullText, creators: authors.map((literal) => ({ role: 'author' as const, literal })) };
 }

@@ -15,8 +15,7 @@ const NULL_IMAGE_DIMENSIONS = { height: null, width: null } as const;
 const MAX_INLINE_IMAGES = 20;
 const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
 const IMAGE_UPLOAD_CONCURRENCY = 4;
-/** An embedded image Hosted Images takes: a raster, or an SVG, which it serves sanitized. */
-const INLINE_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml);base64,([a-z0-9+/=]+)$/i;
+const INLINE_RASTER_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,([a-z0-9+/=]+)$/i;
 const HOSTED_RESOURCE_IMAGE_PATTERN = /^https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+\/resource-[a-f0-9]{64}\/public$/;
 
 type ImageDimensions = Readonly<Pick<HostedResourceImage, 'height' | 'width'>>;
@@ -143,6 +142,16 @@ async function rehostResourceImage(images: ImagesBinding, sourceUrl: string): Pr
 	return { deliveryUrl: deliveryUrl(image), sourceUrl, ...(await hostedDimensions(images, image, sourceUrl)) };
 }
 
+/** An image Core made itself, such as a figure cropped from a PDF, as a hosted one: stored once by its bytes. */
+export async function hostImageBytes(images: ImagesBinding, bytes: Uint8Array, filename: string): Promise<string> {
+	const image = await storedImage(images, `resource-${hash('sha256', bytes, 'hex')}`, async () => ({
+		// A copy: a Node buffer may be a view of a larger pooled one.
+		bytes: bytes.slice().buffer,
+		filename,
+	}));
+	return deliveryUrl(image);
+}
+
 function markdownImages(node: Nodes, found: Image[] = []): Image[] {
 	if (node.type === 'image') found.push(node);
 	if ('children' in node) for (const child of node.children) markdownImages(child, found);
@@ -151,29 +160,29 @@ function markdownImages(node: Nodes, found: Image[] = []): Image[] {
 
 /**
  * Pages can embed images as `data:` URIs, which have no source to link. Hosted Images keeps
- * the first `most` of them, rewritten in `tree`; the rest are dropped from it.
+ * the first bounded set of raster images, rewritten in `tree`; the rest are dropped from it.
  */
-export async function rehostInlineImages(images: ImagesBinding, tree: Root, most = MAX_INLINE_IMAGES): Promise<void> {
+export async function rehostInlineImages(images: ImagesBinding, tree: Root): Promise<void> {
 	const inline = markdownImages(tree).filter((image) => image.url.startsWith('data:'));
 	if (!inline.length) return;
 	const kept = [
 		...new Set(
 			inline.flatMap((image) => {
-				const base64 = INLINE_IMAGE.exec(image.url)?.[1];
+				const base64 = INLINE_RASTER_IMAGE.exec(image.url)?.[1];
 				return base64 && Buffer.byteLength(base64, 'base64') <= MAX_INLINE_IMAGE_BYTES ? [image.url] : [];
 			}),
 		),
-	].slice(0, most);
+	].slice(0, MAX_INLINE_IMAGES);
 	const limit = pLimit(IMAGE_UPLOAD_CONCURRENCY);
 	const uploads = await Promise.all(
 		kept.map((dataUrl) =>
 			limit(async () => {
-				const bytes = new Uint8Array(Buffer.from(INLINE_IMAGE.exec(dataUrl)![1]!, 'base64'));
+				const bytes = new Uint8Array(Buffer.from(INLINE_RASTER_IMAGE.exec(dataUrl)![1]!, 'base64'));
 				// Content-addressed, so the same embedded image is stored once however often it is acquired.
 				// An image Images cannot read or store is dropped alone; the page still reads.
 				const url = await storedImage(images, `resource-${hash('sha256', bytes, 'hex')}`, async () => ({
 					bytes: bytes.buffer,
-					filename: dataUrl.startsWith('data:image/svg+xml') ? 'inline-image.svg' : 'inline-image',
+					filename: 'inline-image',
 				}))
 					.then(deliveryUrl)
 					.catch((error: unknown) => {

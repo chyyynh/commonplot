@@ -6,6 +6,7 @@ import type { ReadDocument } from '../contracts/acquired-resource.ts';
 import { paperIdentityFromText } from '../contracts/paper-identity.ts';
 import { blobKey, storedPdfCropUrlPrefix, structuredPdfCropKey, structuredPdfDocumentKey, PDF_MIME } from '../contracts/storage-keys.ts';
 import { coreExports } from '../exports.ts';
+import { hostImageBytes } from './image-rehosting.ts';
 import { errorMessage, limitByteStream, readBoundedResponseText, statusError } from './response.ts';
 import { stepJson } from './workflow-step.ts';
 
@@ -23,6 +24,8 @@ const SOURCE_CROP_ARTIFACT_VERSION = 'commonplot-zotero-source-crop-v2';
 const ZOTERO_SDT_CONTAINER_NAME = 'structured-pdf-v1';
 const ZOTERO_SDT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 const CROP_BATCH_SIZE = 8;
+/** PDF points. */
+const FIGURE_MARGIN = 8;
 const MAX_CROP_PNG_BYTES = 8 * 1024 * 1024;
 const MAX_CROP_ROW_BYTES = Math.ceil(MAX_CROP_PNG_BYTES / 3) * 4 + 4_096;
 const PDF_PARSE_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
@@ -134,6 +137,62 @@ export async function renderPdfArea(
 	for await (const row of await requestCropRows(input, byteLength, [{ id: 'area', ...area }]))
 		return cropRowPng(row as Record<string, unknown>);
 	throw new Error('Zotero crop batch returned nothing');
+}
+
+/**
+ * The pictures of a PDF's numbered figures (`Figure 3`), cropped from its pages and hosted as images, for a paper read
+ * from a rendering that could not draw them. A figure of panels is one picture, the box around them. The PDF is read
+ * and let go: nothing of it is stored.
+ */
+export async function hostPdfFigures(
+	env: CoreEnv,
+	pdf: ArrayBuffer,
+	figureIds: readonly string[],
+	sourceLabel: string,
+): Promise<Record<string, string>> {
+	const stream = () => new Blob([pdf]).stream();
+	const document = await parsePdfArtifactStream(stream(), pdf.byteLength, sourceLabel);
+	const { crops } = normalizeStructuredPdf(document, '');
+	const areas = figureIds.flatMap((figureId) => {
+		const [first, ...rest] = crops.filter((crop) => crop.figureId === figureId);
+		if (!first) return [];
+		const panels = [first, ...rest.filter((crop) => crop.pageIndex === first.pageIndex)];
+		// A picture's box is its marks' and may shave a label at its edge: it gets a margin, less below, where its caption is.
+		const [left = -Infinity, low = -Infinity, right = Infinity, high = Infinity] = document.catalog.pages[first.pageIndex]?.viewRect ?? [];
+		const box = (edge: 0 | 1 | 2 | 3) => panels.map((crop) => crop.rect[edge]);
+		const rect = [
+			Math.max(left, Math.min(...box(0)) - FIGURE_MARGIN),
+			Math.max(low, Math.min(...box(1)) - FIGURE_MARGIN / 4),
+			Math.min(right, Math.max(...box(2)) + FIGURE_MARGIN),
+			Math.min(high, Math.max(...box(3)) + FIGURE_MARGIN),
+		];
+		return [{ figureId, pageIndex: first.pageIndex, rect }];
+	});
+	// The container names a crop by a plain token, so each area goes by its place in the list.
+	const named = areas.map(({ figureId: _figureId, ...area }, index) => ({ id: `figure-${index}`, ...area }));
+	const hosted: Record<string, string> = {};
+	for (let offset = 0; offset < areas.length; offset += CROP_BATCH_SIZE) {
+		for await (const value of await requestCropRows(stream(), pdf.byteLength, named.slice(offset, offset + CROP_BATCH_SIZE))) {
+			const row = value as Record<string, unknown>;
+			const figureId = areas[named.findIndex(({ id }) => id === row.id)]?.figureId;
+			if (!figureId) continue;
+			// One figure that cannot be drawn or stored leaves the others theirs.
+			try {
+				hosted[figureId] = await hostImageBytes(env.IMAGES, cropRowPng(row), 'figure.png');
+			} catch (error) {
+				console.warn({ tag: 'PDF_PARSE', event: 'pdf_figure_failed', source: sourceLabel, figure: figureId, error: errorMessage(error) });
+			}
+		}
+	}
+	console.info({
+		tag: 'PDF_PARSE',
+		event: 'pdf_figures_hosted',
+		source: sourceLabel,
+		asked: figureIds.length,
+		found: areas.length,
+		hosted: Object.keys(hosted).length,
+	});
+	return hosted;
 }
 
 /** Materialize Zotero Reading Mode source crops beside the stored PDF. */

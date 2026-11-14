@@ -196,6 +196,8 @@ function statisticalReferenceNodes(nodes: readonly SdtNode[], referenceKeyByPath
 type PdfRect = [number, number, number, number];
 type PageRect = [number, number, number, number, number];
 const SOURCE_CROP_RECIPE_VERSION = 'caption-regions-v2';
+/** Rows of one figure's panels sit this close, in PDF points; a caption between two figures is taller. */
+const PANEL_ROW_GAP = 24;
 
 export type StructuredPdfSourceCrop = Readonly<{
 	altText: string;
@@ -237,7 +239,8 @@ function blockRects(node: SdtBlockNode): PageRect[] {
 
 function figureLabel(node: SdtBlockNode): string | null {
 	if (node.type !== 'caption' || node.flowClass === 'excluded') return null;
-	const match = /^(?:figure|fig\.?)\s+(\d+[a-z]?)(?=[\s:.,])/iu.exec(cleanPdfText(nodeText(node)));
+	// A caption's number may run straight into its title ("Figure 10Baseline").
+	const match = /^(?:figure|fig\.?)\s*(\d+(?:\.\d+)*)/iu.exec(cleanPdfText(nodeText(node)));
 	return match ? `Figure ${match[1]}` : null;
 }
 
@@ -340,16 +343,48 @@ function structuredPdfVisualPlan(document: StructuredPdfDocument) {
 			if (!added) missing.push({ figureId: `block-${blockIndex}-p${pageIndex}`, reason: 'crop-budget-exceeded' });
 		}
 	}
+	// Pictures first, then the figures only a caption marks, then tables, then equations: what runs out of the crop
+	// budget is what a reader misses least.
 	for (const [blockIndex, block] of document.content.entries()) {
-		if (
-			block.flowClass !== 'excluded' &&
-			!excludedAuthorTables.has(String(blockIndex)) &&
-			(block.type === 'image' || (block.type === 'table' && isLeafBlock(block)))
-		)
-			addSemanticCrops(block, blockIndex);
+		if (block.flowClass !== 'excluded' && block.type === 'image') addSemanticCrops(block, blockIndex);
 	}
 	if (captions.length > MAX_SOURCE_CROPS)
 		missing.push({ figureId: `${captions.length - MAX_SOURCE_CROPS} additional figures`, reason: 'visual-analysis-budget-exceeded' });
+	/**
+	 * Names the pictures right over a caption as its figure's: those side by side there, and the rows stacked on them,
+	 * since a figure of panels is several pictures. False when no unclaimed picture sits there.
+	 */
+	function labelPanels(figureId: string, pageIndex: number, captionRect: PdfRect): boolean {
+		const top = captionRect[3];
+		const semantic = crops.filter(
+			(crop) =>
+				crop.source === 'semantic' &&
+				crop.figureId === null &&
+				crop.pageIndex === pageIndex &&
+				horizontalOverlap(crop.rect, captionRect) >= Math.min(crop.rect[2] - crop.rect[0], captionRect[2] - captionRect[0]) * 0.5 &&
+				crop.rect[1] >= top - 1 &&
+				crop.rect[1] - top <= 64,
+		);
+		if (!semantic.length) return false;
+		const panels = new Set(semantic);
+		for (let grown = true; grown;) {
+			grown = false;
+			const left = Math.min(...[...panels].map((crop) => crop.rect[0]));
+			const right = Math.max(...[...panels].map((crop) => crop.rect[2]));
+			const high = Math.max(...[...panels].map((crop) => crop.rect[3]));
+			for (const crop of crops) {
+				if (panels.has(crop) || crop.source !== 'semantic' || crop.figureId !== null || crop.pageIndex !== pageIndex) continue;
+				const gap = crop.rect[1] - high;
+				if (gap < -1 || gap > PANEL_ROW_GAP || horizontalOverlap(crop.rect, [left, 0, right, 0]) <= 0) continue;
+				panels.add(crop);
+				grown = true;
+			}
+		}
+		for (const panel of panels) crops[crops.indexOf(panel)] = { ...panel, figureId };
+		return true;
+	}
+	/** Figures no picture or bounded region was found for; a drawing Zotero read as a table may yet be theirs. */
+	const unmatched: { figureId: string; pageIndex: number; captionRect: PdfRect }[] = [];
 	const barriers = document.content.map((node) => (node.type === 'paragraph' ? textRects(node) : blockRects(node)));
 	for (const { node, index, figureId } of captions.slice(0, MAX_SOURCE_CROPS)) {
 		const anchors = blockRects(node);
@@ -364,24 +399,8 @@ function structuredPdfVisualPlan(document: StructuredPdfDocument) {
 			continue;
 		}
 		const captionRect: PdfRect = [x1, caption[2], x2, top];
-		const semantic = crops.filter(
-			(crop) =>
-				crop.source === 'semantic' &&
-				crop.figureId === null &&
-				crop.pageIndex === pageIndex &&
-				horizontalOverlap(crop.rect, captionRect) >= Math.min(crop.rect[2] - crop.rect[0], x2 - x1) * 0.5 &&
-				crop.rect[1] >= top - 1 &&
-				crop.rect[1] - top <= 64,
-		);
-		if (semantic.length === 1) {
-			const cropIndex = crops.indexOf(semantic[0]!);
-			crops[cropIndex] = { ...semantic[0]!, figureId };
-			continue;
-		}
-		if (semantic.length > 1) {
-			missing.push({ figureId, reason: 'multiple-adjacent-graphics' });
-			continue;
-		}
+		if (labelPanels(figureId, pageIndex, captionRect)) continue;
+		unmatched.push({ figureId, pageIndex, captionRect });
 		if (crops.length >= MAX_SOURCE_CROPS) {
 			missing.push({ figureId, reason: 'crop-budget-exceeded' });
 			continue;
@@ -441,8 +460,16 @@ function structuredPdfVisualPlan(document: StructuredPdfDocument) {
 		)
 			missing.push({ figureId, reason: 'crop-budget-exceeded' });
 	}
-	// SDT math is extracted glyph text, not TeX. Equations come after figures so they
-	// cannot take a figure's crop budget or be matched to a figure caption.
+	// A table or an equation is never a figure's picture, so both are planned after the captions are matched. SDT math
+	// is extracted glyph text, not TeX.
+	for (const [blockIndex, block] of document.content.entries()) {
+		if (block.flowClass !== 'excluded' && !excludedAuthorTables.has(String(blockIndex)) && block.type === 'table' && isLeafBlock(block))
+			addSemanticCrops(block, blockIndex);
+	}
+	for (const { figureId, pageIndex, captionRect } of unmatched) {
+		const reported = missing.findIndex((entry) => entry.figureId === figureId);
+		if (reported >= 0 && labelPanels(figureId, pageIndex, captionRect)) missing.splice(reported, 1);
+	}
 	for (const [blockIndex, block] of document.content.entries()) {
 		if (block.flowClass !== 'excluded' && block.type === 'math') addSemanticCrops(block, blockIndex);
 	}
