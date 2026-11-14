@@ -19,6 +19,7 @@ import type {
 	Root,
 	Table,
 	TableCell,
+	TableRow,
 } from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
@@ -58,7 +59,8 @@ declare module 'mdast' {
 		container: Container;
 	}
 	interface TableCell {
-		header?: boolean;
+		/** Whether the cell heads its column or row. A table has no header row of its own: its cells say. */
+		header: boolean;
 		colspan?: number;
 		rowspan?: number;
 	}
@@ -145,13 +147,88 @@ export function decodeCharacterReferences(text: string): string {
 	});
 }
 
+/** A Markdown table's first row is its header, which its cells say, as every table's do. */
+function withMarkdownHeaders(node: Nodes): void {
+	if (node.type === 'table')
+		for (const [index, row] of node.children.entries()) for (const cell of row.children) cell.header ??= index === 0;
+	else if ('children' in node) for (const child of node.children) withMarkdownHeaders(child);
+}
+
 /** Markdown as a body's tree: no raw HTML and no source positions. */
 export function parseMarkdown(markdown: string): Root {
 	const tree = fromMarkdown(markdown, {
 		extensions: [math(), gfm(), cjkFriendlyExtension(), gfmStrikethroughCjkFriendly()],
 		mdastExtensions: [mathFromMarkdown(), ...gfmFromMarkdown()],
 	});
+	withMarkdownHeaders(tree);
 	return withoutRawHtml(tree);
+}
+
+const FLOW_PARENTS: ReadonlySet<string> = new Set([
+	'list',
+	'listItem',
+	'blockquote',
+	'container',
+	'caption',
+	'footnoteDefinition',
+	'table',
+	'tableRow',
+	'tableCell',
+]);
+
+/** A cell's content as the phrasing a cell holds: each block after the first starts on a new line. */
+function cellPhrasing(content: readonly Nodes[]): PhrasingContent[] {
+	const lines: PhrasingContent[][] = [];
+	let open = false;
+	const line = (children: PhrasingContent[]) => {
+		lines.push(children);
+		open = false;
+	};
+	const add = (node: Nodes) => {
+		if (node.type === 'paragraph' || node.type === 'heading') line([...node.children]);
+		else if (node.type === 'math') line([{ type: 'inlineMath', value: node.value }]);
+		else if (node.type === 'code') line([{ type: 'inlineCode', value: node.value }]);
+		else if (FLOW_PARENTS.has(node.type)) {
+			open = false;
+			for (const child of (node as Parent).children as Nodes[]) add(child);
+			open = false;
+		} else if (node.type !== 'thematicBreak' && node.type !== 'definition') {
+			if (!open) line([]);
+			lines.at(-1)!.push(node as PhrasingContent);
+			open = true;
+		}
+	};
+	for (const node of content) add(node);
+	return lines
+		.map((children) => {
+			const first = children[0];
+			if (first?.type === 'text') children[0] = { ...first, value: first.value.trimStart() };
+			const last = children.at(-1);
+			if (last?.type === 'text') children[children.length - 1] = { ...last, value: last.value.trimEnd() };
+			return children.filter((child) => child.type !== 'text' || child.value);
+		})
+		.filter((children) => children.length)
+		.flatMap((children, index) => (index ? [{ type: 'break' as const }, ...children] : children));
+}
+
+/** A cell as its source describes it: whether it heads, what it spans, and the blocks it holds. */
+export type TableCellSource = Readonly<{ header: boolean; colspan?: number; rowspan?: number; content: readonly Nodes[] }>;
+
+/** A table of these rows. The one way a table is built, so every source's tables have one shape. */
+export function tableOf(rows: readonly (readonly TableCellSource[])[]): Table {
+	return {
+		type: 'table',
+		children: rows.map((cells) => ({
+			type: 'tableRow',
+			children: cells.map(({ header, colspan = 1, rowspan = 1, content }) => ({
+				type: 'tableCell',
+				header,
+				...(colspan > 1 ? { colspan } : {}),
+				...(rowspan > 1 ? { rowspan } : {}),
+				children: cellPhrasing(content),
+			})),
+		})),
+	};
 }
 
 const GFM_TRANSFORMS = gfmFromMarkdown().flatMap((extension) => extension.transforms ?? []);
@@ -160,18 +237,38 @@ const gfmTable = gfmTableToMarkdown({ tablePipeAlign: false }).handlers!.table!;
 
 const citeText = (cite: Cite) => cite.enumerator ?? cite.label;
 
-/** Markdown cannot span cells or break a line in one, so a table with spans, side headers or line breaks is written as HTML. */
+const headsEvery = (row: TableRow | undefined) => !!row?.children.length && row.children.every((cell) => cell.header);
+
+/**
+ * Markdown cannot span cells or break a line in one, and only its first row heads: a table with spans, line breaks,
+ * or header cells anywhere but a whole first row is written as HTML.
+ */
 function needsHtmlTable(table: Table): boolean {
-	return table.children.some((row, index) =>
-		row.children.some(
-			(cell) =>
-				(cell.colspan ?? 1) > 1 ||
-				(cell.rowspan ?? 1) > 1 ||
-				(cell.header === true && index > 0) ||
-				(cell.header === false && index === 0) ||
-				cell.children.some((child) => child.type === 'break'),
-		),
+	const [first] = table.children;
+	return (
+		(!headsEvery(first) && !!first?.children.some((cell) => cell.header)) ||
+		table.children.some((row, index) =>
+			row.children.some(
+				(cell) =>
+					(cell.colspan ?? 1) > 1 ||
+					(cell.rowspan ?? 1) > 1 ||
+					(cell.header && index > 0) ||
+					cell.children.some((child) => child.type === 'break'),
+			),
+		)
 	);
+}
+
+/** A table as Markdown writes one: a table without a header row gets the empty one Markdown requires. */
+function markdownTable(table: Table): Table {
+	const [first] = table.children;
+	if (!first || headsEvery(first)) return table;
+	const columns = Math.max(...table.children.map((row) => row.children.length));
+	const header: TableRow = {
+		type: 'tableRow',
+		children: Array.from({ length: columns }, () => ({ type: 'tableCell', header: true, children: [] })),
+	};
+	return { ...table, children: [header, ...table.children] };
 }
 
 /** How the body's own nodes become HTML, for the parts of its Markdown written as HTML. */
@@ -236,7 +333,8 @@ function writeMarkdown(tree: Nodes): string {
 				`<sup>${state.containerPhrasing(node, { ...info, before: '>', after: '<' })}</sup>`,
 			subscript: (node: Subscript, _parent, state, info) =>
 				`<sub>${state.containerPhrasing(node, { ...info, before: '>', after: '<' })}</sub>`,
-			table: (node: Table, parent, state, info) => (needsHtmlTable(node) ? htmlTable(node) : gfmTable(node, parent, state, info)),
+			table: (node: Table, parent, state, info) =>
+				needsHtmlTable(node) ? htmlTable(node) : gfmTable(markdownTable(node), parent, state, info),
 		},
 	}).trim();
 }
@@ -293,6 +391,55 @@ function withCarried(node: Parents): void {
 	}) as typeof node.children;
 }
 
+/** A table's rows in reading order, with whether each is in its `<thead>`; a nested table's rows are its own. */
+function tableRowElements(node: Element, head = false): { row: Element; head: boolean }[] {
+	return node.children.flatMap((child) => {
+		if (child.type !== 'element' || child.tagName === 'table') return [];
+		return child.tagName === 'tr' ? [{ row: child, head }] : tableRowElements(child, head || child.tagName === 'thead');
+	});
+}
+
+/**
+ * An HTML table as the body's: each cell says whether it heads and what it spans, and holds its blocks as lines; a
+ * `<caption>` makes it a captioned `container`. The stock conversion writes for Markdown instead, padding spans with
+ * empty cells, inventing a header row and dropping the caption.
+ */
+const htmlTableHandle: Handle = (state, node) => {
+	// A table inside a cell is that cell's text.
+	if (state.inTable) return { type: 'text', value: toText(node) };
+	state.inTable = true;
+	const rows = tableRowElements(node).map(({ row, head }) =>
+		row.children.flatMap((cell): TableCellSource[] =>
+			cell.type === 'element' && (cell.tagName === 'th' || cell.tagName === 'td')
+				? [
+						{
+							header: head || cell.tagName === 'th',
+							colspan: Number(cell.properties.colSpan) || 1,
+							rowspan: Number(cell.properties.rowSpan) || 1,
+							content: state.all(cell) as Nodes[],
+						},
+					]
+				: [],
+		),
+	);
+	const caption = node.children.find((child) => child.type === 'element' && child.tagName === 'caption');
+	const title = caption?.type === 'element' && toText(caption).trim() ? (state.toFlow(state.all(caption)) as BlockContent[]) : [];
+	state.inTable = false;
+	const table = tableOf(rows.filter((cells) => cells.length));
+	if (!table.children.length) return undefined;
+	const align = (tableRowElements(node)[0]?.row.children ?? []).flatMap((cell) => {
+		if (cell.type !== 'element' || (cell.tagName !== 'th' && cell.tagName !== 'td')) return [];
+		const value = String(cell.properties.align ?? '');
+		return Array.from({ length: Number(cell.properties.colSpan) || 1 }, () =>
+			value === 'left' || value === 'right' || value === 'center' ? value : null,
+		);
+	});
+	if (align.some(Boolean)) table.align = align;
+	if (!title.length) return table;
+	const container: Container = { type: 'container', kind: 'table', children: [table, { type: 'caption', children: title }] };
+	return container as unknown as ReturnType<Handle>;
+};
+
 /** An HTML fragment as mdast. HTML comments are invisible implementation metadata, never content. */
 export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 	const tree = toMdast(fromHtml(html, { fragment: true }), {
@@ -300,6 +447,7 @@ export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 		handlers: {
 			sup: (state, node) => carried({ type: 'superscript', children: state.all(node) as PhrasingContent[] }),
 			sub: (state, node) => carried({ type: 'subscript', children: state.all(node) as PhrasingContent[] }),
+			table: htmlTableHandle,
 			// Defuddle reduces every site's rendered math (KaTeX, MathJax) to MathML carrying its TeX.
 			math(_state, node) {
 				const tex = String(node.properties.dataLatex ?? '').trim();

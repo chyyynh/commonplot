@@ -1,6 +1,6 @@
 import { hash } from 'node:crypto';
 import { type Schema, Validator } from '@cfworker/json-schema';
-import type { BlockContent, Heading, Nodes, PhrasingContent, Root, Table } from 'mdast';
+import type { BlockContent, Heading, PhrasingContent, Root } from 'mdast';
 import type {
 	ContentBlockNode,
 	ListItemNode,
@@ -24,7 +24,7 @@ import {
 import { parseTextMap } from 'structured-document-text/src/pdf/decode.js';
 import { isLeafBlock, refKey, sameRef } from 'structured-document-text/src/range.js';
 import { mergeTextNodes } from 'structured-document-text/src/text.js';
-import { citeOf, cleanText, resourceBody } from '../contracts/markdown';
+import { citeOf, cleanText, resourceBody, tableOf } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
 
@@ -33,7 +33,8 @@ const MAX_DOCUMENT_TEXT_CHARS = 2_000_000;
 const MAX_REFERENCES = 1_000;
 const MAX_CITATION_MARKER_CHARS = 128;
 const MAX_CITATION_MARKERS = 3_000;
-const MAX_SOURCE_CROP_ALT_CHARS = 500;
+/** A cropped table's or figure's text is all the body keeps of it; the longest table seen runs to 3,631 characters. */
+const MAX_SOURCE_CROP_ALT_CHARS = 4_000;
 const MAX_SOURCE_CROPS = 64;
 const MAX_REF_PATH_DEPTH = 16;
 const PRINTED_MARKER = /^(?:[[(]?[\d\s,;–-]+[\])]?|[*†‡§¶]+)$/u;
@@ -96,17 +97,6 @@ export function parseStructuredPdfDocumentJson(json: string): StructuredPdfDocum
 	}
 	if (value.metadata?.processor?.type !== 'pdf') throw new Error('Zotero SDT PDF source metadata is invalid');
 	return value as StructuredPdfDocument;
-}
-
-/** A table cell's blocks as one cell's phrasing: each block after the first starts on a new line. */
-function cellPhrasing(content: readonly Nodes[]): PhrasingContent[] {
-	const lines = content.flatMap(function flatten(node: Nodes): PhrasingContent[][] {
-		if (node.type === 'paragraph' || node.type === 'heading') return [node.children];
-		if (node.type === 'math') return [[{ type: 'inlineMath', value: node.value }]];
-		if (node.type === 'code') return [[{ type: 'inlineCode', value: node.value }]];
-		return 'children' in node ? node.children.flatMap((child) => flatten(child as Nodes)) : [];
-	});
-	return lines.filter((line) => line.length).flatMap((line, index) => (index ? [{ type: 'break' as const }, ...line] : line));
 }
 
 function cleanPdfText(value: string): string {
@@ -703,58 +693,24 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 				},
 			];
 		}
+		// SDT already describes a parsed table's headers, spans and cell blocks; the body's table keeps them.
 		if (node.type === 'table' && !isLeafBlock(node)) {
-			const rows = node.content.flatMap((row, rowIndex) =>
-				'text' in row
-					? []
-					: [row.content.map((cell, cellIndex) => ({ source: cell, content: toBlock(cell, [...path, rowIndex, cellIndex]) }))],
-			);
-			// SDT already describes headers, spans and cell blocks. Keep that structure
-			// instead of serializing HTML and asking a text parser to infer it again.
-			const simple = rows.every((cells, rowIndex) =>
-				cells.every(
-					({ source, content }) =>
-						(source.colspan ?? 1) === 1 &&
-						(source.rowspan ?? 1) === 1 &&
-						(!source.header || (rowIndex === 0 && source.axis !== 'row')) &&
-						(rowIndex !== 0 || !!source.header === !!cells[0]!.source.header) &&
-						(content.length === 0 || (content.length === 1 && content[0]?.type === 'paragraph')),
+			return [
+				tableOf(
+					node.content.flatMap((row, rowIndex) =>
+						'text' in row
+							? []
+							: [
+									row.content.map((cell, cellIndex) => ({
+										header: !!cell.header,
+										colspan: cell.colspan,
+										rowspan: cell.rowspan,
+										content: toBlock(cell, [...path, rowIndex, cellIndex]),
+									})),
+								],
+					),
 				),
-			);
-			if (simple) {
-				const table: Table = {
-					type: 'table',
-					align: Array.from({ length: Math.max(...rows.map((cells) => cells.length)) }, () => null),
-					children: rows.map((cells) => ({
-						type: 'tableRow',
-						children: cells.map(({ content }) => {
-							const children = content[0]?.type === 'paragraph' ? content[0].children : [];
-							const first = children[0];
-							const last = children.at(-1);
-							if (first?.type === 'text') first.value = first.value.trimStart();
-							if (last?.type === 'text') last.value = last.value.trimEnd();
-							return { type: 'tableCell', children };
-						}),
-					})),
-				};
-				if (!rows[0]![0]!.source.header) table.children.unshift({ type: 'tableRow', children: [] });
-				return [table];
-			}
-			// Spans, side headers and cells of several blocks keep SDT's structure as cell fields; Markdown writes such a table as HTML.
-			const table: Table = {
-				type: 'table',
-				children: rows.map((cells) => ({
-					type: 'tableRow',
-					children: cells.map(({ source: cell, content }) => ({
-						type: 'tableCell',
-						header: !!cell.header,
-						...(cell.colspan !== undefined ? { colspan: cell.colspan } : {}),
-						...(cell.rowspan !== undefined ? { rowspan: cell.rowspan } : {}),
-						children: cellPhrasing(content),
-					})),
-				})),
-			};
-			return [table];
+			];
 		}
 		if (!isLeafBlock(node)) return blocks(node.content, path);
 		const children = inline(node.content, node.type === 'caption');
