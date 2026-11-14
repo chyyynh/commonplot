@@ -208,6 +208,12 @@ function arxivHtmlDocument(html: string, url: string) {
 			anchor.replaceWith(document.createTextNode(anchor.textContent ?? ''));
 		} else anchor.setAttribute('href', external.toString());
 	}
+	// arXiv sets a vector figure as an <object> of its SVG file, which is the figure's image.
+	for (const object of article.querySelectorAll('object[data]')) {
+		const image = document.createElement('img', {});
+		image.setAttribute('src', object.getAttribute('data') ?? '');
+		object.replaceWith(image);
+	}
 	for (const image of article.querySelectorAll('img')) {
 		const source = URL.parse(image.getAttribute('src') ?? '', url);
 		if (!source || source.protocol !== 'https:') {
