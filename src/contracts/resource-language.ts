@@ -1,4 +1,5 @@
 import { LANGUAGES, SUMMARY_LANGS, type SummaryLang } from './languages';
+import { RESOURCE_KINDS, type ResourceKind } from './resource-kinds';
 
 /**
  * What Jev may answer an original's language is: every summary language, so a summary is never rewritten in its own
@@ -78,4 +79,9 @@ export function isTitleIn(text: string, lang: SummaryLang): boolean {
  */
 export function isWrittenInOriginal(originalLang: string, lang: SummaryLang): boolean {
 	return originalLang === lang || originalLang.startsWith(`${lang}-`);
+}
+
+/** The one translation policy: whatever is read as words translates into every language but its own. */
+export function isTranslatable(resource: { kind: ResourceKind; originalLang: string }, lang: SummaryLang): boolean {
+	return RESOURCE_KINDS[resource.kind].medium !== 'image' && !isWrittenInOriginal(resource.originalLang, lang);
 }

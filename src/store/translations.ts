@@ -3,33 +3,14 @@ import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
 import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
-import { RESOURCE_KINDS, type ResourceKind, type ResourcePlatform } from '../contracts/resource-kinds';
-import { isWrittenInOriginal } from '../contracts/resource-language';
-import { PDF_MIME } from '../contracts/storage-keys';
+import type { ResourceKind } from '../contracts/resource-kinds';
+import { isTranslatable } from '../contracts/resource-language';
 import type { TranslatedContent } from '../services/translation';
 import { DERIVATION_RUN_PREFIX, type Derivation, KEEP_TEXT_OF_SAME_INPUT_SQL, settleDerivation } from './derivations';
 
-export type ResourceTranslationCandidate = Readonly<{
-	fileType: string | null;
-	kind: ResourceKind;
-	originalLang: string;
-	resourcePlatform: ResourcePlatform | null;
-	url: string | null;
-}>;
+type ResourceTranslationCandidate = Readonly<{ kind: ResourceKind; originalLang: string }>;
 
-/** The one translation policy: whose content may be translated into `lang`. */
-export function isTranslatable(candidate: ResourceTranslationCandidate, lang: ContentTranslationLang): boolean {
-	if (isWrittenInOriginal(candidate.originalLang, lang)) return false;
-	// Without a URL it is an upload, and of uploads only a document has text to translate.
-	if (candidate.url === null) return candidate.kind === 'document';
-	return (
-		RESOURCE_KINDS[candidate.kind].translatable &&
-		(candidate.fileType !== PDF_MIME || (candidate.kind === 'paper' && candidate.resourcePlatform === null))
-	);
-}
-
-const CANDIDATE_COLUMNS = sql`resource.id::text, resource.text_hash AS "textHash", resource.kind, resource.url,
-	resource.file_type AS "fileType", resource.resource_platform AS "resourcePlatform", resource.original_lang AS "originalLang"`;
+const CANDIDATE_COLUMNS = sql`resource.id::text, resource.text_hash AS "textHash", resource.kind, resource.original_lang AS "originalLang"`;
 
 /** Longer automatic translations wait for a reader to request and pay for them. */
 const MAX_AUTOMATIC_CONTENT_CHARACTERS = 150_000;

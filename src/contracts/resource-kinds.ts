@@ -50,20 +50,18 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
  * - `metadata`: the stable attributes stored in `kind_metadata`.
  * - `medium`: what its content is, which picks how it is read.
  * - `titled`: the original has its own title; a post is only its text.
- * - `translatable`: gets automatic zh-Hant and English localization.
  * - `sitePreview`: may borrow its site's preview image.
  * - `searchable`: may enter the search corpus.
  */
 export const RESOURCE_KINDS = {
 	/** An article or a discussion thread on the web. */
-	blog: { metadata: z.null(), medium: 'text', titled: true, translatable: true, sitePreview: true, searchable: true },
+	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true, searchable: true },
 	/** A web page that is not an article: a repository, documentation, a reference entry, a product page or a listing. */
-	page: { metadata: z.null(), medium: 'text', titled: true, translatable: true, sitePreview: true, searchable: true },
+	page: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true, searchable: true },
 	post: {
 		metadata: z.strictObject({ attachments: z.array(ResourceMediaAttachmentSchema).max(16) }),
 		medium: 'text',
 		titled: false,
-		translatable: true,
 		sitePreview: false,
 		searchable: true,
 	},
@@ -71,7 +69,6 @@ export const RESOURCE_KINDS = {
 		metadata: z.strictObject({ durationSeconds: z.int().positive().optional() }),
 		medium: 'video',
 		titled: true,
-		translatable: true,
 		sitePreview: false,
 		searchable: true,
 	},
@@ -85,20 +82,18 @@ export const RESOURCE_KINDS = {
 		}),
 		medium: 'text',
 		titled: true,
-		translatable: true,
 		sitePreview: true,
 		searchable: true,
 	},
 	/** A PDF that is not a paper: fetched from a URL, or uploaded. */
-	document: { metadata: z.null(), medium: 'text', titled: true, translatable: false, sitePreview: false, searchable: true },
-	image: { metadata: z.null(), medium: 'image', titled: true, translatable: false, sitePreview: false, searchable: false },
+	document: { metadata: z.null(), medium: 'text', titled: true, sitePreview: false, searchable: true },
+	image: { metadata: z.null(), medium: 'image', titled: true, sitePreview: false, searchable: false },
 } as const satisfies Record<
 	string,
 	{
 		metadata: z.ZodType;
 		medium: ResourceMedium;
 		titled: boolean;
-		translatable: boolean;
 		sitePreview: boolean;
 		searchable: boolean;
 	}
@@ -110,7 +105,7 @@ export type ResourceKindMetadata = z.infer<(typeof RESOURCE_KINDS)[ResourceKind]
 export const RESOURCE_KIND_NAMES = Object.keys(RESOURCE_KINDS) as ResourceKind[];
 
 /** The kinds whose `rule` is true, for SQL `kind IN (…)` filters. */
-export type ResourceKindRule = 'titled' | 'translatable' | 'sitePreview' | 'searchable';
+export type ResourceKindRule = 'titled' | 'sitePreview' | 'searchable';
 
 export function resourceKindsWhere(rule: ResourceKindRule, value = true): ResourceKind[] {
 	return RESOURCE_KIND_NAMES.filter((kind) => RESOURCE_KINDS[kind][rule] === value);
