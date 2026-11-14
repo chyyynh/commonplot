@@ -167,6 +167,57 @@ function readableText(element: DomElement | null | undefined): string {
 	return cleanText(copy.textContent);
 }
 
+/** The pieces of text a drawing sets itself, not those of a drawing inside it. */
+function drawnTexts(drawing: DomElement): DomElement[] {
+	return [...drawing.querySelectorAll('foreignObject')].filter((text) => text.closest('svg') === drawing);
+}
+
+/** A drawing's text as blocks of the page: each piece in turn, a box drawn inside one as its text too. */
+function drawnText(document: Dom, drawing: DomElement, tag: 'blockquote' | 'div'): DomElement {
+	const box = document.createElement(tag, {});
+	// Inside a drawing linkedom writes an empty element as self-closing, which HTML reads as left open unless the
+	// element is one that never holds anything.
+	box.innerHTML = drawnTexts(drawing)
+		.map((text) => `<div>${text.innerHTML.replace(/<(?!(?:br|img|hr|wbr)\b)([a-z][\w-]*)([^<>]*?)\s*\/>/giu, '<$1$2></$1>')}</div>`)
+		.join('');
+	for (const inner of box.querySelectorAll('svg')) {
+		if (!inner.isConnected || inner.parentElement?.closest('svg')) continue;
+		unwrapped(inner).replaceWith(drawnText(document, inner, 'div'));
+	}
+	for (const piece of Array.from(box.children)) {
+		// A line of verbatim text is a paragraph of its own, and an empty one a blank line.
+		const lines = [...piece.querySelectorAll('.ltx_p')].filter((line) => !line.parentElement?.closest('.ltx_p'));
+		if (lines.length && lines.every((line) => !cleanText(line.textContent) || line.querySelector('.ltx_verbatim'))) {
+			const code = document.createElement('code', {});
+			code.textContent = lines.map((line) => (line.textContent ?? '').replace(/\s*\n\s*/gu, '').trimEnd()).join('\n');
+			const block = document.createElement('pre', {});
+			block.append(code);
+			piece.replaceWith(block);
+			continue;
+		}
+		// The page sets a box's paragraphs and listings as spans, since they stand inside a drawing.
+		for (const [selector, blockTag] of [
+			['span.ltx_p', 'p'],
+			['span.ltx_listing', 'div'],
+		] as const) {
+			for (const span of piece.querySelectorAll(selector)) {
+				if (span.querySelector(selector)) continue;
+				const block = document.createElement(blockTag, {});
+				block.className = span.className;
+				block.append(...span.childNodes);
+				span.replaceWith(block);
+			}
+		}
+	}
+	return box;
+}
+
+/** The page wraps a drawing in an inline box, which a block of text cannot stand inside. */
+function unwrapped(drawing: DomElement): DomElement {
+	const wrapper = drawing.parentElement;
+	return wrapper?.classList.contains('ltx_inline-block') && wrapper.children.length === 1 ? wrapper : drawing;
+}
+
 /**
  * A framed box of text (a prompt, a takeaway, a problem statement) reaches the page as a drawing: the frame, and the
  * text as page markup set inside it. That text is the paper's own, so the box becomes a quotation of it, or a code
@@ -174,41 +225,13 @@ function readableText(element: DomElement | null | undefined): string {
  */
 function unboxText(document: Dom, article: DomElement): void {
 	for (const drawing of article.querySelectorAll('svg')) {
-		const texts = [...drawing.querySelectorAll('foreignObject')];
-		const lengths = texts.map((text) => cleanText(text.textContent).length);
+		if (!drawing.isConnected || drawing.parentElement?.closest('svg')) continue;
+		const lengths = drawnTexts(drawing).map((text) => cleanText(text.textContent).length);
 		const longest = Math.max(0, ...lengths);
 		if (longest < BOXED_TEXT_MIN_CHARS || longest < BOXED_TEXT_MIN_SHARE * lengths.reduce((sum, length) => sum + length, 0)) continue;
-		const quote = document.createElement('blockquote', {});
-		for (const text of texts) {
-			// A line of verbatim text is a paragraph of its own, and an empty one a blank line.
-			const lines = [...text.querySelectorAll('.ltx_p')].filter((line) => !line.parentElement?.closest('.ltx_p'));
-			if (lines.length && lines.every((line) => !cleanText(line.textContent) || line.querySelector('.ltx_verbatim'))) {
-				const code = document.createElement('code', {});
-				code.textContent = lines.map((line) => (line.textContent ?? '').replace(/\s*\n\s*/gu, '').trimEnd()).join('\n');
-				const block = document.createElement('pre', {});
-				block.append(code);
-				quote.append(block);
-				continue;
-			}
-			// The page sets a box's paragraphs and listings as spans, since they stand inside a drawing.
-			for (const [selector, tag] of [
-				['span.ltx_p', 'p'],
-				['span.ltx_listing', 'div'],
-			] as const) {
-				for (const span of text.querySelectorAll(selector)) {
-					if (span.querySelector(selector)) continue;
-					const block = document.createElement(tag, {});
-					block.setAttribute('class', span.getAttribute('class') ?? '');
-					block.append(...span.childNodes);
-					span.replaceWith(block);
-				}
-			}
-			quote.append(...text.childNodes);
-		}
+		const quote = drawnText(document, drawing, 'blockquote');
 		const only = quote.children.length === 1 && quote.firstElementChild?.tagName === 'PRE' ? quote.firstElementChild : quote;
-		const wrapper = drawing.parentElement;
-		// The page wraps a drawing in an inline box, which a quotation cannot stand inside.
-		(wrapper?.classList.contains('ltx_inline-block') && wrapper.children.length === 1 ? wrapper : drawing).replaceWith(only);
+		unwrapped(drawing).replaceWith(only);
 	}
 }
 
