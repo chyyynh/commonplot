@@ -50,10 +50,8 @@ export async function requestContentTranslation(env: CoreEnv, resourceId: string
 			resource_id: resourceId,
 			candidate_ms: Math.round(performance.now() - started),
 		});
-		if (!candidate?.hasContent) return { status: 'unavailable' as const };
-		if (candidate.hasTranslatedContent) return { status: 'complete' as const };
-		// Settled with nothing to translate: asking again would find it done and wait forever.
-		if (candidate.settled) return { status: 'unavailable' as const };
+		if (!candidate || candidate.state === 'none') return { status: 'unavailable' as const };
+		if (candidate.state === 'ready') return { status: 'complete' as const };
 		return { status: 'running' as const, admitted: await admitTranslation(db, resourceId, candidate.textHash, lang) };
 	});
 }

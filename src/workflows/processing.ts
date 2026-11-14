@@ -335,7 +335,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					await step.do(`start-resource-translation-${lang.toLowerCase()}-v1`, STORAGE_STEP, () =>
 						withCoreDb(this.env, async (db) => {
 							const candidate = await loadTranslationCandidate(db, resourceId, lang);
-							return candidate?.automatic || candidate?.translated ? admitTranslation(db, resourceId, candidate.textHash, lang) : false;
+							return candidate && (candidate.automatic || candidate.inputHash === candidate.textHash)
+								? admitTranslation(db, resourceId, candidate.textHash, lang)
+								: false;
 						}),
 					);
 				},

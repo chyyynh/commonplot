@@ -85,3 +85,22 @@ export function isWrittenInOriginal(originalLang: string, lang: SummaryLang): bo
 export function isTranslatable(resource: { kind: ResourceKind; originalLang: string }, lang: SummaryLang): boolean {
 	return RESOURCE_KINDS[resource.kind].medium !== 'image' && !isWrittenInOriginal(resource.originalLang, lang);
 }
+
+/** Longer automatic translations wait for a reader to request and pay for them. */
+export const MAX_AUTOMATIC_CONTENT_CHARACTERS = 150_000;
+
+/** Where a Resource's translation into one language stands: read, on its way, to be asked for, or not to be had. */
+export type ContentTranslationState = 'ready' | 'running' | 'available' | 'none';
+
+/** The one reading of a Resource and its translation row into `lang`, which Core admits by and a reader's page shows. */
+export function contentTranslationState(
+	resource: { kind: ResourceKind; originalLang: string; textHash: string | null; characters: number },
+	translation: { status: string | null; inputHash: string | null; hasContent: boolean } | undefined,
+	lang: SummaryLang,
+): ContentTranslationState {
+	if (!resource.textHash || !resource.characters || !isTranslatable(resource, lang)) return 'none';
+	if (translation?.status === 'done' && translation.hasContent) return 'ready';
+	if (translation?.inputHash !== resource.textHash) return 'available';
+	// Of this text: on its way, or done with nothing to write, which asking again would find done and wait forever.
+	return translation.status === 'pending' ? 'running' : translation.status === 'done' ? 'none' : 'available';
+}

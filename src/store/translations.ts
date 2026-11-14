@@ -4,16 +4,13 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
 import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
 import type { ResourceKind } from '../contracts/resource-kinds';
-import { isTranslatable } from '../contracts/resource-language';
+import { contentTranslationState, isTranslatable, MAX_AUTOMATIC_CONTENT_CHARACTERS } from '../contracts/resource-language';
 import type { TranslatedContent } from '../services/translation';
 import { DERIVATION_RUN_PREFIX, type Derivation, KEEP_TEXT_OF_SAME_INPUT_SQL, settleDerivation } from './derivations';
 
 type ResourceTranslationCandidate = Readonly<{ kind: ResourceKind; originalLang: string }>;
 
 const CANDIDATE_COLUMNS = sql`resource.id::text, resource.text_hash AS "textHash", resource.kind, resource.original_lang AS "originalLang"`;
-
-/** Longer automatic translations wait for a reader to request and pay for them. */
-const MAX_AUTOMATIC_CONTENT_CHARACTERS = 150_000;
 
 type ResourceTranslationInput = ResourceTranslationCandidate & {
 	id: string;
@@ -73,34 +70,28 @@ const AUTOMATIC_CONTENT_TRANSLATION_SQL = sql`(
 	AND COALESCE(original.characters, 0) <= ${MAX_AUTOMATIC_CONTENT_CHARACTERS}
 )`;
 
-type StoredTranslationCandidate = ResourceTranslationCandidate &
-	Readonly<{
-		id: string;
-		textHash: string;
-		hasContent: boolean;
-		hasTranslatedContent: boolean;
-		settled: boolean;
-		automatic: boolean;
-		translated: boolean;
-	}>;
-
 /**
- * A stored Resource whose content translates into `lang`: whether it does so automatically, has a done translation
- * (`hasTranslatedContent`), has one settled with nothing to write (`settled` without content), or has a translation of
- * this text in any state (`translated`).
+ * A stored Resource whose content translates into `lang`: how its translation stands, whether it translates
+ * automatically, and the text its translation row is of.
  */
-export async function loadTranslationCandidate(
-	db: NodePgDatabase,
-	resourceId: string,
-	lang: ContentTranslationLang,
-): Promise<StoredTranslationCandidate | null> {
-	const result = await db.execute<StoredTranslationCandidate>(sql`
+export async function loadTranslationCandidate(db: NodePgDatabase, resourceId: string, lang: ContentTranslationLang) {
+	const result = await db.execute<
+		ResourceTranslationCandidate & {
+			id: string;
+			textHash: string;
+			characters: number;
+			status: string | null;
+			inputHash: string | null;
+			hasContent: boolean;
+			automatic: boolean;
+		}
+	>(sql`
 		SELECT ${CANDIDATE_COLUMNS},
-		       original.resource_id IS NOT NULL AS "hasContent",
-		       COALESCE(translation.status = 'done' AND translation.tree IS NOT NULL, false) AS "hasTranslatedContent",
-		       COALESCE(translation.status = 'done' AND translation.input_hash = resource.text_hash, false) AS settled,
-		       ${(AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang) ? AUTOMATIC_CONTENT_TRANSLATION_SQL : sql`false`} AS automatic,
-		       COALESCE(translation.input_hash = resource.text_hash, false) AS translated
+		       COALESCE(original.characters, 0) AS characters,
+		       translation.status,
+		       translation.input_hash AS "inputHash",
+		       translation.tree IS NOT NULL AS "hasContent",
+		       ${(AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang) ? AUTOMATIC_CONTENT_TRANSLATION_SQL : sql`false`} AS automatic
 		FROM resources resource
 		LEFT JOIN resource_content original ON original.resource_id = resource.id
 		LEFT JOIN resource_derivations translation
@@ -109,7 +100,7 @@ export async function loadTranslationCandidate(
 		  AND resource.text_hash IS NOT NULL
 	`);
 	const row = result.rows[0];
-	return row && isTranslatable(row, lang) ? row : null;
+	return row && isTranslatable(row, lang) ? { ...row, state: contentTranslationState(row, row, lang) } : null;
 }
 
 /**
