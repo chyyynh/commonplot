@@ -20,6 +20,7 @@ const ARXIV_USER_AGENT = crawlerUserAgent();
 const MIN_ARXIV_BODY_CHARS = 2_000;
 const MAX_REFERENCES = 1_000;
 const MAX_FIGURE_ALT_CHARS = 500;
+const MIN_PICTURE_PIXELS = 24;
 /** A drawing is a box of text when one of its pieces of text is this long and this share of all it holds. */
 const BOXED_TEXT_MIN_CHARS = 100;
 const BOXED_TEXT_MIN_SHARE = 0.75;
@@ -349,11 +350,15 @@ function arxivHtmlDocument(html: string, url: string) {
 	for (const object of article.querySelectorAll('object[data]')) {
 		const image = document.createElement('img', {});
 		image.setAttribute('src', object.getAttribute('data') ?? '');
+		for (const side of ['width', 'height']) image.setAttribute(side, object.getAttribute(side) ?? '');
 		object.replaceWith(image);
 	}
 	for (const image of article.querySelectorAll('img')) {
 		const source = URL.parse(image.getAttribute('src') ?? '', url);
-		if (!source || source.protocol !== 'https:') {
+		// A picture set the size of a letter (a logo, a tick) decorates the words beside it, which say the same; a PDF's
+		// parser does not report one either.
+		const sides = ['width', 'height'].map((side) => Number.parseFloat(image.getAttribute(side) ?? '')).filter(Number.isFinite);
+		if (!source || source.protocol !== 'https:' || (sides.length && Math.max(...sides) < MIN_PICTURE_PIXELS)) {
 			image.remove();
 			continue;
 		}
