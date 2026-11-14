@@ -131,11 +131,19 @@ function arxivMdast(html: string): Root {
 				const fonts = Array.isArray(node.properties.className) ? node.properties.className : [];
 				if (fonts.includes('ltx_font_typewriter') && !node.children.some((child) => child.type === 'element'))
 					return { type: 'inlineCode', value: toText(node) };
-				let children = state.all(node) as PhrasingContent[];
-				if (!children.some((child) => child.type !== 'text' || child.value.trim())) return children;
-				if (fonts.includes('ltx_font_italic')) children = [{ type: 'emphasis', children }];
-				if (fonts.includes('ltx_font_bold')) children = [{ type: 'strong', children }];
-				return children;
+				// A font holds until a span inside sets it back: a caption is one bold span whose every sentence after the
+				// first is `ltx_font_medium`, so each child takes the font only while it does not undo it.
+				const styled = (type: 'strong' | 'emphasis', undone: string) =>
+					node.children.flatMap((child): PhrasingContent[] => {
+						const converted = state.all({ ...node, children: [child] }) as PhrasingContent[];
+						const plain =
+							(child.type === 'element' && Array.isArray(child.properties.className) && child.properties.className.includes(undone)) ||
+							!converted.some((part) => part.type !== 'text' || part.value.trim());
+						return plain ? converted : [{ type, children: converted }];
+					});
+				if (fonts.includes('ltx_font_bold')) return styled('strong', 'ltx_font_medium');
+				if (fonts.includes('ltx_font_italic')) return styled('emphasis', 'ltx_font_upright');
+				return state.all(node);
 			},
 		},
 	});
