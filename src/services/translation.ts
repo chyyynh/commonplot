@@ -3,11 +3,11 @@
 // citations become placeholders the model keeps; each translated segment must give back every tag and placeholder, and
 // the translated tree is the source tree with its prose replaced, so the model never changes its structure.
 import type { WorkflowStep } from 'cloudflare:workers';
-import type { Heading, Nodes, Paragraph, Parents, PhrasingContent, Root, TableCell, Text } from 'mdast';
+import type { Nodes, Parents, PhrasingContent, Root, Text } from 'mdast';
 import pLimit from 'p-limit';
 import { z } from 'zod';
 import type { ContentTranslationLang } from '../contracts/languages';
-import { autolinkLiterals } from '../contracts/markdown';
+import { autolinkLiterals, isProseBlock, type ProseBlock } from '../contracts/markdown';
 import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from './ai-model';
 import { errorMessage } from './response';
 
@@ -28,8 +28,6 @@ const MARKER = /<(\/?)(\d+)>|\{\{(\d+)\}\}/gu;
 const HAS_MARKER = /<\/?\d+>|\{\{\d+\}\}/u;
 const BLANK_LINE = /\n[\t ]*\n/u;
 
-type ProseBlock = Heading | Paragraph | TableCell;
-
 type MarkedInline = Readonly<{ kind: 'atom' | 'tag'; node: PhrasingContent }>;
 
 type TranslationSegment = Readonly<{
@@ -47,20 +45,16 @@ type SegmentTranslations = Readonly<Record<string, string>>;
 
 type BlockTranslationPart = Readonly<{ segmentId: string }> | Readonly<{ source: PhrasingContent[] }>;
 
+/** A block of the plan's own tree and what its children become. */
 type BlockTranslationTarget = Readonly<{
+	block: ProseBlock;
 	parts: readonly BlockTranslationPart[];
-	path: readonly number[];
 }>;
 
 type PlanAccumulator = {
 	segments: TranslationSegment[];
 	targets: BlockTranslationTarget[];
 };
-
-type VisitContext = Readonly<{
-	heading: string | null;
-	path: readonly number[];
-}>;
 
 class TranslationInvariantError extends Error {
 	readonly code: 'invalid-result';
@@ -74,10 +68,6 @@ class TranslationInvariantError extends Error {
 
 function isParent(node: Nodes): node is Parents {
 	return 'children' in node && Array.isArray(node.children);
-}
-
-function isProseBlock(node: Nodes): node is ProseBlock {
-	return node.type === 'heading' || node.type === 'paragraph' || node.type === 'tableCell';
 }
 
 function translatablePlainText(node: Nodes, ancestors: readonly Nodes[] = []): string {
@@ -204,15 +194,6 @@ function decodeSegment(segment: TranslationSegment, translated: string): Phrasin
 	return root.children;
 }
 
-/**
- * Reject a translation unless it decodes. Runs inside the batch step, so one malformed block is retried or kept in its
- * source language without redoing the document.
- */
-function verifySegmentTranslation(segment: TranslationSegment, translated: string): string {
-	decodeSegment(segment, translated);
-	return translated;
-}
-
 /** A batch is `b0001`, or `s000042-r`, the retry of one segment the model broke. */
 type TranslationBatch = Readonly<{ id: string; segments: readonly TranslationSegment[] }>;
 
@@ -264,10 +245,9 @@ function chunkPhrasing(children: readonly PhrasingContent[]): PhrasingContent[][
 	return chunks;
 }
 
-function planProseBlock(block: ProseBlock, context: VisitContext, accumulator: PlanAccumulator): void {
+function planProseBlock(block: ProseBlock, heading: string | null, accumulator: PlanAccumulator): void {
 	if (!containsTranslatableText(block)) return;
-	const translationContext =
-		context.heading && block.type !== 'heading' ? `Heading: ${context.heading}`.slice(0, MAX_CONTEXT_CHARACTERS) : null;
+	const translationContext = heading && block.type !== 'heading' ? `Heading: ${heading}`.slice(0, MAX_CONTEXT_CHARACTERS) : null;
 	const parts: BlockTranslationPart[] = [];
 	const keepSource = (nodes: PhrasingContent[]): void => {
 		const previous = parts.at(-1);
@@ -314,64 +294,54 @@ function planProseBlock(block: ProseBlock, context: VisitContext, accumulator: P
 		}
 		keepSource(trailing);
 	}
-	if (parts.some((part) => 'segmentId' in part)) accumulator.targets.push({ parts, path: context.path });
+	if (parts.some((part) => 'segmentId' in part)) accumulator.targets.push({ block, parts });
 }
 
-function visitNode(node: Nodes, context: VisitContext, accumulator: PlanAccumulator): void {
+/** Plans every prose block under `node`; `heading` is the nearest heading before it. */
+function visitNode(node: Nodes, heading: string | null, accumulator: PlanAccumulator): void {
 	if (isProseBlock(node)) {
-		planProseBlock(node, context, accumulator);
+		planProseBlock(node, heading, accumulator);
 		return;
 	}
 	if (!isParent(node)) return;
-	let heading = context.heading;
-	for (const [index, child] of node.children.entries()) {
+	for (const child of node.children) {
 		const childHeading = child.type === 'heading' ? translatablePlainText(child).trim() || heading : heading;
-		visitNode(child, { heading: childHeading, path: [...context.path, index] }, accumulator);
+		visitNode(child, childHeading, accumulator);
 		if (child.type === 'heading') heading = childHeading;
 	}
 }
 
-function nodeAtPath(tree: Root, path: readonly number[]): Nodes | undefined {
-	let current: Nodes = tree;
-	for (const index of path) {
-		const child: Nodes | undefined = isParent(current) ? current.children[index] : undefined;
-		if (!child) return undefined;
-		current = child;
-	}
-	return current;
-}
-
+/** The plan works on its own copy of `source`, whose blocks its targets name and `compileTranslation` fills. */
 function planTranslation(source: Root, maxBatchCharacters: number) {
+	const tree = structuredClone(source);
 	const accumulator: PlanAccumulator = { segments: [], targets: [] };
-	visitNode(source, { heading: null, path: [] }, accumulator);
+	visitNode(tree, null, accumulator);
 	return {
 		batches: batchSegments(accumulator.segments, maxBatchCharacters),
 		segments: accumulator.segments,
-		source,
+		tree,
 		targets: accumulator.targets,
 	};
 }
 
-/** The source tree with every verified segment written into its block. */
+/** The plan's tree with every verified segment written into its block. */
 function compileTranslation(plan: ReturnType<typeof planTranslation>, translations: SegmentTranslations): TranslatedContent {
 	const segments = new Map(plan.segments.map((segment) => [segment.id, segment]));
-	const tree = structuredClone(plan.source);
 	for (const target of plan.targets) {
 		const children: PhrasingContent[] = [];
 		for (const part of target.parts) {
 			if ('source' in part) {
-				for (const node of structuredClone(part.source)) appendNode(children, node);
+				for (const node of part.source) appendNode(children, node);
 				continue;
 			}
-			// The plan never leaves this process: its targets and segments come from this same source.
 			const segment = segments.get(part.segmentId)!;
 			for (const node of decodeSegment(segment, translations[segment.id] ?? segment.text)) appendNode(children, node);
 		}
-		(nodeAtPath(tree, target.path) as ProseBlock).children = children;
+		target.block.children = children;
 	}
 	// GFM's autolinks, as an original's tree has them.
-	autolinkLiterals(tree);
-	return tree;
+	autolinkLiterals(plan.tree);
+	return plan.tree;
 }
 
 // The document
@@ -530,7 +500,11 @@ async function translateBatch(
 	return Object.fromEntries(
 		batch.segments.map((segment) => {
 			try {
-				return [segment.id, verifySegmentTranslation(segment, output.translations[segment.id]!)];
+				// Rejected here, inside the batch step, unless it decodes: one malformed block is retried or kept in its
+				// source language without redoing the document.
+				const translated = output.translations[segment.id]!;
+				decodeSegment(segment, translated);
+				return [segment.id, translated];
 			} catch (error) {
 				if (!isTranslationFormatError(error)) throw error;
 				console.warn({

@@ -5,7 +5,7 @@ import { fromHtml } from 'hast-util-from-html';
 import { toHtml } from 'hast-util-to-html';
 import { type Handle, type Options as ToMdastOptions, toMdast } from 'hast-util-to-mdast';
 import { toText } from 'hast-util-to-text';
-import type { BlockContent, Image, Node, Nodes, Parent, Parents, PhrasingContent, Root, Table } from 'mdast';
+import type { BlockContent, Heading, Image, Node, Nodes, Paragraph, Parent, Parents, PhrasingContent, Root, Table, TableCell } from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
 import { gfmTableToMarkdown } from 'mdast-util-gfm-table';
@@ -93,6 +93,13 @@ export interface Container extends Parent {
 export interface Caption extends Parent {
 	type: 'caption';
 	children: BlockContent[];
+}
+
+/** A block whose children are prose: what a translation replaces, the rest of its tree being its original's. */
+export type ProseBlock = Heading | Paragraph | TableCell;
+
+export function isProseBlock(node: Nodes): node is ProseBlock {
+	return node.type === 'heading' || node.type === 'paragraph' || node.type === 'tableCell';
 }
 
 const CJK_MARKDOWN = cjkFriendlyToMarkdown();
