@@ -3,12 +3,12 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import Defuddle from 'defuddle';
 import { fromHtml } from 'hast-util-from-html';
 import { toHtml } from 'hast-util-to-html';
-import { defaultHandlers, type Handle } from 'hast-util-to-mdast';
+import { defaultHandlers } from 'hast-util-to-mdast';
 import { DOMParser } from 'linkedom';
-import type { FootnoteDefinition, Root } from 'mdast';
+import type { FootnoteDefinition, PhrasingContent, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
 import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { captionedFigure, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
+import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -165,7 +165,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 					const identifier = FOOTNOTE_TARGET.exec(target)?.[1];
 					return identifier
 						? { type: 'footnoteReference', identifier, label: identifier }
-						: ({ type: 'superscript', children: state.all(node) } as unknown as ReturnType<Handle>);
+						: carried({ type: 'superscript', children: state.all(node) as PhrasingContent[] });
 				},
 				div(state, node) {
 					if (node.properties.id !== 'footnotes') return defaultHandlers.div(state, node);

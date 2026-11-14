@@ -5,7 +5,21 @@ import { fromHtml } from 'hast-util-from-html';
 import { toHtml } from 'hast-util-to-html';
 import { type Handle, type Options as ToMdastOptions, toMdast } from 'hast-util-to-mdast';
 import { toText } from 'hast-util-to-text';
-import type { BlockContent, Heading, Image, Node, Nodes, Paragraph, Parent, Parents, PhrasingContent, Root, Table, TableCell } from 'mdast';
+import type {
+	BlockContent,
+	FootnoteReference,
+	Heading,
+	Image,
+	Node,
+	Nodes,
+	Paragraph,
+	Parent,
+	Parents,
+	PhrasingContent,
+	Root,
+	Table,
+	TableCell,
+} from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
 import { gfmTableToMarkdown } from 'mdast-util-gfm-table';
@@ -23,8 +37,7 @@ import { math } from 'micromark-extension-math';
  * A Resource body is this mdast tree. Beyond mdast and its GFM, math and footnote
  * extensions, citations, captioned figures and tables, and super- and subscripts use MyST's node
  * names and fields (https://mystmd.org/spec), and table cells take MyST's spans. A body holds no
- * raw HTML. What neither defines (where a
- * figure was cropped from its PDF) goes in a node's `data`.
+ * raw HTML, and its nodes no `data`.
  */
 declare module 'mdast' {
 	interface RootContentMap {
@@ -48,11 +61,6 @@ declare module 'mdast' {
 		header?: boolean;
 		colspan?: number;
 		rowspan?: number;
-	}
-	interface Data {
-		/** The 1-based PDF page a figure was cropped from, and its box there in PDF points. */
-		page?: number;
-		bbox?: [x0: number, y0: number, x1: number, y1: number];
 	}
 }
 
@@ -265,13 +273,33 @@ export const captionedFigure: Handle = (state, node) => {
 	return container as unknown as ReturnType<Handle>;
 };
 
+type Carrier = FootnoteReference & { data: { carried: PhrasingContent } };
+
+/**
+ * One of the body's own inline nodes, as an HTML handler returns it. The converter keeps a sentence together only
+ * across the phrasing mdast defines, so in a list item or a caption a `superscript` or `cite` would break its sentence
+ * into blocks: it crosses as a footnote reference carrying it, which `htmlToMdast` puts back.
+ */
+export function carried(node: Cite | Superscript | Subscript): FootnoteReference {
+	const carrier: Carrier = { type: 'footnoteReference', identifier: '', data: { carried: node } };
+	return carrier;
+}
+
+function withCarried(node: Parents): void {
+	node.children = (node.children as Nodes[]).map((child) => {
+		const own = (child.type === 'footnoteReference' && (child as Partial<Carrier>).data?.carried) || child;
+		if ('children' in own) withCarried(own);
+		return own;
+	}) as typeof node.children;
+}
+
 /** An HTML fragment as mdast. HTML comments are invisible implementation metadata, never content. */
 export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 	const tree = toMdast(fromHtml(html, { fragment: true }), {
 		...options,
 		handlers: {
-			sup: (state, node) => ({ type: 'superscript', children: state.all(node) }) as unknown as ReturnType<Handle>,
-			sub: (state, node) => ({ type: 'subscript', children: state.all(node) }) as unknown as ReturnType<Handle>,
+			sup: (state, node) => carried({ type: 'superscript', children: state.all(node) as PhrasingContent[] }),
+			sub: (state, node) => carried({ type: 'subscript', children: state.all(node) as PhrasingContent[] }),
 			// Defuddle reduces every site's rendered math (KaTeX, MathJax) to MathML carrying its TeX.
 			math(_state, node) {
 				const tex = String(node.properties.dataLatex ?? '').trim();
@@ -282,6 +310,7 @@ export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 		},
 		nodeHandlers: { comment() {}, ...options.nodeHandlers },
 	}) as Root;
+	withCarried(tree);
 	collapseNestedAttention(tree, new Set());
 	return tree;
 }
@@ -362,21 +391,25 @@ function flowWithoutHtml(children: Nodes[]): Nodes[] {
  */
 export function withoutRawHtml(tree: Root): Root {
 	tree.children = flowWithoutHtml(tree.children) as Root['children'];
-	withoutPositions(tree);
+	withoutSourceData(tree);
 	return tree;
 }
 
-/** A body keeps no source positions: they describe the HTML or Markdown it was read from, not the tree. */
-export function withoutPositions(node: Nodes): void {
+/**
+ * A body keeps neither source positions, which describe the HTML or Markdown it was read from, nor a parser's hints
+ * for rendering a node (a formula's `hName` and `hChildren`), which repeat the node.
+ */
+function withoutSourceData(node: Nodes): void {
 	delete node.position;
-	if ('children' in node) for (const child of node.children) withoutPositions(child);
+	delete node.data;
+	if ('children' in node) for (const child of node.children) withoutSourceData(child);
 }
 
 // A Resource body or translation as stored: its tree, built by an adapter.
 
-/** A body an adapter built as a tree, as stored: no positions, adjacent citations as one `citeGroup`, and bare URLs as links. */
+/** A body an adapter built as a tree, as stored: no positions or parser hints, adjacent citations as one `citeGroup`, and bare URLs as links. */
 export function resourceBody(tree: Root): Root {
-	withoutPositions(tree);
+	withoutSourceData(tree);
 	groupCites(tree);
 	autolinkLiterals(tree);
 	return tree;
