@@ -9,6 +9,7 @@ import type { FootnoteDefinition, PhrasingContent, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
 import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
+import { withoutPageHeading } from '../contracts/normalize-resource';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -36,16 +37,6 @@ function articleTitle(extracted: string, h1: string, url: string): string {
 	const name = suffix?.[1].trim().toLowerCase();
 	if (suffix && name && (name === host || name === host.split('.')[0])) return title.slice(0, suffix.index).trim();
 	return title;
-}
-
-/**
- * The body without the page's own heading. A page has one h1, its title, which the reader shows from the Resource:
- * an editor's wording of it or a site's name after it is still that title, whatever the Resource's reads.
- */
-function withoutPageHeading(tree: Root): Root {
-	const [first, ...rest] = tree.children;
-	if (first?.type !== 'heading' || first.depth !== 1 || !rest.length) return tree;
-	return rest.some((block) => block.type === 'heading' && block.depth === 1) ? tree : { ...tree, children: rest };
 }
 
 /** The candidate with the largest width (or density) descriptor; a URL may itself contain commas. */

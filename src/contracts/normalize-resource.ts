@@ -26,8 +26,18 @@ function repeatsTitle(first: RootContent | undefined, title: string): first is H
 	return shorter.length >= 4 && longer.startsWith(shorter) && shorter.length >= longer.length * 0.4;
 }
 
+/**
+ * The body without the page's own heading. A page has one h1, its title, which the reader shows from the Resource:
+ * an editor's wording of it or a site's name after it is still that title, whatever the Resource's reads.
+ */
+export function withoutPageHeading(tree: Root): Root {
+	const [first, ...rest] = tree.children;
+	if (first?.type !== 'heading' || first.depth !== 1 || !rest.length) return tree;
+	return rest.some((block) => block.type === 'heading' && block.depth === 1) ? tree : { ...tree, children: rest };
+}
+
 /** The body without that heading, unless it is all there is. Removed only once Core has resolved the title. */
-function bodyWithoutTitle(tree: Root, title: string): Root {
+export function bodyWithoutTitle(tree: Root, title: string): Root {
 	if (!repeatsTitle(tree.children[0], title) || tree.children.length < 2) return tree;
 	return { ...tree, children: tree.children.slice(1) };
 }
