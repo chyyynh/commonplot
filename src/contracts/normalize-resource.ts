@@ -1,17 +1,29 @@
 import type { Heading, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import type { AcquiredResource, SourceHints } from './acquired-resource';
-import { cleanText, stringifyMarkdown } from './markdown';
+import { stringifyMarkdown } from './markdown';
 import { isPaperIdentifierScheme } from './paper-identity';
 import { ResourceIdentifiersSchema } from './resource';
 import { RESOURCE_KINDS, RESOURCE_PLATFORM_KINDS, ResourceCreatorsSchema } from './resource-kinds';
 import { resolveResourceUrl } from './resource-url';
 
-const comparable = (value: string) => cleanText(value.normalize('NFC'));
+const comparable = (value: string) =>
+	value
+		.normalize('NFKC')
+		.toLowerCase()
+		.replace(/[^\p{L}\p{N}]/gu, '');
 
-/** Whether a body opens with its Resource's title as a heading, which the reader already shows. */
+/**
+ * Whether a body opens with its Resource's title as a heading, which the reader already shows. A page's own heading
+ * often differs from the title Core resolved (its site's name after it, another case, a subtitle), so it is the
+ * title when either begins with the other and is most of it.
+ */
 function repeatsTitle(first: RootContent | undefined, title: string): first is Heading {
-	return first?.type === 'heading' && comparable(toString(first, { includeImageAlt: false })) === comparable(title);
+	if (first?.type !== 'heading') return false;
+	const [shorter = '', longer = ''] = [comparable(toString(first, { includeImageAlt: false })), comparable(title)].sort(
+		(a, b) => a.length - b.length,
+	);
+	return shorter.length >= 4 && longer.startsWith(shorter) && shorter.length >= longer.length * 0.4;
 }
 
 /** The body without that heading, unless it is all there is. Removed only once Core has resolved the title. */
