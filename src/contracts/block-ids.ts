@@ -34,6 +34,26 @@ function blockText(node: Nodes): string {
 }
 
 /**
+ * The blocks of a translation by their original's IDs: a translation is its original's tree with the prose replaced,
+ * so the block in the same place is the same block. Null where the two no longer share a shape (a translation of an
+ * earlier text).
+ */
+export function translatedBlockIds(original: Root, translated: Root): Map<Nodes, string> | null {
+	const ids = blockIds(original);
+	const placed = new Map<Nodes, string>();
+	const walk = (from: Nodes, to: Nodes): boolean => {
+		if (from.type !== to.type) return false;
+		const id = ids.get(from);
+		if (id) placed.set(to, id);
+		// Prose is what a translation replaces, so the two differ inside it.
+		if (from.type === 'paragraph' || from.type === 'heading' || from.type === 'tableCell' || !('children' in from)) return true;
+		const children = 'children' in to ? (to.children as Nodes[]) : [];
+		return from.children.length === children.length && from.children.every((child, index) => walk(child, children[index] as Nodes));
+	};
+	return walk(original, translated) ? placed : null;
+}
+
+/**
  * Every paragraph and heading of a stored body by its ID. An ID is the block's text, so it is the same wherever the
  * block sits: removing or adding blocks around it, or acquiring the body again, leaves it be, and only rewording the
  * block names it anew. Blocks that say the same thing are told apart by their order (`-2`, `-3`). A block that says
