@@ -112,6 +112,26 @@ export function isProseBlock(node: Nodes): node is ProseBlock {
 	return node.type === 'heading' || node.type === 'paragraph' || node.type === 'tableCell';
 }
 
+/**
+ * Each prose block of `source` with the block in the same place in `translated`. A translation is its source's tree
+ * with the prose replaced, so the two share a shape; null where they do not (a translation of an earlier version of
+ * the source), which leaves the translation to read on its own.
+ */
+export function alignProseBlocks(source: Root, translated: Root): [ProseBlock, ProseBlock][] | null {
+	const pairs: [ProseBlock, ProseBlock][] = [];
+	const walk = (from: Nodes, to: Nodes): boolean => {
+		if (from.type !== to.type) return false;
+		if (isProseBlock(from)) {
+			pairs.push([from, to as ProseBlock]);
+			return true;
+		}
+		if (!('children' in from)) return true;
+		const children = (to as Parent).children;
+		return from.children.length === children.length && from.children.every((child, index) => walk(child, children[index] as Nodes));
+	};
+	return walk(source, translated) ? pairs : null;
+}
+
 const CJK_MARKDOWN = cjkFriendlyToMarkdown();
 
 /** Collapse each whitespace run to one space and trim the ends. */
