@@ -38,7 +38,8 @@ import { math } from 'micromark-extension-math';
  * A Resource body is this mdast tree. Beyond mdast and its GFM, math and footnote
  * extensions, citations, captioned figures and tables, and super- and subscripts use MyST's node
  * names and fields (https://mystmd.org/spec), and table cells take MyST's spans. A body holds no
- * raw HTML, and its nodes no `data`.
+ * raw HTML, and its nodes no `data`; a stored body's blocks each carry their `id` (`block-ids.ts`), which is no
+ * part of the text and so of no Markdown written from it.
  */
 declare module 'mdast' {
 	interface RootContentMap {

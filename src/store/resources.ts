@@ -2,6 +2,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import { type SQL, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
+import { numberBlocks } from '../contracts/block-ids';
 import type { HostedPreview } from '../contracts/image-mapping';
 import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
@@ -231,7 +232,14 @@ async function writeCanonicalResource(
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
 	`;
 	const content = stringifyMarkdown(resource.tree);
-	const tree = content ? JSON.stringify(resource.tree) : null;
+	// A block the stored body already holds keeps its ID; the row is locked, so no other write numbers it meanwhile.
+	const { rows: bodies } = existing
+		? await db.execute<{ tree: Root; next: number }>(
+				sql`SELECT tree, next_block_id AS next FROM resource_content WHERE resource_id = ${resourceId}::uuid`,
+			)
+		: { rows: [] };
+	const body = numberBlocks(resource.tree, bodies[0] ?? null);
+	const tree = content ? JSON.stringify(body.tree) : null;
 	// The cleanup excludes the incoming language: no CTE deletes a row another CTE writes.
 	const written = await db.execute(sql`
 		WITH incoming AS (
@@ -250,9 +258,10 @@ async function writeCanonicalResource(
 		), cleared_links AS (
 			DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid AND ${existing}
 		), written_content AS (
-			INSERT INTO resource_content (resource_id, tree, characters)
-			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content) FROM written_resource CROSS JOIN incoming WHERE incoming.content <> ''
-			ON CONFLICT (resource_id) DO UPDATE SET (tree, characters) = (EXCLUDED.tree, EXCLUDED.characters)
+			INSERT INTO resource_content (resource_id, tree, characters, next_block_id)
+			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content), ${body.next}::integer
+			FROM written_resource CROSS JOIN incoming WHERE incoming.content <> ''
+			ON CONFLICT (resource_id) DO UPDATE SET (tree, characters, next_block_id) = (EXCLUDED.tree, EXCLUDED.characters, EXCLUDED.next_block_id)
 		), cleared_content AS (
 			DELETE FROM resource_content WHERE resource_id = ${resourceId}::uuid AND ${existing} AND (SELECT content FROM incoming) = ''
 		)
