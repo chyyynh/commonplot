@@ -1,11 +1,15 @@
-// A body's blocks by name: what a highlight, a comment or a reference to one passage keeps, and finds again after the
-// body around the passage changed.
+// A body's blocks by ID: what a highlight, a comment or a reference to one passage keeps.
+//
+// Core gives every block of a body its own ID when it writes the body: a whole number counted up within the Resource
+// and kept on the node (`id`). A block keeps its ID for as long as the body holds it, through a cleaning and through an
+// acquisition that brings the same or a reworded block back, and a number is never given twice. It says nothing of
+// where the block sits. A translation's blocks go by their original's IDs.
 import type { Nodes, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 
-const ID = '[0-9a-z]{11}(?:-[0-9]{1,5})?';
+const ID = '[1-9][0-9]{0,6}';
 
-/** A block's ID as `blockIds` writes it: its text's hash, and its turn among the blocks that share that text. */
+/** A block's ID as a page, a reference or a mark writes it. */
 export const BLOCK_ID = new RegExp(`^${ID}$`);
 
 /** The hash that opens a Resource's page at one block. */
@@ -20,52 +24,20 @@ const blockMark = (id: string) => ` {#b:${id}}`;
 /** One block's mark and the space before it. */
 export const BLOCK_MARK = new RegExp(`\\s*\\{#b:${ID}\\}`);
 
-/** cyrb53: 53 bits, which no two blocks of one body share by chance. */
-function hash53(text: string): number {
-	let high = 0xdeadbeef;
-	let low = 0x41c6ce57;
-	for (let index = 0; index < text.length; index++) {
-		const unit = text.charCodeAt(index);
-		high = Math.imul(high ^ unit, 2654435761);
-		low = Math.imul(low ^ unit, 1597334677);
-	}
-	high = Math.imul(high ^ (high >>> 16), 2246822507) ^ Math.imul(low ^ (low >>> 13), 3266489909);
-	low = Math.imul(low ^ (low >>> 16), 2246822507) ^ Math.imul(high ^ (high >>> 13), 3266489909);
-	return 4294967296 * (2097151 & low) + (high >>> 0);
-}
+type Numbered = Nodes & { id?: number };
 
-/** What a block says, as its ID reads it: its text however it is spaced, or the pictures of one that has none. */
-function blockText(node: Nodes): string {
-	const text = toString(node).normalize('NFC').replace(/\s+/g, ' ').trim();
-	if (text) return text;
-	const urls: string[] = [];
-	const collect = (inner: Nodes) => {
-		if (inner.type === 'image') urls.push(inner.url);
-		if ('children' in inner) for (const child of inner.children) collect(child);
-	};
-	collect(node);
-	return urls.join(' ');
-}
+/** A stored block's ID. */
+export const storedBlockId = (node: Nodes): number | undefined => {
+	const { id } = node as Numbered;
+	return typeof id === 'number' ? id : undefined;
+};
 
-/**
- * Every paragraph and heading of a stored body by its ID. An ID is the block's text, so it is the same wherever the
- * block sits: removing or adding blocks around it, or acquiring the body again, leaves it be, and only rewording the
- * block names it anew. Blocks that say the same thing are told apart by their order (`-2`, `-3`). A block that says
- * nothing has none.
- */
+/** A stored body's blocks by ID. */
 export function blockIds(tree: Root): Map<Nodes, string> {
 	const ids = new Map<Nodes, string>();
-	const seen = new Map<string, number>();
 	const walk = (node: Nodes) => {
-		if (node.type === 'paragraph' || node.type === 'heading') {
-			const text = blockText(node);
-			if (text) {
-				const id = hash53(text).toString(36).padStart(11, '0');
-				const turn = (seen.get(id) ?? 0) + 1;
-				seen.set(id, turn);
-				ids.set(node, turn === 1 ? id : `${id}-${turn}`);
-			}
-		}
+		const id = storedBlockId(node);
+		if (id !== undefined) ids.set(node, String(id));
 		if ('children' in node) for (const child of node.children) walk(child);
 	};
 	walk(tree);
@@ -85,31 +57,29 @@ export function translatedBlockIds(ids: ReadonlyMap<Nodes, string>, pairs: reado
 	);
 }
 
-/** `node` as agents read it: each block `ids` names ends with its mark. */
+/** `node` as agents read it: each paragraph and heading `ids` names ends with its mark. */
 export function withBlockMarks<T extends Nodes>(node: T, ids: ReadonlyMap<Nodes, string>): T {
 	if (!('children' in node)) return node;
 	const children = node.children.map((child) => withBlockMarks(child, ids));
-	const id = ids.get(node);
+	const id = node.type === 'paragraph' || node.type === 'heading' ? ids.get(node) : undefined;
 	return { ...node, children: id ? [...children, { type: 'text', value: blockMark(id) }] : children } as T;
 }
 
-/*
- * A block's own ID. Core gives every block of a body one when it writes the body, a whole number counted up within the
- * Resource and kept on the node (`id`), and a block keeps its ID for as long as the body holds it: through a cleaning,
- * and through an acquisition that brings the same or a reworded block back. The number says nothing of where the block
- * sits. Until every stored body has them, readers still name blocks by `blockIds`.
- */
+/** What a block says, as numbering compares it: its text however it is spaced, or the pictures of one that has none. */
+function blockText(node: Nodes): string {
+	const text = toString(node).normalize('NFC').replace(/\s+/g, ' ').trim();
+	if (text) return text;
+	const urls: string[] = [];
+	const collect = (inner: Nodes) => {
+		if (inner.type === 'image') urls.push(inner.url);
+		if ('children' in inner) for (const child of inner.children) collect(child);
+	};
+	collect(node);
+	return urls.join(' ');
+}
 
 /** The nodes that are blocks: what a reader, a reference or a translation can point at. */
 const BLOCK_TYPES: ReadonlySet<Nodes['type']> = new Set(['paragraph', 'heading', 'tableCell', 'code', 'math', 'table', 'container']);
-
-type Numbered = Nodes & { id?: number };
-
-/** A stored block's ID, if the body it is in has been numbered. */
-export const storedBlockId = (node: Nodes): number | undefined => {
-	const { id } = node as Numbered;
-	return typeof id === 'number' ? id : undefined;
-};
 
 function blocksOf(tree: Root): Nodes[] {
 	const blocks: Nodes[] = [];
