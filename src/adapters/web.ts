@@ -48,6 +48,9 @@ function widestSrcsetCandidate(srcset: string): string | null {
 	return widest?.url ?? null;
 }
 
+/** The language a highlighter's class names: `language-js`, `highlight-source-js`, `brush: js`, or `src-js` beside `src`. */
+const CODE_LANGUAGE_CLASS = /(?:^|\s)(?:language-|highlight-(?:source|text)-|brush:\s*|src\s+src-)([a-z0-9+#]+)/i;
+
 function htmlDocument(html: string, url: string) {
 	// linkedom does not imply the <head>/<body> that HTML lets pages omit, and Defuddle
 	// needs <body>. Serialize the spec parser's tree so linkedom reads the implied structure.
@@ -73,10 +76,19 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 	const document = htmlDocument(html, url);
 	// A <br> separates lines but leaves no text, so a byline like "by Name<br>Date" would read as one string.
 	for (const br of document.querySelectorAll('br')) if (!br.closest('pre')) br.before('\n');
-	// Defuddle reads language-*/brush-* classes and data-language, but not SyntaxHighlighter's "brush: js;".
-	for (const pre of document.querySelectorAll('pre[class*="brush:"]')) {
-		const language = pre.getAttribute('class')?.match(/brush:\s*([\w+-]+)/i)?.[1];
-		if (language) pre.setAttribute('data-language', language.toLowerCase());
+	// Defuddle takes a block's language from data-language as written, but from a class only when
+	// it knows the name (not "py" or "console") and the shape (not GitHub's "highlight-source-js",
+	// SyntaxHighlighter's "brush: js;" or Org's "src-c"). So the language a block's own markup
+	// names, on it, its <code> or the wrappers a highlighter gives that one block, is written as
+	// data-language on each of them, since Defuddle reads whichever it takes for the block.
+	for (const pre of document.querySelectorAll('pre')) {
+		const parent = pre.parentElement;
+		const own = [pre.querySelector('code'), pre, parent, parent?.parentElement].filter(
+			(element) => element != null && (element === pre || element.querySelectorAll('pre').length <= 1),
+		);
+		if (own.some((element) => element.hasAttribute('data-language') || element.hasAttribute('data-lang'))) continue;
+		const language = own.map((element) => element.getAttribute('class')?.match(CODE_LANGUAGE_CLASS)?.[1]).find(Boolean);
+		if (language) for (const element of own) element.setAttribute('data-language', language.toLowerCase());
 	}
 
 	// Defuddle removes aria-hidden images. Preserve the narrow case where
