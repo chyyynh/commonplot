@@ -14,7 +14,7 @@
 	"dependencies": {
 		"@cfworker/json-schema": "4.1.6",
 		"@extractus/feed-extractor": "8.0.4",
-		"defuddle": "0.19.6",
+		"defuddle": "0.19.13",
 		"drizzle-orm": "1.0.0-rc.4",
 		"hast-util-from-html": "2.1.0",
 		"hast-util-to-html": "9.0.7",
