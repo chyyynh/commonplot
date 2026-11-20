@@ -1,5 +1,6 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
+import type { Parents } from 'mdast';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
 import { normalizedResourceImageUrl } from '../contracts/image-mapping';
@@ -7,6 +8,16 @@ import { parseMarkdown, resourceBody } from '../contracts/markdown';
 import { ResourceUrlSchema } from '../contracts/resource-url';
 import { fetchOk, readBoundedResponseText } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
+
+/**
+ * LessWrong writes an interactive widget into a post's Markdown as a fence of its whole HTML
+ * source, named `widget[<id>]`. That is a program the site runs, not words to read, so it is left out.
+ */
+function withoutWidgets<T extends Parents>(parent: T): T {
+	parent.children = parent.children.filter((child) => !(child.type === 'code' && child.lang?.startsWith('widget['))) as T['children'];
+	for (const child of parent.children) if ('children' in child) withoutWidgets(child);
+	return parent;
+}
 
 const LESSWRONG_GRAPHQL_URL = 'https://www.lesswrong.com/graphql';
 const MAX_LESSWRONG_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -78,7 +89,7 @@ async function scrapeLessWrong(postId: string) {
 		kind: 'blog',
 		fileType: null,
 		title,
-		tree: resourceBody(parseMarkdown(markdown)),
+		tree: resourceBody(withoutWidgets(parseMarkdown(markdown))),
 		previewImageUrl: normalizedResourceImageUrl(
 			post.socialPreviewImageUrl?.trim() || post.socialPreviewImageAutoUrl?.trim(),
 			LESSWRONG_GRAPHQL_URL,
