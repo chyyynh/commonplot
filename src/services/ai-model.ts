@@ -38,6 +38,8 @@ export function coreGatewayOptions(env: Pick<CoreEnv, 'AI_GATEWAY_ENVIRONMENT'>,
 type ChatRequest = {
 	system: string;
 	prompt: string;
+	/** A picture the prompt is about, as a `data:` URL. */
+	image?: string;
 	temperature: number;
 	maxTokens?: number;
 	reasoning?: typeof CORE_TEXT_REASONING;
@@ -79,7 +81,15 @@ async function chatCompletion(env: AiEnv, model: string, metadata: GatewayMetada
 				model,
 				messages: [
 					{ role: 'system', content: request.system },
-					{ role: 'user', content: request.prompt },
+					{
+						role: 'user',
+						content: request.image
+							? [
+									{ type: 'text', text: request.prompt },
+									{ type: 'image_url', image_url: { url: request.image } },
+								]
+							: request.prompt,
+					},
 				],
 				temperature: request.temperature,
 				...(request.maxTokens ? { max_tokens: request.maxTokens } : {}),

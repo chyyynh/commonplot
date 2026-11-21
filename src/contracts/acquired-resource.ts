@@ -27,11 +27,11 @@ export type AcquiredResource = {
 		doi: string | null;
 		arxivId: string | null;
 	} & ReferenceCitation)[];
-	kind: Exclude<ResourceKind, 'image'>;
+	kind: ResourceKind;
 	resourcePlatform: ResourcePlatform | null;
 	resourceIdentifiers: ResourceIdentifier[];
 	url: string | null;
-	/** Null only for posts, which are an author and text. */
+	/** Null only for untitled kinds: a post is an author and text, an image what it shows. */
 	title: string | null;
 	summary: string | null;
 	/** The body as the tree its adapter built, citations included (see `resourceBody`). */
@@ -68,6 +68,9 @@ export type SourceHints = Readonly<{ summary?: string; publishedDate?: string }>
 /** A PDF upload as Web describes it; its bytes live under `blobKey(contentHash)`. */
 export type StoredPdf = Readonly<{ contentHash: string; fileName: string | null }>;
 
+/** An uploaded image; its bytes live under `blobKey(contentHash)`. Its caption is written in `lang`, its uploader's language. */
+export type StoredImage = Readonly<{ contentHash: string; mediaType: string; lang: string | null }>;
+
 /** Everything acquisition needs, resolved before any adapter runs. */
 export type AcquisitionInput = Readonly<
 	| {
@@ -79,4 +82,5 @@ export type AcquisitionInput = Readonly<
 			sourceHints?: SourceHints;
 	  }
 	| { kind: 'storedPdf'; objectId: string; pdf: StoredPdf }
+	| { kind: 'storedImage'; image: StoredImage }
 >;

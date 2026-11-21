@@ -2,6 +2,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import { type SQL, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
+import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { numberBlocks } from '../contracts/block-ids';
 import type { HostedPreview } from '../contracts/image-mapping';
 import { SUMMARY_LANGS } from '../contracts/languages';
@@ -613,22 +614,45 @@ export async function claimAcquisitionFence(db: NodePgDatabase, resourceId: stri
 	return rows[0].fence;
 }
 
-/** The external URL and identifiers a reacquisition starts from. */
-export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ url: string | null; pdfHash: string | null; identifiers: unknown }>(sql`
-		SELECT resource.url, resource.pdf_hash AS "pdfHash", COALESCE((
-			SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
-				ORDER BY scheme, preferred DESC, value)
-			-- A Hacker News thread that discussed it is not how it is fetched.
-			FROM resource_keys WHERE resource_id = resource.id AND scheme <> 'url' AND (scheme <> 'hackernews' OR resource.resource_platform = 'hackernews')
-		), '[]'::jsonb) AS identifiers
+/**
+ * What a reacquisition starts from: an uploaded image's stored bytes, read again, or else the external URL and
+ * identifiers. An image's caption is written in the language of whoever added it.
+ */
+export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: string): Promise<AcquisitionInput> {
+	const { rows } = await db.execute<{
+		url: string | null;
+		pdfHash: string | null;
+		identifiers: unknown;
+		kind: ResourceKind;
+		fileType: string | null;
+		imageHash: string | null;
+		addedLang: string | null;
+	}>(sql`
+		SELECT resource.url, resource.pdf_hash AS "pdfHash", resource.kind, resource.file_type AS "fileType",
+			(SELECT stored.content_hash FROM stored_objects stored WHERE stored.id = resource.stored_object_id AND stored.status = 'ready')
+				AS "imageHash",
+			(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id) AS "addedLang",
+			COALESCE((
+				SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
+					ORDER BY scheme, preferred DESC, value)
+				-- A Hacker News thread that discussed it is not how it is fetched.
+				FROM resource_keys WHERE resource_id = resource.id AND scheme <> 'url' AND (scheme <> 'hackernews' OR resource.resource_platform = 'hackernews')
+			), '[]'::jsonb) AS identifiers
 		FROM resources resource WHERE resource.id = ${resourceId}::uuid
 	`);
-	if (!rows[0]) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
-	const url = ResourceUrlSchema.safeParse(rows[0].url).data;
+	const stored = rows[0];
+	if (!stored) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
+	if (stored.kind === 'image' && stored.imageHash && stored.fileType)
+		return { kind: 'storedImage', image: { contentHash: stored.imageHash, mediaType: stored.fileType, lang: stored.addedLang } };
+	const url = ResourceUrlSchema.safeParse(stored.url).data;
 	if (!url) throw new NonRetryableError(`Resource ${resourceId} has no valid external HTTP URL and cannot be reacquired`);
-	const { pdfHash } = rows[0];
-	return { url, identifiers: ResourceIdentifiersSchema.parse(rows[0].identifiers), ...(pdfHash ? { storedPdfHash: pdfHash } : {}) };
+	const { pdfHash } = stored;
+	return {
+		kind: 'url',
+		url,
+		identifiers: ResourceIdentifiersSchema.parse(stored.identifiers),
+		...(pdfHash ? { storedPdfHash: pdfHash } : {}),
+	};
 }
 
 /** Where a paper's PDF is: stored by its bytes, or only linked. */

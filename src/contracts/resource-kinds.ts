@@ -49,7 +49,7 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
  * where it came from is its platform, and what it discusses its subject.
  * - `metadata`: the stable attributes stored in `kind_metadata`.
  * - `medium`: what its content is, which picks how it is read.
- * - `titled`: the original has its own title; a post is only its text.
+ * - `titled`: the original has its own title; a post is only its text, and an image only what it shows.
  * - `sitePreview`: may borrow its site's preview image.
  * - `searchable`: may enter the search corpus.
  */
@@ -87,7 +87,15 @@ export const RESOURCE_KINDS = {
 	},
 	/** A PDF that is not a paper: fetched from a URL, or uploaded. */
 	document: { metadata: z.null(), medium: 'text', titled: true, sitePreview: false, searchable: true },
-	image: { metadata: z.null(), medium: 'image', titled: true, sitePreview: false, searchable: false },
+	/** A picture. Its text is what Core read in it: what it shows, then the words written in it. */
+	image: {
+		/** Its size in pixels; null until Core has read it. */
+		metadata: z.strictObject({ width: z.int().positive(), height: z.int().positive() }).nullable(),
+		medium: 'image',
+		titled: false,
+		sitePreview: false,
+		searchable: true,
+	},
 } as const satisfies Record<
 	string,
 	{

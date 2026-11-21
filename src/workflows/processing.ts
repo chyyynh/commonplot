@@ -200,10 +200,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			case 'draft':
 				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
 			case 'reacquire': {
-				const source = await step.do('load-resource-reacquisition-source-v3', STORAGE_STEP, async () =>
+				return step.do('load-resource-reacquisition-source-v4', STORAGE_STEP, async () =>
 					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
 				);
-				return { kind: 'url', ...source };
 			}
 			case 'storedBlob': {
 				// Web owns the upload: it confirms this attempt and describes the bytes. Core only rechecks, when it commits, that the object is still ready.

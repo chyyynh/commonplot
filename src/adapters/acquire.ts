@@ -11,6 +11,7 @@ import { stageIdentify } from '../judge/identify';
 import { errorMessage } from '../services/response';
 import { stagePdfDocument } from '../services/zotero-sdt-service.ts';
 import { stageHackerNewsAcquisition } from './hackernews';
+import { stageStoredImage } from './image';
 import { stageLessWrongAcquisition } from './lesswrong';
 import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
 import { stageTwitterAcquisition } from './twitter';
@@ -101,16 +102,18 @@ export async function stageResourceAcquisition(env: CoreEnv, step: WorkflowStep,
 	const resource =
 		input.kind === 'url'
 			? await stageUrlAcquisition(env, step, { ...input, processingId })
-			: await stageDocument(
-					env,
-					step,
-					await stagePdfDocument(env, step, {
-						url: null,
-						fileName: input.pdf.fileName,
-						inputContentHash: input.pdf.contentHash,
-						sourceLabel: `Stored PDF ${input.objectId}`,
-					}),
-					processingId,
-				);
+			: input.kind === 'storedImage'
+				? await stageStoredImage(env, step, input.image, processingId)
+				: await stageDocument(
+						env,
+						step,
+						await stagePdfDocument(env, step, {
+							url: null,
+							fileName: input.pdf.fileName,
+							inputContentHash: input.pdf.contentHash,
+							sourceLabel: `Stored PDF ${input.objectId}`,
+						}),
+						processingId,
+					);
 	return normalizeAcquiredResource(resource, input.kind === 'url' ? input.sourceHints : undefined);
 }
