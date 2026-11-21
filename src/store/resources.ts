@@ -631,7 +631,12 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 		SELECT resource.url, resource.pdf_hash AS "pdfHash", resource.kind, resource.file_type AS "fileType",
 			(SELECT stored.content_hash FROM stored_objects stored WHERE stored.id = resource.stored_object_id AND stored.status = 'ready')
 				AS "imageHash",
-			(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id) AS "addedLang",
+			-- An upload from before Resources recorded their adder is still its file's owner's.
+			COALESCE(
+				(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id),
+				(SELECT owner.locale FROM stored_objects stored JOIN "user" owner ON owner.id = stored.user_id
+				 WHERE stored.id = resource.stored_object_id)
+			) AS "addedLang",
 			COALESCE((
 				SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
 					ORDER BY scheme, preferred DESC, value)
