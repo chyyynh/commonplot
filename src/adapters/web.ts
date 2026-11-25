@@ -91,6 +91,19 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 		if (language) for (const element of own) element.setAttribute('data-language', language.toLowerCase());
 	}
 
+	// A page drawn by MathJax in the browser (Discourse's math plugin) serves a formula as its TeX in an
+	// element classed `math`, and no script runs here. Each becomes the MathML Defuddle writes for
+	// rendered math, which carries its TeX; an element with children is already drawn.
+	for (const element of document.querySelectorAll('span.math, div.math')) {
+		const tex = element.children.length ? '' : element.textContent?.trim();
+		if (!tex) continue;
+		const math = document.createElement('math', {});
+		math.setAttribute('data-latex', tex);
+		math.setAttribute('display', element.tagName === 'DIV' ? 'block' : 'inline');
+		math.textContent = tex;
+		element.replaceWith(math);
+	}
+
 	// Defuddle removes aria-hidden images. Preserve the narrow case where
 	// the parent figure carries the image's accessible description instead.
 	for (const figure of document.querySelectorAll('figure[role="img"][aria-label]')) {
