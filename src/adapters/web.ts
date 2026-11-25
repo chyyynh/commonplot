@@ -18,6 +18,7 @@ import { fetchPage } from '../services/page-fetcher';
 import { limitByteStream, responseError } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 import { stagePdfDocument, storePublicPdfResponse } from '../services/zotero-sdt-service.ts';
+import { readDiscourseTopic } from './discourse';
 
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
@@ -89,19 +90,6 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 		if (own.some((element) => element.hasAttribute('data-language') || element.hasAttribute('data-lang'))) continue;
 		const language = own.map((element) => element.getAttribute('class')?.match(CODE_LANGUAGE_CLASS)?.[1]).find(Boolean);
 		if (language) for (const element of own) element.setAttribute('data-language', language.toLowerCase());
-	}
-
-	// A page drawn by MathJax in the browser (Discourse's math plugin) serves a formula as its TeX in an
-	// element classed `math`, and no script runs here. Each becomes the MathML Defuddle writes for
-	// rendered math, which carries its TeX; an element with children is already drawn.
-	for (const element of document.querySelectorAll('span.math, div.math')) {
-		const tex = element.children.length ? '' : element.textContent?.trim();
-		if (!tex) continue;
-		const math = document.createElement('math', {});
-		math.setAttribute('data-latex', tex);
-		math.setAttribute('display', element.tagName === 'DIV' ? 'block' : 'inline');
-		math.textContent = tex;
-		element.replaceWith(math);
 	}
 
 	// Defuddle removes aria-hidden images. Preserve the narrow case where
@@ -309,7 +297,8 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 		() => new NonRetryableError(`HTML response exceeded ${GENERIC_HTML_MAX_BYTES} bytes`),
 	);
 	const html = decodeHtml(new Uint8Array(await new Response(body).arrayBuffer()), contentType);
-	const article = await acquireHtmlArticle(html, resolved.url);
+	const topic = await readDiscourseTopic(html, resolved.url);
+	const article = { ...(await acquireHtmlArticle(topic?.html ?? html, resolved.url)), ...topic?.read };
 	await rehostInlineImages(env.IMAGES, article.tree);
 	return article;
 }
