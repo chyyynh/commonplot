@@ -1,15 +1,9 @@
 import { bindings, defineConfig, defineContainer, defineWorker, exports, triggers } from 'cf/config';
 import * as entrypoint from './src/index.ts' with { type: 'cf-worker' };
 
-// Staging resources, created beside production's (web-tanstack README, "Staging").
-const STAGING_HYPERDRIVE_ID = '';
-
-/** `--mode staging` names every account-wide resource `<production>-staging`; any other mode is production. */
-const named = (mode: string | undefined, name: string) => (mode === 'staging' ? `${name}-staging` : name);
-
 /** PDF parsers stream uploaded PDFs from R2; their models and scratch disks are intentionally ephemeral. */
-const zoteroSdt = defineContainer(({ mode }) => ({
-	name: named(mode, 'newsence-core-zoterosdt'),
+const zoteroSdt = defineContainer(() => ({
+	name: 'newsence-core-zoterosdt',
 	schedulingPolicy: 'durable-object',
 	/** Surfaces the document-worker's stdout/stderr (queue saturation, parser failures) in Workers Logs. */
 	observability: { logs: { enabled: true } },
@@ -18,8 +12,8 @@ const zoteroSdt = defineContainer(({ mode }) => ({
 	},
 }));
 
-export const coreWorker = defineWorker(({ mode }) => ({
-	name: named(mode, 'newsence-core'),
+export const coreWorker = defineWorker(() => ({
+	name: 'newsence-core',
 	compatibilityDate: '2026-10-01',
 	entrypoint,
 	workersDev: false,
@@ -52,14 +46,14 @@ export const coreWorker = defineWorker(({ mode }) => ({
 		triggers.scheduled({ schedule: '*/5 * * * *' }),
 		/** The corpus vectors are a derived index; this Queue keeps them off canonical Resource Workflows. */
 		triggers.queue({
-			name: named(mode, 'resource-search-sync'),
+			name: 'resource-search-sync',
 			maxBatchSize: 10,
 			maxBatchTimeout: 5,
 			maxRetries: 3,
 			/** A Resource that keeps changing mid-sync gets time to settle before its retries run out. */
 			retryDelay: 30,
 			/** Exhausted syncs stay inspectable and replayable instead of being dropped. */
-			deadLetterQueue: named(mode, 'resource-search-sync-dlq'),
+			deadLetterQueue: 'resource-search-sync-dlq',
 		}),
 	],
 	/**
@@ -68,7 +62,7 @@ export const coreWorker = defineWorker(({ mode }) => ({
 	 * domain call sites; local scripts override this label to `development`.
 	 */
 	env: {
-		AI_GATEWAY_ENVIRONMENT: bindings.text(mode === 'staging' ? 'staging' : 'production'),
+		AI_GATEWAY_ENVIRONMENT: bindings.text('production'),
 		/** Enables Twitter ingestion enrichment. */
 		KAITO_API_KEY: bindings.secret(),
 		/** Enables YouTube transcript/channel enrichment. */
@@ -80,7 +74,7 @@ export const coreWorker = defineWorker(({ mode }) => ({
 		AI: bindings.ai({}),
 		/** Hyperdrive — PlanetScale PostgreSQL connection pooling. */
 		HYPERDRIVE: bindings.hyperdrive({
-			id: mode === 'staging' ? STAGING_HYPERDRIVE_ID : '5d7b16cf287e4dcc8b36d43461ccbf5c',
+			id: '5d7b16cf287e4dcc8b36d43461ccbf5c',
 		}),
 		/** Cloudflare Images — hosted resource previews and creator avatars. */
 		IMAGES: bindings.images({}),
@@ -89,12 +83,12 @@ export const coreWorker = defineWorker(({ mode }) => ({
 		 * lifecycle. Core reads uploaded PDFs for local extraction and, only
 		 * with a Web-issued grant after a hard defect, temporary provider upload.
 		 */
-		R2: bindings.r2({ name: named(mode, 'newsence') }),
-		RESOURCE_SEARCH_SYNC_QUEUE: bindings.queue({ name: named(mode, 'resource-search-sync') }),
+		R2: bindings.r2({ name: 'newsence' }),
+		RESOURCE_SEARCH_SYNC_QUEUE: bindings.queue({ name: 'resource-search-sync' }),
 		/** The public corpus as bge-m3 vectors: one per Resource (`<id>:d`) plus its text's chunks (`<id>:<n>`). */
-		CORPUS_VECTORS: bindings.vectorize({ name: named(mode, 'newsence-corpus-vectors-v1') }),
+		CORPUS_VECTORS: bindings.vectorize({ name: 'newsence-corpus-vectors-v1' }),
 		APP: bindings.worker({
-			worker: named(mode, 'newsence-web-tanstack'),
+			worker: 'newsence-web-tanstack',
 			exportName: 'DomainRpc',
 		}),
 	},
@@ -104,16 +98,16 @@ export const coreWorker = defineWorker(({ mode }) => ({
 		YouTubeCaptionFetcher: exports.durableObject({ storage: 'sqlite' }),
 		PageFetcher: exports.durableObject({ storage: 'sqlite' }),
 		ResourceProcessingV2Workflow: exports.workflow({
-			name: named(mode, 'newsence-resource-processing-v2'),
+			name: 'newsence-resource-processing-v2',
 		}),
 		/** One attempt at a derivation: a content translation, or a card or entities the write that needed it left undone. */
 		ResourceDerivationWorkflow: exports.workflow({
-			name: named(mode, 'newsence-resource-derivation'),
+			name: 'newsence-resource-derivation',
 			defaultRetention: { successRetention: '1 day', errorRetention: '7 days' },
 		}),
 		/** Writes every corpus Resource's vectors, a page per step. */
 		CorpusVectorsBackfillWorkflow: exports.workflow({
-			name: named(mode, 'newsence-corpus-vectors-backfill'),
+			name: 'newsence-corpus-vectors-backfill',
 			limits: { steps: 25000 },
 		}),
 	},
