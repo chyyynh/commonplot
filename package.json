@@ -26,7 +26,7 @@
 		"mdast-util-gfm-table": "2.0.1",
 		"mdast-util-math": "3.0.0",
 		"mdast-util-to-hast": "13.2.2",
-		"mdast-util-to-markdown": "2.2.4",
+		"mdast-util-to-markdown": "2.2.5",
 		"mdast-util-to-markdown-cjk-friendly": "1.0.2",
 		"mdast-util-to-markdown-cjk-friendly-gfm-strikethrough": "1.0.2",
 		"mdast-util-to-string": "4.0.0",
@@ -43,13 +43,13 @@
 	"devDependencies": {
 		"@types/hast": "3.0.5",
 		"@types/mdast": "4.0.4",
-		"@types/node": "26.6.6",
+		"@types/node": "26.6.11",
 		"@types/pg": "8.23.1",
-		"cf": "1.0.0-rc.2",
-		"oxfmt": "0.79.0",
-		"oxlint": "1.94.0",
-		"oxlint-tsgolint": "7.0.2007",
+		"cf": "1.0.0-rc.6",
+		"oxfmt": "0.80.0",
+		"oxlint": "1.95.0",
+		"oxlint-tsgolint": "7.0.2009",
 		"typescript": "7.0.2",
-		"wrangler": "4.165.0"
+		"wrangler": "4.169.0"
 	}
 }
