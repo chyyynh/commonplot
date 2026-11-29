@@ -4,7 +4,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { numberBlocks } from '../contracts/block-ids';
-import type { HostedPreview } from '../contracts/image-mapping';
+import { type HostedPreview, PAPER_PAGE_SIZE } from '../contracts/image-mapping';
 import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import type { NormalizedResource } from '../contracts/normalize-resource';
@@ -12,7 +12,7 @@ import { entityKey, ResourceIdentifiersSchema } from '../contracts/resource';
 import { creatorName, type EntityKeyProfile, type ResourceKind, type ResourcePlatform, RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { linkedResourceUrls, resourceLinks } from '../contracts/resource-links';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import { BLOB_LOCK_NAMESPACE, blobKey } from '../contracts/storage-keys';
+import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
 import { lockKeys } from './db';
 import { type Derivation, heldDerivations, requireDerivations } from './derivations';
 import { kindWhere, READABLE_ORIGINAL_SQL } from './kind-sql';
@@ -216,8 +216,8 @@ async function writeCanonicalResource(
 		scraped_date, updated_at
 	`;
 	const preview = await articlePreview(db, resourceId, resource);
-	// A paper's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
-	const keepsImage = resource.kind === 'paper';
+	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
+	const keepsImage = resource.kind === 'paper' || resource.kind === 'document';
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${resource.url},
 		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
@@ -514,7 +514,7 @@ async function claimRow(
 	}
 	const uploadId = target.kind === 'upload' ? target.objectId : target.kind === 'draft' ? target.uploadId : undefined;
 	if (uploadId) {
-		// Core's one read of Web's stored_objects: an account purge, the only way an upload ends, marks its object
+		// Core's one locked read of Web's stored_objects: an account purge, the only way an upload ends, marks its object
 		// `deleting` in the same transaction as it drops the file's Resource, so a ready, locked row still has its owner.
 		const owned = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${uploadId}::uuid AND status = 'ready' FOR UPDATE`);
 		if (!owned.rows.length) throw new NonRetryableError('Uploaded PDF ownership was deleted');
@@ -660,11 +660,21 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	};
 }
 
-/** Where a paper's PDF is: stored by its bytes, or only linked. */
+/**
+ * Where the PDF of a paper or a document is: stored by its bytes (its own, or the upload it is), or only linked,
+ * a document at its own address. `hasPage` says its image is already a first page.
+ */
 export async function loadPaperPageSource(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ pdfHash: string | null; pdfUrl: string | null; hasImage: boolean }>(sql`
-		SELECT pdf_hash AS "pdfHash", kind_metadata->>'pdfUrl' AS "pdfUrl", og_image_url IS NOT NULL AS "hasImage"
-		FROM resources WHERE id = ${resourceId}::uuid AND kind = 'paper'
+	const { rows } = await db.execute<{ pdfHash: string | null; pdfUrl: string | null; hasPage: boolean }>(sql`
+		SELECT
+			COALESCE(resource.pdf_hash, (
+				SELECT stored.content_hash FROM stored_objects stored
+				WHERE stored.id = resource.stored_object_id AND stored.status = 'ready' AND stored.media_type = ${PDF_MIME}
+			)) AS "pdfHash",
+			COALESCE(resource.kind_metadata->>'pdfUrl', CASE WHEN resource.kind = 'document' AND resource.file_type = ${PDF_MIME} THEN resource.url END) AS "pdfUrl",
+			COALESCE(resource.og_image_url IS NOT NULL AND resource.og_image_width = ${PAPER_PAGE_SIZE.width}
+				AND resource.og_image_height = ${PAPER_PAGE_SIZE.height}, false) AS "hasPage"
+		FROM resources resource WHERE resource.id = ${resourceId}::uuid AND resource.kind IN ('paper', 'document')
 	`);
 	return rows[0] ?? null;
 }

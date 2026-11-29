@@ -43,13 +43,14 @@ async function firstPageTop(env: CoreEnv, pdfHash: string | null, pdfUrl: string
 }
 
 /**
- * Hosts a corpus paper's first page as its image, the one a card shows. `replace` renders over the image a paper
- * already has; otherwise such a paper is left alone. Null when there is nothing to do, no PDF, or a publisher refuses it.
+ * Hosts the first page of a paper or a document as its image, the one a card shows, over an image from its site:
+ * that is often just a logo. `replace` renders over a first page it already has; otherwise such a one is left alone.
+ * Null when there is nothing to do, no PDF, or a publisher refuses it.
  */
 export async function stagePaperPage(env: CoreEnv, resourceId: string, { replace }: { replace: boolean }) {
 	const paper = await withCoreDb(env, (db) => loadPaperPageSource(db, resourceId));
 	const pdf = paper?.pdfHash ?? paper?.pdfUrl;
-	if (!paper || !pdf || (paper.hasImage && !replace)) return null;
+	if (!paper || !pdf || (paper.hasPage && !replace)) return null;
 	const image = await hostedPaperPage(env.IMAGES, resourceId, pdf, () => firstPageTop(env, paper.pdfHash, paper.pdfUrl)).catch(
 		(error: unknown) => {
 			if (!(error instanceof NonRetryableError)) throw error;

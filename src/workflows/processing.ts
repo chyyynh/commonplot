@@ -371,9 +371,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				run: () => stageResourceReferences(this.env, step, resourceId),
 			},
 			{
-				// A paper's card shows its first page; one that already has an image keeps it.
+				// The card of a paper or a document shows its first page, whatever image its site gave it.
 				name: 'paper-page',
-				when: persistence.kind === 'paper' && written,
+				when: (persistence.kind === 'paper' || persistence.kind === 'document') && written,
 				run: () =>
 					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
 						await stagePaperPage(this.env, resourceId, { replace: false });

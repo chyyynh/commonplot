@@ -129,7 +129,7 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return cleanStoredArticle(this.env, z.uuid().parse(resourceId));
 	}
 
-	/** Renders a corpus paper's first page over its image, for papers that arrived before this and after a design change. */
+	/** Renders the first page of a paper or a document over its image, for those that arrived before this and after a design change. */
 	renderPaperPage(resourceId: string) {
 		return stagePaperPage(this.env, z.uuid().parse(resourceId), { replace: true });
 	}
