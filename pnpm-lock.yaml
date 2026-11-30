@@ -14,15 +14,15 @@ importers:
       '@cfworker/json-schema':
         specifier: 4.1.6
         version: 4.1.6
-      '@extractus/feed-extractor':
-        specifier: 8.0.4
-        version: 8.0.4
       defuddle:
         specifier: 0.19.13
         version: 0.19.13(patch_hash=4f612e4fc18f9e3cdee6534cdaea1da9349d62d3ad9ee5fde51b6f58dab16601)
       drizzle-orm:
         specifier: 1.0.0-rc.4
         version: 1.0.0-rc.4(@types/pg@8.23.1)(pg@8.23.1)(zod@4.6.7)
+      feedsmith:
+        specifier: 3.1.0
+        version: 3.1.0
       hast-util-from-html:
         specifier: 2.1.0
         version: 2.1.0
@@ -381,9 +381,6 @@ packages:
     engines: {node: '>=18'}
     cpu: [x64]
     os: [win32]
-
-  '@extractus/feed-extractor@8.0.4':
-    resolution: {integrity: sha512-HdeIUuTdU6doYP6tSo5BP6XFQV8QBAlgoogmNXB29GH9xqQMcGbCxWFzGnoVnHeukinKCJo3Gx6D6vbhVIwCIA==}
 
   '@img/colour@1.1.0':
     resolution: {integrity: sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ==}
@@ -1371,6 +1368,10 @@ packages:
     resolution: {integrity: sha512-wR8dO/fx+z8C5exuem1e7BKOWvjsuzvjS/tvA/Xu3Z1zQqJGcXrPzXbcAiaMgp2KjreEROcTkmnnisrcmJ2hYQ==}
     hasBin: true
 
+  feedsmith@3.1.0:
+    resolution: {integrity: sha512-mE1VYFzNF1GOk89uUAqYBw7khYTO1rPsAusIM4uux4Ksz3RH3IuiDKg1jG/C+GQVsW7uqbXK761KQb1q381Iiw==}
+    engines: {node: '>=14'}
+
   form-data-encoder@1.7.2:
     resolution: {integrity: sha512-qfqtYan3rxrnCk1VYaA4H+Ms9xdpPqvLZa6xmMgFvhO32x7/3J/ExcTd6qpxM0vH2GdMI+poehyBZvqfMTto8A==}
 
@@ -2171,10 +2172,6 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@extractus/feed-extractor@8.0.4':
-    dependencies:
-      fast-xml-parser: 5.12.1
-
   '@img/colour@1.1.0': {}
 
   '@img/sharp-darwin-arm64@0.35.5':
@@ -2784,6 +2781,11 @@ snapshots:
       path-expression-matcher: 1.6.2
       strnum: 2.5.1
       xml-naming: 0.3.1
+
+  feedsmith@3.1.0:
+    dependencies:
+      entities: 7.0.1
+      fast-xml-parser: 5.12.1
 
   form-data-encoder@1.7.2: {}
 

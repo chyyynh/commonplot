@@ -64,6 +64,66 @@ export type ResolvedResourceUrl = {
 	identifiers: ResourceIdentifier[];
 };
 
+/** Query parameters that say how a reader came to a page, not which page it is. */
+const TRACKING_PARAMETERS: (RegExp | string)[] = [
+	/^utm_/i,
+	/^x-amz-/i,
+	/^hsa_/i,
+	/^(pk|mtm|piwik)_/i,
+	// Ad and campaign click identifiers
+	'fbclid',
+	'gclid',
+	'dclid',
+	'gbraid',
+	'wbraid',
+	'msclkid',
+	'yclid',
+	'twclid',
+	'ttclid',
+	'igshid',
+	'igsh',
+	'srsltid',
+	's_kwcid',
+	'ef_id',
+	// Email and marketing automation
+	'mc_cid',
+	'mc_eid',
+	'mkt_tok',
+	'_hsenc',
+	'_hsmi',
+	'hsCtaTracking',
+	'vero_id',
+	'oly_anon_id',
+	'oly_enc_id',
+	'wickedid',
+	'ncid',
+	'cmpid',
+	// Analytics linkers and referrer tags
+	'_ga',
+	'_gl',
+	'ref',
+	'ref_src',
+	'ref_url',
+	'referrer',
+	'si',
+	'trk',
+	'trkInfo',
+	'sk',
+	'linkId',
+	// Access credentials and signatures authorize a fetch; they do not identify a document
+	'access_token',
+	'token',
+	'auth',
+	'signature',
+	'sig',
+	'expires',
+];
+
+/** Whether a query parameter only tracks the visit. */
+export function isTrackingParameter(name: string) {
+	return TRACKING_PARAMETERS.some((parameter) => (typeof parameter === 'string' ? parameter === name : parameter.test(name)));
+}
+
 /**
  * Generic identity: RFC 3986 syntax normalization via normalize-url plus removal of query parameters
  * that never change which document a URL denotes (campaign/click ids, analytics linkers, referrer tags,
@@ -74,59 +134,7 @@ const GENERIC_IDENTITY_OPTIONS: Options = {
 	stripHash: true,
 	removeDirectoryIndex: true,
 	removeExplicitPort: true,
-	removeQueryParameters: [
-		/^utm_/i,
-		/^x-amz-/i,
-		/^hsa_/i,
-		/^(pk|mtm|piwik)_/i,
-		// Ad and campaign click identifiers
-		'fbclid',
-		'gclid',
-		'dclid',
-		'gbraid',
-		'wbraid',
-		'msclkid',
-		'yclid',
-		'twclid',
-		'ttclid',
-		'igshid',
-		'igsh',
-		'srsltid',
-		's_kwcid',
-		'ef_id',
-		// Email and marketing automation
-		'mc_cid',
-		'mc_eid',
-		'mkt_tok',
-		'_hsenc',
-		'_hsmi',
-		'hsCtaTracking',
-		'vero_id',
-		'oly_anon_id',
-		'oly_enc_id',
-		'wickedid',
-		'ncid',
-		'cmpid',
-		// Analytics linkers and referrer tags
-		'_ga',
-		'_gl',
-		'ref',
-		'ref_src',
-		'ref_url',
-		'referrer',
-		'si',
-		'trk',
-		'trkInfo',
-		'sk',
-		'linkId',
-		// Access credentials and signatures authorize a fetch; they do not identify a document
-		'access_token',
-		'token',
-		'auth',
-		'signature',
-		'sig',
-		'expires',
-	],
+	removeQueryParameters: TRACKING_PARAMETERS,
 };
 
 /**
