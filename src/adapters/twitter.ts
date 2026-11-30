@@ -1,6 +1,6 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
-import type { Nodes, PhrasingContent, Root, RootContent } from 'mdast';
+import type { Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
 import { parseMarkdown, plainTextTree, resourceBody } from '../contracts/markdown';
@@ -11,124 +11,6 @@ import { fetchOk } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 
 const VideoVariantSchema = z.object({ url: z.string(), content_type: z.string(), bitrate: z.number().nonnegative().optional() });
-
-const TwitterArticleInlineStyleSchema = z.object({
-	offset: z.int().nonnegative(),
-	length: z.int().nonnegative(),
-	style: z.string(),
-});
-
-const DRAFT_TEXT_BLOCKS = ['unstyled', 'header-one', 'header-two', 'header-three', 'unordered-list-item', 'ordered-list-item'] as const;
-
-type TwitterArticleContent = {
-	type: (typeof DRAFT_TEXT_BLOCKS)[number] | 'image' | 'gif' | 'markdown' | 'divider';
-	text?: string | null;
-	url?: string | null;
-	previewUrl?: string | null;
-	inlineStyleRanges?: z.infer<typeof TwitterArticleInlineStyleSchema>[] | null;
-};
-
-const ARTICLE_INLINE_STYLES = {
-	bold: 'strong',
-	italic: 'emphasis',
-	strikethrough: 'delete',
-	code: 'inlineCode',
-	monospace: 'inlineCode',
-} as const;
-
-function styledArticleText(block: TwitterArticleContent): PhrasingContent[] {
-	const text = block.text ?? '';
-	const ranges = (block.inlineStyleRanges ?? []).flatMap(({ offset, length, style }) => {
-		const type = ARTICLE_INLINE_STYLES[style.trim().toLowerCase() as keyof typeof ARTICLE_INLINE_STYLES];
-		return type && length > 0 && offset + length <= text.length ? [{ start: offset, end: offset + length, type }] : [];
-	});
-	const boundaries = [...new Set([0, text.length, ...ranges.flatMap(({ start, end }) => [start, end])])].sort((a, b) => a - b);
-	const children: PhrasingContent[] = [];
-	for (let index = 1; index < boundaries.length; index++) {
-		const start = boundaries[index - 1]!;
-		const end = boundaries[index]!;
-		const styles = new Set(ranges.filter((range) => range.start <= start && range.end >= end).map(({ type }) => type));
-		let target = children;
-		// Reuse adjacent containers so overlapping provider ranges remain valid Markdown nesting.
-		for (const type of ['strong', 'emphasis', 'delete'] as const) {
-			if (!styles.has(type)) continue;
-			const previous = target.at(-1);
-			if (previous?.type === type && 'children' in previous) target = previous.children;
-			else {
-				const children: PhrasingContent[] = [];
-				target.push({ type, children });
-				target = children;
-			}
-		}
-		const type = styles.has('inlineCode') ? 'inlineCode' : 'text';
-		const value = text.slice(start, end);
-		const previous = target.at(-1);
-		if (previous?.type === type) previous.value += value;
-		else target.push({ type, value });
-	}
-	return children;
-}
-
-function twitterArticleBlock(block: TwitterArticleContent): RootContent[] {
-	if (block.type === 'markdown') return block.text?.trim() ? parseMarkdown(block.text).children : [];
-	const children = styledArticleText(block);
-	switch (block.type) {
-		case 'header-one':
-		case 'header-two':
-		case 'header-three':
-			return block.text?.trim()
-				? [{ type: 'heading', depth: block.type === 'header-one' ? 1 : block.type === 'header-two' ? 2 : 3, children }]
-				: [];
-		case 'unordered-list-item':
-		case 'ordered-list-item':
-			return block.text?.trim()
-				? [
-						{
-							type: 'list',
-							ordered: block.type === 'ordered-list-item',
-							children: [{ type: 'listItem', children: [{ type: 'paragraph', children }] }],
-						},
-					]
-				: [];
-		case 'image':
-			return block.url ? [{ type: 'paragraph', children: [{ type: 'image', url: block.url, alt: '' }] }] : [];
-		case 'gif':
-			return [
-				...(block.previewUrl
-					? [{ type: 'paragraph' as const, children: [{ type: 'image' as const, url: block.previewUrl, alt: 'GIF' }] }]
-					: []),
-				...(block.url
-					? [
-							{
-								type: 'paragraph' as const,
-								children: [{ type: 'link' as const, url: block.url, children: [{ type: 'text' as const, value: 'GIF' }] }],
-							},
-						]
-					: []),
-			];
-		case 'divider':
-			return [{ type: 'thematicBreak' }];
-		case 'unstyled':
-			return block.text?.trim() ? [{ type: 'paragraph', children }] : [];
-	}
-	return [];
-}
-
-/** The Article's blocks as one tree; consecutive items of one list type are one list. */
-function twitterArticleTree(blocks: TwitterArticleContent[]): Root {
-	const tree: Root = { type: 'root', children: [] };
-	let previous: TwitterArticleContent | undefined;
-	for (const block of blocks) {
-		const nodes = twitterArticleBlock(block);
-		if (!nodes.length) continue;
-		const list = tree.children.at(-1);
-		const [item] = nodes;
-		if (previous?.type === block.type && list?.type === 'list' && item?.type === 'list') list.children.push(...item.children);
-		else tree.children.push(...nodes);
-		previous = block;
-	}
-	return tree;
-}
 
 const FxMediaSchema = z.object({
 	type: z.enum(['photo', 'video', 'gif']),
@@ -154,6 +36,9 @@ const FxArticleMediaInfoSchema = z.object({
 	variants: z.array(z.object({ url: z.string() })).optional(),
 });
 
+/** A stretch of a block's text, in UTF-16 units as JavaScript counts them. */
+const DraftRangeSchema = z.object({ offset: z.int().nonnegative(), length: z.int().nonnegative() });
+
 /** X Articles arrive as Draft.js raw content: text blocks plus atomic blocks pointing into entityMap. */
 const FxArticleSchema = z.object({
 	title: z.string(),
@@ -164,8 +49,8 @@ const FxArticleSchema = z.object({
 			z.object({
 				type: z.string(),
 				text: z.string(),
-				inlineStyleRanges: z.array(TwitterArticleInlineStyleSchema).optional(),
-				entityRanges: z.array(z.object({ key: z.int() })).optional(),
+				inlineStyleRanges: z.array(DraftRangeSchema.extend({ style: z.string() })).optional(),
+				entityRanges: z.array(DraftRangeSchema.extend({ key: z.int() })).optional(),
 			}),
 		),
 		entityMap: z.array(z.object({ key: z.string(), value: z.object({ type: z.string(), data: z.record(z.string(), z.unknown()) }) })),
@@ -204,31 +89,156 @@ async function fetchFxTweet(tweetId: string): Promise<FxTweet> {
 	return tweet;
 }
 
-/** An Article's Draft.js blocks as the blocks this file writes: atomic ones resolved through the entity and media maps. */
-function articleBlocks(article: NonNullable<FxTweet['article']>): TwitterArticleContent[] {
-	const entities = new Map(article.content.entityMap.map(({ key, value }) => [key, value]));
-	const media = new Map((article.media_entities ?? []).map(({ media_id, media_info }) => [media_id, media_info]));
-	return article.content.blocks.flatMap((block): TwitterArticleContent[] => {
-		if (block.type !== 'atomic') {
-			// Other text blocks (quotes, code) keep their words as paragraphs.
-			const type = DRAFT_TEXT_BLOCKS.find((type) => type === block.type) ?? 'unstyled';
-			return [{ type, text: block.text, inlineStyleRanges: block.inlineStyleRanges ?? null }];
-		}
-		const entity = entities.get(String(block.entityRanges?.[0]?.key));
-		if (entity?.type === 'DIVIDER') return [{ type: 'divider' }];
-		if (entity?.type === 'MARKDOWN') {
-			const markdown = z.object({ markdown: z.string() }).safeParse(entity.data).data?.markdown;
-			return markdown ? [{ type: 'markdown', text: markdown }] : [];
-		}
-		if (entity?.type !== 'MEDIA') return [];
-		const mediaId = z.object({ mediaItems: z.array(z.object({ mediaId: z.string() })) }).safeParse(entity.data).data
-			?.mediaItems[0]?.mediaId;
-		const info = mediaId ? media.get(mediaId) : undefined;
-		if (info?.__typename === 'ApiImage' && info.original_img_url) return [{ type: 'image', url: info.original_img_url }];
-		const preview = info?.preview_image?.original_img_url;
-		if (info?.__typename === 'ApiGif') return [{ type: 'gif', previewUrl: preview ?? null, url: info.variants?.[0]?.url ?? null }];
-		return preview ? [{ type: 'image', url: preview }] : [];
+type FxArticle = NonNullable<FxTweet['article']>;
+type DraftBlock = FxArticle['content']['blocks'][number];
+type DraftEntities = Map<string, FxArticle['content']['entityMap'][number]['value']>;
+
+const INLINE_STYLES = {
+	bold: 'strong',
+	italic: 'emphasis',
+	strikethrough: 'delete',
+	code: 'inlineCode',
+	monospace: 'inlineCode',
+} as const;
+
+/** The block's text from `from` to `to`, with its inline styles. */
+function styledText(block: DraftBlock, from: number, to: number): PhrasingContent[] {
+	const ranges = (block.inlineStyleRanges ?? []).flatMap(({ offset, length, style }) => {
+		const type = INLINE_STYLES[style.trim().toLowerCase() as keyof typeof INLINE_STYLES];
+		const start = Math.max(offset, from);
+		const end = Math.min(offset + length, to);
+		return type && start < end && offset + length <= block.text.length ? [{ start, end, type }] : [];
 	});
+	const boundaries = [...new Set([from, to, ...ranges.flatMap(({ start, end }) => [start, end])])].sort((a, b) => a - b);
+	const children: PhrasingContent[] = [];
+	for (let index = 1; index < boundaries.length; index++) {
+		const start = boundaries[index - 1]!;
+		const end = boundaries[index]!;
+		const styles = new Set(ranges.filter((range) => range.start <= start && range.end >= end).map(({ type }) => type));
+		let target = children;
+		// Reuse adjacent containers so overlapping ranges remain valid Markdown nesting.
+		for (const type of ['strong', 'emphasis', 'delete'] as const) {
+			if (!styles.has(type)) continue;
+			const previous = target.at(-1);
+			if (previous?.type === type && 'children' in previous) target = previous.children;
+			else {
+				const children: PhrasingContent[] = [];
+				target.push({ type, children });
+				target = children;
+			}
+		}
+		const type = styles.has('inlineCode') ? 'inlineCode' : 'text';
+		const value = block.text.slice(start, end);
+		const previous = target.at(-1);
+		if (previous?.type === type) previous.value += value;
+		else target.push({ type, value });
+	}
+	return children;
+}
+
+/** The block's text with its styles and its links, which are entities over stretches of it. */
+function blockText(block: DraftBlock, entities: DraftEntities): PhrasingContent[] {
+	const links = (block.entityRanges ?? [])
+		.flatMap(({ key, offset, length }) => {
+			const entity = entities.get(String(key));
+			const url = entity?.type === 'LINK' ? ResourceUrlSchema.safeParse(entity.data.url).data : undefined;
+			return url && length > 0 && offset + length <= block.text.length ? [{ start: offset, end: offset + length, url }] : [];
+		})
+		.sort((a, b) => a.start - b.start);
+	const children: PhrasingContent[] = [];
+	let at = 0;
+	for (const link of links) {
+		if (link.start < at) continue;
+		children.push(...styledText(block, at, link.start), { type: 'link', url: link.url, children: styledText(block, link.start, link.end) });
+		at = link.end;
+	}
+	return [...children, ...styledText(block, at, block.text.length)];
+}
+
+const paragraphOf = (...children: PhrasingContent[]): Paragraph => ({ type: 'paragraph', children });
+
+/** What an atomic block stands for: a divider, Markdown the author pasted, a picture, or another post. */
+function atomicBlock(block: DraftBlock, entities: DraftEntities, article: FxArticle): RootContent[] {
+	const entity = entities.get(String(block.entityRanges?.[0]?.key));
+	if (entity?.type === 'DIVIDER') return [{ type: 'thematicBreak' }];
+	if (entity?.type === 'MARKDOWN') return typeof entity.data.markdown === 'string' ? parseMarkdown(entity.data.markdown).children : [];
+	if (entity?.type === 'TWEET') {
+		// An embedded post is its own Resource: its link makes it one this Article cites.
+		const id = z.string().regex(/^\d+$/).safeParse(entity.data.tweetId).data;
+		const url = id && `https://x.com/i/status/${id}`;
+		return url ? [paragraphOf({ type: 'link', url, children: [{ type: 'text', value: url }] })] : [];
+	}
+	if (entity?.type !== 'MEDIA') return [];
+	const { mediaItems, caption } = z
+		.object({ mediaItems: z.array(z.object({ mediaId: z.string() })), caption: z.string().nullish() })
+		.catch({ mediaItems: [] })
+		.parse(entity.data);
+	const info = article.media_entities?.find(({ media_id }) => media_id === mediaItems[0]?.mediaId)?.media_info;
+	const preview = info?.preview_image?.original_img_url;
+	const gif = info?.__typename === 'ApiGif';
+	const picture = (info?.__typename === 'ApiImage' && info.original_img_url) || preview;
+	const media: Paragraph[] = [
+		...(picture ? [paragraphOf({ type: 'image', url: picture, alt: gif ? 'GIF' : '' })] : []),
+		// A GIF is a video file; its still stands in the body and the file is linked.
+		...(gif && info.variants?.[0]
+			? [paragraphOf({ type: 'link', url: info.variants[0].url, children: [{ type: 'text', value: 'GIF' }] })]
+			: []),
+	];
+	if (!media.length || !caption?.trim()) return media;
+	return [
+		{
+			type: 'container',
+			kind: 'figure',
+			children: [...media, { type: 'caption', children: [paragraphOf({ type: 'text', value: caption.trim() })] }],
+		},
+	];
+}
+
+function articleBlock(block: DraftBlock, entities: DraftEntities, article: FxArticle): RootContent[] {
+	if (block.type === 'atomic') return atomicBlock(block, entities, article);
+	if (!block.text.trim()) return [];
+	const children = blockText(block, entities);
+	switch (block.type) {
+		case 'header-one':
+			return [{ type: 'heading', depth: 1, children }];
+		case 'header-two':
+			return [{ type: 'heading', depth: 2, children }];
+		case 'header-three':
+			return [{ type: 'heading', depth: 3, children }];
+		case 'unordered-list-item':
+		case 'ordered-list-item':
+			return [
+				{
+					type: 'list',
+					ordered: block.type === 'ordered-list-item',
+					children: [{ type: 'listItem', children: [paragraphOf(...children)] }],
+				},
+			];
+		case 'blockquote':
+			return [{ type: 'blockquote', children: [paragraphOf(...children)] }];
+		default:
+			// Any other text block keeps its words as a paragraph.
+			return [paragraphOf(...children)];
+	}
+}
+
+/** The Article's body; consecutive items of one list type are one list, and consecutive quoted blocks one quote. */
+function articleTree(article: FxArticle): Root {
+	const entities: DraftEntities = new Map(article.content.entityMap.map(({ key, value }) => [key, value]));
+	const tree: Root = { type: 'root', children: [] };
+	let previous: string | undefined;
+	for (const block of article.content.blocks) {
+		const nodes = articleBlock(block, entities, article);
+		if (!nodes.length) continue;
+		const last = tree.children.at(-1);
+		const [node] = nodes;
+		const continues = previous === block.type && block.type !== 'atomic';
+		if (continues && last?.type === 'list' && node?.type === 'list') last.children.push(...node.children);
+		else if (continues && last?.type === 'blockquote' && node?.type === 'blockquote') last.children.push(...node.children);
+		else tree.children.push(...nodes);
+		previous = block.type;
+	}
+	return tree;
 }
 
 function twitterCreator(tweet: FxTweet) {
@@ -335,7 +345,7 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 
 	if (tweet.article) {
 		const title = tweet.article.title.trim();
-		const tree = twitterArticleTree(articleBlocks(tweet.article));
+		const tree = articleTree(tweet.article);
 		expandKnownTweetUrlsIn(tree, expansions);
 		if (!title || !tree.children.length)
 			throw new NonRetryableError(`Twitter longform ${tweetId} requires both title and renderable content`);
