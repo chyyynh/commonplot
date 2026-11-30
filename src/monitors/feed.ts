@@ -16,8 +16,8 @@ const RSS_FETCH_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Ap
 /** What a feed last answered with, sent back so an unchanged feed answers 304. */
 const FeedStateSchema = z.object({ etag: z.string().optional(), lastModified: z.string().optional() });
 type FeedState = z.infer<typeof FeedStateSchema>;
-/** One entry of any feed format, in the four things a monitor reads of it. */
-type FeedEntry = Readonly<{ id?: string; link?: string; description?: string; published?: string }>;
+/** One entry of any feed format, in the four things a monitor reads of it; what it says of itself is still HTML. */
+type FeedEntry = Readonly<{ id?: string; link?: string; html?: string; published?: string }>;
 type ParsedFeed = ReturnType<typeof parseFeed>;
 
 /**
@@ -39,11 +39,11 @@ function entryDate(value: unknown): string | undefined {
 	return date && !Number.isNaN(date.getTime()) ? date.toISOString() : undefined;
 }
 
-/** The first of these an entry has, as text: a feed says what an entry holds under several names, mostly as HTML. */
-function entryDescription(...candidates: (string | undefined)[]): string {
-	const html = candidates.find((value) => value?.trim());
-	if (!html) return '';
-	// innerText-style extraction separates blocks and skips scripts.
+/** The first of these an entry has: a feed says what an entry holds under several names. */
+const firstHtml = (...candidates: (string | undefined)[]) => candidates.find((value) => value?.trim());
+
+/** An entry's own words as a summary's text, by innerText-style extraction, which separates blocks and skips scripts. */
+function entryDescription(html: string): string {
 	const text = cleanText(toText(fromHtml(html, { fragment: true })));
 	if (text.length <= FEED_SUMMARY_MAX_CHARS) return text;
 	const cut = text.slice(0, FEED_SUMMARY_MAX_CHARS);
@@ -56,37 +56,39 @@ function entryDescription(...candidates: (string | undefined)[]): string {
  * an RSS item's link is its `guid` when that says it is one, an Atom entry's is its alternate link, and so on.
  */
 function feedEntries({ format, feed }: ParsedFeed, feedUrl: string): FeedEntry[] {
+	// Its latest only, taken before anything is made of them.
+	const latest = <Item>(items: Item[] | undefined) => (items ?? []).slice(0, MAX_FEED_ITEMS);
 	switch (format) {
 		case 'rss':
-			return (feed.items ?? []).map((item) => ({
+			return latest(feed.items).map((item) => ({
 				id: item.guid?.value,
 				link: entryLink((item.guid?.isPermaLink && item.guid.value) || item.link || item.guid?.value, feedUrl),
-				description: entryDescription(item.description, item.content?.encoded),
+				html: firstHtml(item.description, item.content?.encoded),
 				published: entryDate(item.pubDate),
 			}));
 		case 'atom':
-			return (feed.entries ?? []).map((entry) => {
+			return latest(feed.entries).map((entry) => {
 				// RFC 4287: a link without rel, or with rel="alternate", is the entry's own page.
 				const links = entry.links ?? [];
 				const own = links.find(({ rel }) => !rel || rel.toLowerCase() === 'alternate') ?? links[0];
 				return {
 					id: entry.id,
 					link: entryLink(own?.href ?? entry.id, feedUrl),
-					description: entryDescription(entry.summary?.value, entry.content?.value),
+					html: firstHtml(entry.summary?.value, entry.content?.value),
 					published: entryDate(entry.published ?? entry.updated),
 				};
 			});
 		case 'json':
-			return (feed.items ?? []).map((item) => ({
+			return latest(feed.items).map((item) => ({
 				id: item.id,
 				link: entryLink(item.url ?? item.id, feedUrl),
-				description: entryDescription(item.summary, item.content_text, item.content_html),
+				html: firstHtml(item.summary, item.content_text, item.content_html),
 				published: entryDate(item.date_published),
 			}));
 		case 'rdf':
-			return (feed.items ?? []).map((item) => ({
+			return latest(feed.items).map((item) => ({
 				link: entryLink(item.link, feedUrl),
-				description: entryDescription(item.description, item.content?.encoded),
+				html: firstHtml(item.description, item.content?.encoded),
 				published: entryDate(item.dc?.dates?.[0]),
 			}));
 	}
@@ -110,12 +112,15 @@ async function readFeed(url: string, state: FeedState): Promise<{ entries: FeedE
 	if (!response) return null;
 	const content = await readBoundedResponseText(response, MAX_FEED_BYTES, 'Feed');
 	return {
-		entries: feedEntries(parseFeed(content), response.url).slice(0, MAX_FEED_ITEMS),
+		entries: feedEntries(parseFeed(content), response.url),
 		state: { etag: response.headers.get('etag') ?? undefined, lastModified: response.headers.get('last-modified') ?? undefined },
 	};
 }
 
-/** An entry's draft, by the platform identity in its id when it has one; a feed description only fills in for a generic page. */
+/**
+ * An entry's draft, by the platform identity in its id when it has one. A feed's description only fills in for a
+ * generic page, so only such a page's is read: a platform's own data says more of a video or a paper.
+ */
 function feedEntryDraft(entry: FeedEntry): SourceResourceDraft | null {
 	const id = resolveResourceUrl(entry.id);
 	const url = id?.resourcePlatform ? id : resolveResourceUrl(entry.link);
@@ -123,7 +128,7 @@ function feedEntryDraft(entry: FeedEntry): SourceResourceDraft | null {
 	return {
 		url: url.url,
 		sourceHints: {
-			summary: (!url.resourcePlatform && entry.description) || undefined,
+			summary: (!url.resourcePlatform && entry.html && entryDescription(entry.html)) || undefined,
 			publishedDate: entry.published || undefined,
 		},
 	};
