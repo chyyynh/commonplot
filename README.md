@@ -27,7 +27,7 @@ Claude and ChatGPT.
 | Web page | Fetch, follow redirects, extract the article as its document tree; a PDF response goes to the PDF parser |
 | PDF (link or upload) | Zotero document worker (a Cloudflare Container) for text, figures and bibliography; first-page identifiers resolved through OpenAlex or Crossref |
 | Paper | DOI, arXiv or OpenAlex identity → OpenAlex metadata and open-access full text; references searched on Crossref |
-| X / Twitter | twitterapi.io: post or article, media, and the link it shares |
+| X / Twitter | FxTwitter: post or article, media, and the link it shares |
 | YouTube | Video metadata, transcript and chapters |
 | Hacker News | Story and ranked comments; the linked article becomes its own Resource |
 | LessWrong | GraphQL post as Markdown |
@@ -143,7 +143,6 @@ Run locally with `pnpm dev`, then `curl "localhost:8787/__scheduled?cron=*/5+*+*
 
 | Secret | Used for |
 | --- | --- |
-| `KAITO_API_KEY` | X / Twitter (twitterapi.io) |
 | `YOUTUBE_API_KEY` | YouTube metadata and channel monitors |
 | `OPENALEX_API_KEY` | Paper metadata and open-access full text |
 | `FASTINO_API_KEY` | Entity extraction |

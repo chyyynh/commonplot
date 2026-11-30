@@ -25,7 +25,7 @@ Resource：抓取並解析內容，認出它是什麼（論文的 DOI、影片�
 | 網頁 | 抓取、跟隨轉址，把正文轉成文件樹；回應是 PDF 就交給 PDF parser |
 | PDF（連結或上傳） | Zotero document worker（Cloudflare Container）取出正文、圖和參考文獻；第一頁的識別碼透過 OpenAlex 或 Crossref 確認 |
 | 論文 | DOI、arXiv 或 OpenAlex 識別碼 → OpenAlex 書目與開放取用全文；參考文獻到 Crossref 查 |
-| X / Twitter | twitterapi.io：貼文或長文、媒體，以及它分享的連結 |
+| X / Twitter | FxTwitter：貼文或長文、媒體，以及它分享的連結 |
 | YouTube | 影片資料、字幕與章節 |
 | Hacker News | 主文與排序後的留言；連到的文章另成一個 Resource |
 | LessWrong | 用 GraphQL 取得文章 Markdown |
@@ -136,7 +136,6 @@ Workflow、寫入和後續工作都不用改。
 
 | Secret | 用途 |
 | --- | --- |
-| `KAITO_API_KEY` | X / Twitter（twitterapi.io） |
 | `YOUTUBE_API_KEY` | YouTube 資料與頻道 monitor |
 | `OPENALEX_API_KEY` | 論文書目與開放取用全文 |
 | `FASTINO_API_KEY` | entity 擷取 |

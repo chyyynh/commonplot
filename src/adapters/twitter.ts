@@ -12,51 +12,27 @@ import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 
 const VideoVariantSchema = z.object({ url: z.string(), content_type: z.string(), bitrate: z.number().nonnegative().optional() });
 
-const TwitterAuthorSchema = z.object({
-	id: z.string().regex(/^\d+$/).optional(),
-	userName: z.string(),
-	name: z.string(),
-	profilePicture: z.string().optional(),
-	isBlueVerified: z.boolean().optional(),
-});
+type VideoVariant = z.infer<typeof VideoVariantSchema>;
 
-const TwitterUrlEntitySchema = z.object({
-	expanded_url: z.string().optional(),
-	url: z.string().optional(),
-});
-
-const TwitterMediaEntitySchema = z.object({
-	media_url_https: z.string(),
-	type: z.string(),
-	video_info: z
-		.object({
-			variants: z.array(VideoVariantSchema),
-		})
-		.optional(),
-	sizes: z
-		.object({
-			large: z.object({ w: z.number(), h: z.number() }).optional(),
-		})
-		.optional(),
-});
-
-const TweetSchema = z.object({
-	id: z.string().regex(/^\d+$/),
-	url: z.string().min(1),
-	createdAt: z.string().min(1),
-	author: TwitterAuthorSchema.optional(),
-	text: z.string(),
-	extendedEntities: z.object({ media: z.array(TwitterMediaEntitySchema).optional() }).optional(),
-	entities: z.object({ urls: z.array(TwitterUrlEntitySchema).optional() }).optional(),
-	lang: z.string().max(35).optional(),
-	get quoted_tweet(): z.ZodCatch<z.ZodOptional<z.ZodNullable<typeof TweetSchema>>> {
-		return TweetSchema.nullish().catch(null);
-	},
-});
-
-type Tweet = z.infer<typeof TweetSchema>;
-
-const TwitterTweetsResponseSchema = z.object({ tweets: z.array(TweetSchema) });
+/** A post as the rest of this file reads it, whatever FxTwitter calls its fields. */
+type Tweet = {
+	id: string;
+	url: string;
+	createdAt: string;
+	author?: { id?: string; userName: string; name: string; profilePicture?: string; isBlueVerified?: boolean };
+	text: string;
+	extendedEntities?: {
+		media?: {
+			media_url_https: string;
+			type: string;
+			video_info?: { variants: VideoVariant[] };
+			sizes?: { large?: { w: number; h: number } };
+		}[];
+	};
+	entities?: { urls?: { expanded_url?: string; url?: string }[] };
+	lang?: string;
+	quoted_tweet?: Tweet | null;
+};
 
 const TwitterArticleInlineStyleSchema = z.object({
 	offset: z.int().nonnegative(),
@@ -66,37 +42,21 @@ const TwitterArticleInlineStyleSchema = z.object({
 
 const DRAFT_TEXT_BLOCKS = ['unstyled', 'header-one', 'header-two', 'header-three', 'unordered-list-item', 'ordered-list-item'] as const;
 
-const TwitterArticleContentSchema = z.object({
-	type: z.enum([...DRAFT_TEXT_BLOCKS, 'image', 'gif', 'markdown', 'divider']),
-	text: z.string().nullish(),
-	url: z.string().nullish(),
-	previewUrl: z.string().nullish(),
-	inlineStyleRanges: z.array(TwitterArticleInlineStyleSchema).nullish(),
-});
+type TwitterArticleContent = {
+	type: (typeof DRAFT_TEXT_BLOCKS)[number] | 'image' | 'gif' | 'markdown' | 'divider';
+	text?: string | null;
+	url?: string | null;
+	previewUrl?: string | null;
+	inlineStyleRanges?: z.infer<typeof TwitterArticleInlineStyleSchema>[] | null;
+};
 
-const TwitterArticleSchema = z.object({
-	title: z.string().nullish(),
-	cover_media_img_url: z.string().nullish(),
-	contents: z.array(TwitterArticleContentSchema).nullish(),
-	author: z
-		.object({
-			userName: z.string().nullish(),
-			name: z.string().nullish(),
-			isBlueVerified: z.boolean().nullish(),
-			profilePicture: z.string().nullish(),
-		})
-		.nullish(),
-	createdAt: z.string().nullish(),
-});
-
-const TwitterArticleResponseSchema = z.object({
-	article: TwitterArticleSchema.nullish(),
-	status: z.enum(['success', 'failed']),
-	message: z.string().optional(),
-});
-
-type TwitterArticle = z.infer<typeof TwitterArticleSchema>;
-type TwitterArticleContent = NonNullable<TwitterArticle['contents']>[number];
+/** An X Article as blocks. FxTwitter attaches one only to the post that publishes it, so its author is the post's. */
+type TwitterArticle = {
+	title: string;
+	cover_media_img_url: string | null;
+	contents: TwitterArticleContent[];
+	createdAt: string | null;
+};
 
 const ARTICLE_INLINE_STYLES = {
 	bold: 'strong',
@@ -263,21 +223,16 @@ const FxTweetSchema = z.object({
 
 type FxTweet = z.infer<typeof FxTweetSchema>;
 
-async function fetchFxTweet(tweetId: string): Promise<FxTweet | null> {
-	try {
-		// FxTwitter rejects requests without an identifying User-Agent (HTTP 401).
-		const response = await fetchOk(`https://api.fxtwitter.com/i/status/${tweetId}`, {
-			label: 'FxTwitter',
-			timeoutMs: 10_000,
-			headers: { 'user-agent': crawlerUserAgent() },
-		});
-		const { tweet } = z.object({ tweet: FxTweetSchema }).parse(await response.json());
-		if (tweet.id !== tweetId) throw new Error(`returned tweet ${tweet.id}`);
-		return tweet;
-	} catch (error) {
-		console.warn({ tag: 'TWITTER', msg: 'FxTwitter request failed, falling back', tweetId, error: String(error) });
-		return null;
-	}
+async function fetchFxTweet(tweetId: string): Promise<FxTweet> {
+	// FxTwitter rejects requests without an identifying User-Agent (HTTP 401).
+	const response = await fetchOk(`https://api.fxtwitter.com/i/status/${tweetId}`, {
+		label: `FxTwitter post ${tweetId}`,
+		timeoutMs: 10_000,
+		headers: { 'user-agent': crawlerUserAgent() },
+	});
+	const { tweet } = z.object({ tweet: FxTweetSchema }).parse(await response.json());
+	if (tweet.id !== tweetId) throw new Error(`FxTwitter returned post ${tweet.id} for ${tweetId}`);
+	return tweet;
 }
 
 function tweetFromFx(fx: FxTweet): Tweet {
@@ -293,7 +248,7 @@ function tweetFromFx(fx: FxTweet): Tweet {
 			...(fx.author.verification ? { isBlueVerified: fx.author.verification.verified } : {}),
 		},
 		text: fx.raw_text.text,
-		// Media t.co tokens stay unmapped, as with twitterapi.io, so expansion drops them.
+		// Media t.co tokens stay unmapped, so expansion drops them.
 		entities: {
 			urls: fx.raw_text.facets.flatMap(({ type, original, replacement }) =>
 				type === 'url' && original && replacement ? [{ url: original, expanded_url: replacement }] : [],
@@ -313,7 +268,6 @@ function tweetFromFx(fx: FxTweet): Tweet {
 	};
 }
 
-/** fx only attaches an Article to the tweet that publishes it, so its author is the tweet's. */
 function articleFromFx(article: NonNullable<FxTweet['article']>): TwitterArticle {
 	const entities = new Map(article.content.entityMap.map(({ key, value }) => [key, value]));
 	const media = new Map((article.media_entities ?? []).map(({ media_id, media_info }) => [media_id, media_info]));
@@ -442,57 +396,15 @@ function tweetIdOf(url: string): string | undefined {
 	return resolveResourceUrl(url)?.identifiers.find(({ scheme }) => scheme === 'twitter')?.value;
 }
 
-const TwitterApiStatusSchema = z.object({ status: z.string().optional(), message: z.string().optional(), msg: z.string().optional() });
-
-/**
- * A twitterapi.io JSON response parsed by `schema`; a client error other than a timeout or rate limit is permanent, and
- * a response reporting status `error` throws.
- */
-async function fetchTwitterApi<Schema extends z.ZodType>(path: string, apiKey: string, label: string, schema: Schema) {
-	const response = await fetchOk(`https://api.twitterapi.io/twitter/${path}`, {
-		label,
-		timeoutMs: 20_000,
-		permanent: (status) => status >= 400 && status < 500 && status !== 408 && status !== 429,
-		headers: { 'x-api-key': apiKey },
-	});
-	const payload: unknown = await response.json();
-	const { status, message, msg } = TwitterApiStatusSchema.parse(payload);
-	if (status?.toLowerCase() === 'error') throw new Error(`${label} failed: ${(message ?? msg)?.trim() || 'unknown provider error'}`);
-	return schema.parse(payload) as z.output<Schema>;
-}
-
-async function fetchTwitterApiArticle(tweetId: string, apiKey: string): Promise<TwitterArticle> {
-	console.info({ tag: 'TWITTER', msg: 'Fetching longform for tweet', tweetId });
-	const payload = await fetchTwitterApi(`article?tweet_id=${tweetId}`, apiKey, 'Twitter longform request', TwitterArticleResponseSchema);
-	if (payload.status !== 'success') {
-		throw new Error(`Twitter article ${tweetId} failed: ${payload.message?.trim() || 'unknown provider error'}`);
-	}
-	if (!payload.article) throw new Error(`Twitter article ${tweetId} omitted article content`);
-	return payload.article;
-}
-
-/** The tweet's own Article, or null when it only shares someone else's: that keeps the tweet a post. */
-async function scrapeTwitterLongform(tweet: Tweet, loadArticle: () => Promise<TwitterArticle | null>) {
+/** The post's own Article as a blog. */
+function scrapeTwitterLongform(tweet: Tweet, longform: TwitterArticle) {
 	const tweetId = tweet.id;
-	const longform = await loadArticle();
-	if (!longform) return null;
-	const tweetAuthor = requiredTweetAuthor(tweet);
-	const articleHandle = longform.author?.userName?.trim().toLowerCase();
-	if (articleHandle && articleHandle !== tweetAuthor.userName.trim().toLowerCase()) return null;
+	const author = requiredTweetAuthor(tweet);
 	const title = longform.title?.trim();
 	const tree = twitterArticleTree(longform);
 	expandKnownTweetUrlsIn(tree, tweet);
 	if (!title || !tree.children.length)
 		throw new NonRetryableError(`Twitter longform ${tweetId} requires both title and renderable content`);
-	const author = {
-		...tweetAuthor,
-		...(longform.author?.name?.trim() ? { name: longform.author.name.trim() } : {}),
-		...(longform.author?.userName?.trim() ? { userName: longform.author.userName.trim() } : {}),
-		...(longform.author?.profilePicture ? { profilePicture: longform.author.profilePicture } : {}),
-		...(longform.author?.isBlueVerified === null || longform.author?.isBlueVerified === undefined
-			? {}
-			: { isBlueVerified: longform.author.isBlueVerified }),
-	};
 	const publishedDate = longform.createdAt?.trim() || tweet.createdAt;
 	if (Number.isNaN(new Date(publishedDate).getTime()))
 		throw new NonRetryableError(`Twitter longform ${tweetId} requires a valid published date`);
@@ -511,14 +423,10 @@ async function scrapeTwitterLongform(tweet: Tweet, loadArticle: () => Promise<Tw
 	};
 }
 
-async function resolveTweetContent(tweet: Tweet, loadArticle: () => Promise<TwitterArticle | null>) {
+function resolveTweetContent(tweet: Tweet, article: TwitterArticle | null) {
 	const expandedUrls = (tweet.entities?.urls ?? []).flatMap((url) => {
 		const expandedUrl = url.expanded_url?.trim();
 		return expandedUrl ? [expandedUrl] : [];
-	});
-	const longformUrl = [tweet.url, ...expandedUrls].find((url) => {
-		const parsed = URL.parse(url);
-		return parsed && isXHost(parsed.hostname) && parsed.pathname.startsWith('/i/article/');
 	});
 	const linkedContentUrl = expandedUrls.find((url) => {
 		const hostname = URL.parse(url)?.hostname;
@@ -531,11 +439,8 @@ async function resolveTweetContent(tweet: Tweet, loadArticle: () => Promise<Twit
 	const subjectUrl = quotedUrl ?? linkedContentUrl;
 	const resource = { source: 'Twitter', summary: null, fileType: null };
 
-	if (longformUrl) {
-		console.info({ tag: 'TWITTER', msg: 'Detected Twitter longform', longformUrl });
-		const longform = await scrapeTwitterLongform(tweet, loadArticle);
-		if (longform) return { ...longform, ...resource } satisfies PlatformResource;
-	}
+	// FxTwitter attaches an Article only to the post that publishes it; a post sharing someone else's stays a post.
+	if (article) return { ...scrapeTwitterLongform(tweet, article), ...resource } satisfies PlatformResource;
 
 	const author = requiredTweetAuthor(tweet);
 	const attachments = tweetAttachments(tweet);
@@ -560,34 +465,14 @@ async function resolveTweetContent(tweet: Tweet, loadArticle: () => Promise<Twit
 	} satisfies PlatformResource;
 }
 
-async function fetchTwitterApiTweet(tweetId: string, apiKey: string): Promise<Tweet> {
-	console.info({ tag: 'TWITTER', msg: 'Fetching tweet', tweetId });
-	const payload = await fetchTwitterApi(`tweets?tweet_ids=${tweetId}`, apiKey, `Twitter API tweet ${tweetId}`, TwitterTweetsResponseSchema);
-	if (!payload.tweets.length) throw new NonRetryableError(`Twitter API: Tweet ${tweetId} was not found`);
-	const tweet = payload.tweets.find((tweet) => tweet.id === tweetId);
-	if (!tweet) throw new Error(`Twitter API returned no matching tweet for ${tweetId}`);
-	return tweet;
-}
-
-/**
- * FxTwitter is free and needs no key; twitterapi.io (paid) covers a tweet it cannot read or map. What the tweet itself
- * lacks fails the same way from either, so it never falls back. FxTwitter includes the author's own Article, so a tweet
- * it read without one only shares someone else's.
- */
-async function scrapeTweet(tweetId: string, apiKey: string) {
+/** A post read from FxTwitter, which is free and needs no key. */
+async function scrapeTweet(tweetId: string) {
 	const fx = await fetchFxTweet(tweetId);
-	if (fx) {
-		const article = fx.article ? articleFromFx(fx.article) : null;
-		return resolveTweetContent(tweetFromFx(fx), async () => article);
-	}
-	const tweet = await fetchTwitterApiTweet(tweetId, apiKey);
-	return resolveTweetContent(tweet, () => fetchTwitterApiArticle(tweetId, apiKey));
+	return resolveTweetContent(tweetFromFx(fx), fx.article ? articleFromFx(fx.article) : null);
 }
 
-export function stageTwitterAcquisition(env: CoreEnv, step: WorkflowStep, tweetId: string) {
-	return stepJson(step, 'acquire-twitter-v7', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () =>
-		scrapeTweet(tweetId, env.KAITO_API_KEY),
-	);
+export function stageTwitterAcquisition(step: WorkflowStep, tweetId: string) {
+	return stepJson(step, 'acquire-twitter-v7', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeTweet(tweetId));
 }
 
 function twitterCreator(author: NonNullable<Tweet['author']>) {

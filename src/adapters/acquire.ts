@@ -27,7 +27,7 @@ const PLATFORM_ACQUISITION: Record<
 > = {
 	hackernews: (_env, step, id) => stageHackerNewsAcquisition(step, id),
 	lesswrong: (_env, step, id) => stageLessWrongAcquisition(step, id),
-	twitter: stageTwitterAcquisition,
+	twitter: (_env, step, id) => stageTwitterAcquisition(step, id),
 	youtube: stageYouTubeAcquisition,
 };
 
