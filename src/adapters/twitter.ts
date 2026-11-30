@@ -448,7 +448,7 @@ const TwitterApiStatusSchema = z.object({ status: z.string().optional(), message
  * A twitterapi.io JSON response parsed by `schema`; a client error other than a timeout or rate limit is permanent, and
  * a response reporting status `error` throws.
  */
-export async function fetchTwitterApi<Schema extends z.ZodType>(path: string, apiKey: string, label: string, schema: Schema) {
+async function fetchTwitterApi<Schema extends z.ZodType>(path: string, apiKey: string, label: string, schema: Schema) {
 	const response = await fetchOk(`https://api.twitterapi.io/twitter/${path}`, {
 		label,
 		timeoutMs: 20_000,
