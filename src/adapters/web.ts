@@ -63,8 +63,51 @@ function htmlDocument(html: string, url: string) {
 	return document;
 }
 
+type PageDocument = ReturnType<typeof htmlDocument>;
+type PageElement = NonNullable<ReturnType<PageDocument['querySelector']>>;
+
+/**
+ * A player with the chrome around it (wrappers, posters), up to the first text or other media: what replaces the
+ * player replaces these too, so no media-classed wrapper is left for the extractor to judge as page chrome.
+ */
+function withoutPlayerChrome(document: PageDocument, player: PageElement): PageElement {
+	let outer = player;
+	for (let parent = outer.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+		const media = parent.querySelectorAll('img:not([aria-hidden="true"]), picture, video, iframe, svg');
+		const text = parent.textContent?.replace(player.textContent ?? '', '').trim();
+		if (text || media.length > 1) break;
+		outer = parent;
+	}
+	return outer;
+}
+
+/**
+ * A post or a video a page embeds is a Resource of its own, so it is written as its link on a line of its own:
+ * the article cites it, and a reader shows that line as its card. X's embed is a quotation of the post, ending in
+ * its link, until its script runs; a player's frame may keep its address aside until it is scrolled to.
+ */
+function linkEmbeddedResources(document: PageDocument, pageUrl: string): void {
+	for (const frame of document.querySelectorAll('noscript iframe')) frame.closest('noscript')?.remove();
+	for (const embed of document.querySelectorAll('iframe, blockquote.twitter-tweet')) {
+		const href =
+			embed.tagName === 'IFRAME'
+				? ['src', 'data-src', 'data-lazy-src'].map((name) => embed.getAttribute(name)).find((src) => src && src !== 'about:blank')
+				: [...embed.querySelectorAll('a[href]')].at(-1)?.getAttribute('href');
+		const resolved = resolveResourceUrl(URL.parse(href ?? '', pageUrl)?.toString());
+		if (!resolved?.resourcePlatform) continue;
+		const link = document.createElement('a', {});
+		link.setAttribute('href', resolved.normalizedUrl);
+		// A frame is titled after its video, or after the player every embed of it shares.
+		const title = embed.tagName === 'IFRAME' ? cleanText(decodeCharacterReferences(embed.getAttribute('title') ?? '')) : '';
+		link.textContent = title && !/^youtube video( player)?$/i.test(title) ? title : resolved.normalizedUrl;
+		const line = document.createElement('p', {});
+		line.append(link);
+		(embed.tagName === 'IFRAME' ? withoutPlayerChrome(document, embed) : embed).replaceWith(line);
+	}
+}
+
 /** The work a page declares itself to be, in the `citation_*` tags publishers and preprint sites write for Google Scholar. */
-function printedWork(document: ReturnType<typeof htmlDocument>): ReadDocument['printed'] {
+function printedWork(document: PageDocument): ReadDocument['printed'] {
 	const meta = (name: string) => document.querySelector(`meta[name="${name}"]`)?.getAttribute('content')?.trim() || null;
 	const doi = normalizeDoi(meta('citation_doi'));
 	const arxivId = normalizeArxivId(meta('citation_arxiv_id'));
@@ -121,16 +164,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 		const image = document.createElement('img', {});
 		image.setAttribute('src', src.toString());
 		image.setAttribute('alt', video.getAttribute('aria-label')?.trim() ?? '');
-		// The image replaces its player chrome (wrappers, posters) up to the first text or other media,
-		// so no media-classed wrapper is left for the extractor to judge as page chrome.
-		let player: typeof video | NonNullable<typeof video.parentElement> = video;
-		for (let parent = player.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
-			const media = parent.querySelectorAll('img:not([aria-hidden="true"]), picture, video, iframe, svg');
-			const text = parent.textContent?.replace(video.textContent ?? '', '').trim();
-			if (text || media.length > 1) break;
-			player = parent;
-		}
-		player.replaceWith(image);
+		withoutPlayerChrome(document, video).replaceWith(image);
 	}
 
 	// Defuddle sets a <picture>'s image to the first candidate of its <source> srcset, which
@@ -146,6 +180,8 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 		image.removeAttribute('srcset');
 		for (const source of picture?.querySelectorAll('source') ?? []) source.remove();
 	}
+
+	linkEmbeddedResources(document, url);
 
 	const printed = printedWork(document);
 	// Pull quotes repeat a sentence of the body as decoration.
@@ -305,7 +341,7 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */
 export async function stageWebAcquisition(env: CoreEnv, step: WorkflowStep, url: string): Promise<Redirect | ReadDocument> {
-	const acquired = await stepJson(step, 'acquire-web-v21', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
+	const acquired = await stepJson(step, 'acquire-web-v22', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
 		acquireWebResource(env, url),
 	);
 	if ('redirect' in acquired) return acquired;

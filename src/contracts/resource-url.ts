@@ -35,7 +35,8 @@ export const RESOURCE_PLATFORMS = {
 		identifier: z.string().regex(/^[A-Za-z0-9_-]{11}$/),
 		identify: (host, url) => {
 			if (host === 'youtu.be') return url.pathname.match(/^\/([^/]+)\/?$/)?.[1] ?? null;
-			if (host !== 'youtube.com' && !host.endsWith('.youtube.com')) return undefined;
+			// youtube-nocookie.com serves the same players for pages that embed one.
+			if (host !== 'youtube.com' && host !== 'youtube-nocookie.com' && !host.endsWith('.youtube.com')) return undefined;
 			return /^\/watch\/?$/.test(url.pathname)
 				? url.searchParams.get('v')
 				: (url.pathname.match(/^\/(?:embed|shorts|live|v)\/([^/]+)\/?$/)?.[1] ?? null);
