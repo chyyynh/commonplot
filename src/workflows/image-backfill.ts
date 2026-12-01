@@ -2,6 +2,7 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import pLimit from 'p-limit';
 import {
 	bodyImagePresentations,
+	bodyImageUrls,
 	keyImageOwner,
 	resourceImageOwner,
 	resourceImageSources,
@@ -16,6 +17,7 @@ import {
 	referencedLegacyAvatars,
 	referencedLegacyDocumentImages,
 	referencedLegacyImages,
+	relocateStoredBodyImages,
 	writeBackfilledAvatar,
 	writeBackfilledImages,
 } from '../store/image-backfill';
@@ -27,7 +29,7 @@ const PAGE_STEP = { retries: { limit: 3, delay: '20 seconds', backoff: 'exponent
 
 /** An optional id range `(after, through]`, and `limit`, the Resources a trial run stops after. */
 export type ImageBackfillParams = { after?: string; through?: string; limit?: number };
-type Counts = { resources: number; copied: number; hosted: number; unhosted: number };
+type Counts = { resources: number; copied: number; hosted: number; unhosted: number; figures: number };
 
 /**
  * Gives every stored Resource, in id order, and then every account its own images, as one acquired today has: a copy
@@ -37,13 +39,13 @@ type Counts = { resources: number; copied: number; hosted: number; unhosted: num
 export class ImageBackfillWorkflow extends WorkflowEntrypoint<CoreEnv, ImageBackfillParams> {
 	async run(event: WorkflowEvent<ImageBackfillParams>, step: WorkflowStep) {
 		const { through = null, limit = Infinity } = event.payload;
-		const total: Counts = { resources: 0, copied: 0, hosted: 0, unhosted: 0 };
+		const total: Counts = { resources: 0, copied: 0, hosted: 0, unhosted: 0, figures: 0 };
 		let cursor = event.payload.after ?? null;
 		for (let page = 0; total.resources < limit; page++) {
 			const done: Counts & { cursor: string | null } = await step.do(`resources-${page}`, PAGE_STEP, () => this.resources(cursor, through));
 			if (!done.cursor) break;
 			cursor = done.cursor;
-			for (const key of ['resources', 'copied', 'hosted', 'unhosted'] as const) total[key] += done[key];
+			for (const key of ['resources', 'copied', 'hosted', 'unhosted', 'figures'] as const) total[key] += done[key];
 		}
 		let avatars = 0;
 		// A trial run stops at its Resources; the accounts are one pass of their own.
@@ -60,7 +62,7 @@ export class ImageBackfillWorkflow extends WorkflowEntrypoint<CoreEnv, ImageBack
 
 	private async resources(after: string | null, through: string | null): Promise<Counts & { cursor: string | null }> {
 		const page = await withCoreDb(this.env, (db) => loadImageBackfillPage(db, after, through, RESOURCE_PAGE));
-		const counts: Counts = { resources: page.length, copied: 0, hosted: 0, unhosted: 0 };
+		const counts: Counts = { resources: page.length, copied: 0, hosted: 0, unhosted: 0, figures: 0 };
 		for (const resource of page) {
 			const owner = resourceImageOwner(resource.id);
 			const attachments = resource.kindMetadata && 'attachments' in resource.kindMetadata ? resource.kindMetadata.attachments : [];
@@ -82,12 +84,32 @@ export class ImageBackfillWorkflow extends WorkflowEntrypoint<CoreEnv, ImageBack
 			const hosted = images.filter((image) => image !== null);
 			const pictures = body ? bodyImagePresentations(withHostedImages(body, resource.id, hosted).tree) : new Map();
 			await withCoreDb(this.env, (db) => writeBackfilledImages(db, resource.id, moved, pictures));
+			counts.figures += await this.figures(resource);
 			counts.copied += moved.size;
 			counts.hosted += hosted.length;
 			counts.unhosted += sources.length - hosted.length;
 		}
 		console.info({ tag: 'IMAGE_BACKFILL', event: 'resources', after, ...counts });
 		return { ...counts, cursor: page.at(-1)?.id ?? null };
+	}
+
+	/**
+	 * A figure Core cut from a paper's PDF has no source: its address in the body is the image itself. Each ownerless
+	 * one is copied for whoever a paper acquired today keeps them for, its arXiv id, or else the Resource, and the body
+	 * moves to the copies.
+	 */
+	private async figures(resource: Awaited<ReturnType<typeof loadImageBackfillPage>>[number]): Promise<number> {
+		const { id, tree, textHash, arxivId } = resource;
+		const ownerless = tree && textHash ? [...new Set(bodyImageUrls(tree).filter((url) => legacyImageId(url)))] : [];
+		if (!ownerless.length || !textHash) return 0;
+		const owner = arxivId ? keyImageOwner('arxiv', arxivId) : resourceImageOwner(id);
+		const moved = new Map<string, string>();
+		for (const url of ownerless) {
+			const copy = await copyLegacyImage(this.env.IMAGES, owner, url);
+			if (copy) moved.set(url, copy);
+		}
+		if (!moved.size) return 0;
+		return (await withCoreDb(this.env, (db) => relocateStoredBodyImages(db, id, textHash, moved))) ? moved.size : 0;
 	}
 
 	private async avatars(after: string | null) {

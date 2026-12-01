@@ -184,6 +184,23 @@ function presentation(hosted: string | undefined, width: number | null | undefin
 	return { ...(hosted ? { hosted } : {}), ...(width && height ? { width, height } : {}) };
 }
 
+/** Moves `tree`'s pictures to the addresses `moved` names for theirs, and says whether any moved. A picture's address is part of the text. */
+export function relocateBodyImages(tree: Root, moved: ReadonlyMap<string, string>): boolean {
+	let changed = false;
+	for (const image of bodyImages(tree)) {
+		const address = moved.get(image.url);
+		if (!address) continue;
+		image.url = address;
+		changed = true;
+	}
+	return changed;
+}
+
+/** The addresses of `tree`'s pictures. */
+export function bodyImageUrls(tree: Root): string[] {
+	return bodyImages(tree).map((image) => image.url);
+}
+
 /** What `tree`'s pictures say of where they are hosted and their size, by their address. */
 export function bodyImagePresentations(tree: Root): Map<string, ImagePresentation> {
 	const pictures = new Map<string, ImagePresentation>();
