@@ -11,6 +11,7 @@ import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image
 import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { withoutPageHeading } from '../contracts/normalize-resource';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
+import { embedOf } from '../contracts/resource-links';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { rehostInlineImages } from '../services/image-rehosting';
@@ -63,8 +64,36 @@ function htmlDocument(html: string, url: string) {
 	return document;
 }
 
+type PageDocument = ReturnType<typeof htmlDocument>;
+
+/**
+ * A post or a video a page embeds, written as the frame it is once its script has run, at the address that names
+ * it: X's embed is a quotation of the post ending in its link until then, and a player may keep its address aside
+ * until it is scrolled to. The frame of a Resource becomes the body's `embed`.
+ */
+function frameEmbeddedResources(document: PageDocument, pageUrl: string): void {
+	for (const frame of document.querySelectorAll('noscript iframe')) frame.closest('noscript')?.remove();
+	for (const embed of document.querySelectorAll('iframe, blockquote.twitter-tweet')) {
+		const post = embed.tagName !== 'IFRAME';
+		const href = post
+			? [...embed.querySelectorAll('a[href]')].at(-1)?.getAttribute('href')
+			: ['src', 'data-src', 'data-lazy-src'].map((name) => embed.getAttribute(name)).find((src) => src && src !== 'about:blank');
+		const resolved = resolveResourceUrl(URL.parse(href ?? '', pageUrl)?.toString());
+		if (!resolved?.resourcePlatform) continue;
+		const frame = document.createElement('iframe', {});
+		frame.setAttribute('src', resolved.normalizedUrl);
+		// A frame is titled after its video, or after the player every embed of it shares.
+		const title = post ? '' : decodeCharacterReferences(embed.getAttribute('title') ?? '');
+		if (title && !/^\s*youtube video( player)?\s*$/i.test(title)) frame.setAttribute('title', title);
+		// A player is a block, where its page may have written it inside a paragraph's markup.
+		const paragraph = embed.closest('p');
+		embed.replaceWith(frame);
+		paragraph?.after(frame);
+	}
+}
+
 /** The work a page declares itself to be, in the `citation_*` tags publishers and preprint sites write for Google Scholar. */
-function printedWork(document: ReturnType<typeof htmlDocument>): ReadDocument['printed'] {
+function printedWork(document: PageDocument): ReadDocument['printed'] {
 	const meta = (name: string) => document.querySelector(`meta[name="${name}"]`)?.getAttribute('content')?.trim() || null;
 	const doi = normalizeDoi(meta('citation_doi'));
 	const arxivId = normalizeArxivId(meta('citation_arxiv_id'));
@@ -147,6 +176,8 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 		for (const source of picture?.querySelectorAll('source') ?? []) source.remove();
 	}
 
+	frameEmbeddedResources(document, url);
+
 	const printed = printedWork(document);
 	// Pull quotes repeat a sentence of the body as decoration.
 	for (const quote of document.querySelectorAll('.pullquote, .pull-quote')) quote.remove();
@@ -171,6 +202,8 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 					return code;
 				},
 				figure: captionedFigure,
+				// A frame is a player, not text: one of a Resource is the body's embed of it, and any other is left out.
+				iframe: (_state, node) => embedOf(String(node.properties.src ?? ''), String(node.properties.title ?? '')),
 				// Defuddle rewrites every site's footnotes to one shape: <sup><a href="#fn:N"> markers and
 				// a <div id="footnotes"> list whose items end in a "↩" back-link. Markdown footnotes keep them notes.
 				sup(state, node) {
@@ -305,7 +338,7 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */
 export async function stageWebAcquisition(env: CoreEnv, step: WorkflowStep, url: string): Promise<Redirect | ReadDocument> {
-	const acquired = await stepJson(step, 'acquire-web-v21', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
+	const acquired = await stepJson(step, 'acquire-web-v22', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
 		acquireWebResource(env, url),
 	);
 	if ('redirect' in acquired) return acquired;

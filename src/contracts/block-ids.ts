@@ -65,13 +65,13 @@ export function withBlockMarks<T extends Nodes>(node: T, ids: ReadonlyMap<Nodes,
 	return { ...node, children: id ? [...children, { type: 'text', value: blockMark(id) }] : children } as T;
 }
 
-/** What a block says, as numbering compares it: its text however it is spaced, or the pictures of one that has none. */
+/** What a block says, as numbering compares it: its text however it is spaced, or the pictures or the embed of one that has none. */
 function blockText(node: Nodes): string {
 	const text = toString(node).normalize('NFC').replace(/\s+/g, ' ').trim();
 	if (text) return text;
 	const urls: string[] = [];
 	const collect = (inner: Nodes) => {
-		if (inner.type === 'image') urls.push(inner.url);
+		if (inner.type === 'image' || inner.type === 'embed') urls.push(inner.url);
 		if ('children' in inner) for (const child of inner.children) collect(child);
 	};
 	collect(node);
@@ -79,7 +79,16 @@ function blockText(node: Nodes): string {
 }
 
 /** The nodes that are blocks: what a reader, a reference or a translation can point at. */
-const BLOCK_TYPES: ReadonlySet<Nodes['type']> = new Set(['paragraph', 'heading', 'tableCell', 'code', 'math', 'table', 'container']);
+const BLOCK_TYPES: ReadonlySet<Nodes['type']> = new Set([
+	'paragraph',
+	'heading',
+	'tableCell',
+	'code',
+	'math',
+	'table',
+	'container',
+	'embed',
+]);
 
 function blocksOf(tree: Root): Nodes[] {
 	const blocks: Nodes[] = [];

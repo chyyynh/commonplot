@@ -1,4 +1,5 @@
 import type { Nodes, Root } from 'mdast';
+import { cleanText, type Embed } from './markdown';
 import { canonicalPaperUrl, isPaperIdentifierScheme, PAPER_IDENTIFIERS } from './paper-identity';
 import { isXHost, type ResolvedResourceUrl, resolveResourceUrl } from './resource-url';
 
@@ -20,8 +21,16 @@ export function isSocialLinkHost(hostname: string): boolean {
 	return isHostIn(hostname, SOCIAL_LINK_HOSTS);
 }
 
+/** The embed of what `href` names on a platform commonplot reads; nothing for any other address. */
+export function embedOf(href: string | null | undefined, title?: string | null): Embed | undefined {
+	const resolved = resolveResourceUrl(href);
+	if (!resolved?.resourcePlatform) return undefined;
+	const named = cleanText(title);
+	return { type: 'embed', url: resolved.normalizedUrl, ...(named ? { title: named } : {}) };
+}
+
 function linkUrls(node: Nodes, found: string[] = []): string[] {
-	if (node.type === 'link' || node.type === 'definition') found.push(node.url);
+	if (node.type === 'link' || node.type === 'definition' || node.type === 'embed') found.push(node.url);
 	if ('children' in node) for (const child of node.children) linkUrls(child, found);
 	return found;
 }

@@ -35,7 +35,8 @@ export const RESOURCE_PLATFORMS = {
 		identifier: z.string().regex(/^[A-Za-z0-9_-]{11}$/),
 		identify: (host, url) => {
 			if (host === 'youtu.be') return url.pathname.match(/^\/([^/]+)\/?$/)?.[1] ?? null;
-			if (host !== 'youtube.com' && !host.endsWith('.youtube.com')) return undefined;
+			// youtube-nocookie.com serves the same players for pages that embed one.
+			if (host !== 'youtube.com' && host !== 'youtube-nocookie.com' && !host.endsWith('.youtube.com')) return undefined;
 			return /^\/watch\/?$/.test(url.pathname)
 				? url.searchParams.get('v')
 				: (url.pathname.match(/^\/(?:embed|shorts|live|v)\/([^/]+)\/?$/)?.[1] ?? null);
@@ -64,6 +65,61 @@ export type ResolvedResourceUrl = {
 	identifiers: ResourceIdentifier[];
 };
 
+/** Query parameters that say how a reader came to a page, not which page it is. */
+const TRACKING_PARAMETERS: (RegExp | string)[] = [
+	/^utm_/i,
+	/^hsa_/i,
+	/^(pk|mtm|piwik)_/i,
+	// Ad and campaign click identifiers
+	'fbclid',
+	'gclid',
+	'dclid',
+	'gbraid',
+	'wbraid',
+	'msclkid',
+	'yclid',
+	'twclid',
+	'ttclid',
+	'igshid',
+	'igsh',
+	'srsltid',
+	's_kwcid',
+	'ef_id',
+	// Email and marketing automation
+	'mc_cid',
+	'mc_eid',
+	'mkt_tok',
+	'_hsenc',
+	'_hsmi',
+	'hsCtaTracking',
+	'vero_id',
+	'oly_anon_id',
+	'oly_enc_id',
+	'wickedid',
+	'ncid',
+	'cmpid',
+	// Analytics linkers and referrer tags
+	'_ga',
+	'_gl',
+	'ref',
+	'ref_src',
+	'ref_url',
+	'referrer',
+	'si',
+	'trk',
+	'trkInfo',
+	'sk',
+	'linkId',
+];
+
+/** Credentials and signatures authorize a fetch: they stay on the address fetched and are no part of which document it is. */
+const ACCESS_PARAMETERS: (RegExp | string)[] = [/^x-amz-/i, 'access_token', 'token', 'auth', 'signature', 'sig', 'expires'];
+
+/** Whether a query parameter only tracks the visit. */
+export function isTrackingParameter(name: string) {
+	return TRACKING_PARAMETERS.some((parameter) => (typeof parameter === 'string' ? parameter === name : parameter.test(name)));
+}
+
 /**
  * Generic identity: RFC 3986 syntax normalization via normalize-url plus removal of query parameters
  * that never change which document a URL denotes (campaign/click ids, analytics linkers, referrer tags,
@@ -74,59 +130,7 @@ const GENERIC_IDENTITY_OPTIONS: Options = {
 	stripHash: true,
 	removeDirectoryIndex: true,
 	removeExplicitPort: true,
-	removeQueryParameters: [
-		/^utm_/i,
-		/^x-amz-/i,
-		/^hsa_/i,
-		/^(pk|mtm|piwik)_/i,
-		// Ad and campaign click identifiers
-		'fbclid',
-		'gclid',
-		'dclid',
-		'gbraid',
-		'wbraid',
-		'msclkid',
-		'yclid',
-		'twclid',
-		'ttclid',
-		'igshid',
-		'igsh',
-		'srsltid',
-		's_kwcid',
-		'ef_id',
-		// Email and marketing automation
-		'mc_cid',
-		'mc_eid',
-		'mkt_tok',
-		'_hsenc',
-		'_hsmi',
-		'hsCtaTracking',
-		'vero_id',
-		'oly_anon_id',
-		'oly_enc_id',
-		'wickedid',
-		'ncid',
-		'cmpid',
-		// Analytics linkers and referrer tags
-		'_ga',
-		'_gl',
-		'ref',
-		'ref_src',
-		'ref_url',
-		'referrer',
-		'si',
-		'trk',
-		'trkInfo',
-		'sk',
-		'linkId',
-		// Access credentials and signatures authorize a fetch; they do not identify a document
-		'access_token',
-		'token',
-		'auth',
-		'signature',
-		'sig',
-		'expires',
-	],
+	removeQueryParameters: [...TRACKING_PARAMETERS, ...ACCESS_PARAMETERS],
 };
 
 /**

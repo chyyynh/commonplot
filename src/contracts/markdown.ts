@@ -10,6 +10,7 @@ import type {
 	FootnoteReference,
 	Heading,
 	Image,
+	Link,
 	Node,
 	Nodes,
 	Paragraph,
@@ -37,7 +38,7 @@ import { math } from 'micromark-extension-math';
 /*
  * A Resource body is this mdast tree. Beyond mdast and its GFM, math and footnote
  * extensions, citations, captioned figures and tables, and super- and subscripts use MyST's node
- * names and fields (https://mystmd.org/spec), and table cells take MyST's spans. A body holds no
+ * names and fields (https://mystmd.org/spec), and table cells take MyST's spans. An `embed` is the body's own. A body holds no
  * raw HTML, and its nodes no `data`; a stored body's blocks each carry their `id` (`block-ids.ts`), which is no
  * part of the text and so of no Markdown written from it.
  */
@@ -47,6 +48,7 @@ declare module 'mdast' {
 		citeGroup: CiteGroup;
 		container: Container;
 		caption: Caption;
+		embed: Embed;
 		superscript: Superscript;
 		subscript: Subscript;
 	}
@@ -58,6 +60,7 @@ declare module 'mdast' {
 	}
 	interface BlockContentMap {
 		container: Container;
+		embed: Embed;
 	}
 	interface TableCell {
 		/** Whether the cell heads its column or row. A table has no header row of its own: its cells say. */
@@ -105,6 +108,19 @@ export interface Caption extends Parent {
 	type: 'caption';
 	children: BlockContent[];
 }
+
+/**
+ * A post or a video the body embeds where its page showed a player or a quoted post: a Resource of its own, named by
+ * its canonical URL, with the title the page gave it. The body says what is embedded; a reader decides how it looks.
+ */
+export interface Embed extends Node {
+	type: 'embed';
+	url: string;
+	title?: string;
+}
+
+/** An embed where only words can go, and as the Markdown agents read: a link to it. */
+const embedLink = (embed: Embed): Link => ({ type: 'link', url: embed.url, children: [{ type: 'text', value: embed.title ?? embed.url }] });
 
 /** A block whose children are prose: what a translation replaces, the rest of its tree being its original's. */
 export type ProseBlock = Heading | Paragraph | TableCell;
@@ -298,6 +314,12 @@ const TO_HAST_HANDLERS: NonNullable<ToHastOptions['handlers']> = {
 	citeGroup: (_state, node: CiteGroup) => ({ type: 'text', value: `[${node.children.map(citeText).join(', ')}]` }),
 	superscript: (state, node: Superscript) => ({ type: 'element', tagName: 'sup', properties: {}, children: state.all(node) }),
 	subscript: (state, node: Subscript) => ({ type: 'element', tagName: 'sub', properties: {}, children: state.all(node) }),
+	embed: (state, node: Embed) => ({
+		type: 'element',
+		tagName: 'p',
+		properties: {},
+		children: state.all({ type: 'paragraph', children: [embedLink(node)] }),
+	}),
 };
 
 function htmlTable(table: Table): string {
@@ -350,6 +372,7 @@ function writeMarkdown(tree: Nodes): string {
 			citeGroup: (node: CiteGroup) => `[${node.children.map(citeText).join(', ')}]`,
 			container: (node: Container, _parent, state, info) => state.containerFlow(node, info),
 			caption: (node: Caption, _parent, state, info) => state.containerFlow(node, info),
+			embed: (node: Embed, parent, state, info) => state.handle(embedLink(node), parent, state, info),
 			superscript: (node: Superscript, _parent, state, info) =>
 				`<sup>${state.containerPhrasing(node, { ...info, before: '>', after: '<' })}</sup>`,
 			subscript: (node: Subscript, _parent, state, info) =>
@@ -599,6 +622,7 @@ function withSafeUrls(node: Parents): void {
 		if (child.type === 'link') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : child.children;
 		if (child.type === 'definition') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : [];
 		if (child.type === 'image') return allowedUrl(child.url, IMAGE_SCHEMES) ? [child] : [];
+		if (child.type === 'embed') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : [];
 		if (!('children' in child)) return [child];
 		const held = child.children.length;
 		withSafeUrls(child);

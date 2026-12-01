@@ -63,8 +63,6 @@ export const coreWorker = defineWorker(() => ({
 	 */
 	env: {
 		AI_GATEWAY_ENVIRONMENT: bindings.text('production'),
-		/** Enables Twitter ingestion enrichment. */
-		KAITO_API_KEY: bindings.secret(),
 		/** Enables YouTube transcript/channel enrichment. */
 		YOUTUBE_API_KEY: bindings.secret(),
 		/** Enables exact paper metadata enrichment. */
