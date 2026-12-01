@@ -27,8 +27,11 @@ const RESOURCE_PAGE = 5;
 const AVATAR_PAGE = 20;
 const PAGE_STEP = { retries: { limit: 3, delay: '20 seconds', backoff: 'exponential' }, timeout: '15 minutes' } as const;
 
-/** An optional id range `(after, through]`, and `limit`, the Resources a trial run stops after. */
-export type ImageBackfillParams = { after?: string; through?: string; limit?: number };
+/**
+ * An optional id range `(after, through]`, and `limit`, the Resources a trial run stops after. Several runs split the
+ * Resources by range; the accounts are one list, so one run alone walks them, the one given `avatars`.
+ */
+export type ImageBackfillParams = { after?: string; through?: string; limit?: number; avatars?: boolean };
 type Counts = { resources: number; copied: number; hosted: number; unhosted: number; figures: number };
 
 /**
@@ -41,15 +44,14 @@ export class ImageBackfillWorkflow extends WorkflowEntrypoint<CoreEnv, ImageBack
 		const { through = null, limit = Infinity } = event.payload;
 		const total: Counts = { resources: 0, copied: 0, hosted: 0, unhosted: 0, figures: 0 };
 		let cursor = event.payload.after ?? null;
-		for (let page = 0; total.resources < limit; page++) {
+		for (let page = 0; !event.payload.avatars && total.resources < limit; page++) {
 			const done: Counts & { cursor: string | null } = await step.do(`resources-${page}`, PAGE_STEP, () => this.resources(cursor, through));
 			if (!done.cursor) break;
 			cursor = done.cursor;
 			for (const key of ['resources', 'copied', 'hosted', 'unhosted', 'figures'] as const) total[key] += done[key];
 		}
 		let avatars = 0;
-		// A trial run stops at its Resources; the accounts are one pass of their own.
-		for (let page = 0, after: string | null = null; limit === Infinity; page++) {
+		for (let page = 0, after: string | null = null; event.payload.avatars; page++) {
 			const done: { cursor: string | null; copied: number } = await step.do(`avatars-${page}`, PAGE_STEP, () => this.avatars(after));
 			if (!done.cursor) break;
 			after = done.cursor;
