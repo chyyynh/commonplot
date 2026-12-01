@@ -11,6 +11,7 @@ import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image
 import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { withoutPageHeading } from '../contracts/normalize-resource';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
+import { embedOf } from '../contracts/resource-links';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { rehostInlineImages } from '../services/image-rehosting';
@@ -64,45 +65,30 @@ function htmlDocument(html: string, url: string) {
 }
 
 type PageDocument = ReturnType<typeof htmlDocument>;
-type PageElement = NonNullable<ReturnType<PageDocument['querySelector']>>;
 
 /**
- * A player with the chrome around it (wrappers, posters), up to the first text or other media: what replaces the
- * player replaces these too, so no media-classed wrapper is left for the extractor to judge as page chrome.
+ * A post or a video a page embeds, written as the frame it is once its script has run, at the address that names
+ * it: X's embed is a quotation of the post ending in its link until then, and a player may keep its address aside
+ * until it is scrolled to. The frame of a Resource becomes the body's `embed`.
  */
-function withoutPlayerChrome(document: PageDocument, player: PageElement): PageElement {
-	let outer = player;
-	for (let parent = outer.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
-		const media = parent.querySelectorAll('img:not([aria-hidden="true"]), picture, video, iframe, svg');
-		const text = parent.textContent?.replace(player.textContent ?? '', '').trim();
-		if (text || media.length > 1) break;
-		outer = parent;
-	}
-	return outer;
-}
-
-/**
- * A post or a video a page embeds is a Resource of its own, so it is written as its link on a line of its own:
- * the article cites it, and a reader shows that line as its card. X's embed is a quotation of the post, ending in
- * its link, until its script runs; a player's frame may keep its address aside until it is scrolled to.
- */
-function linkEmbeddedResources(document: PageDocument, pageUrl: string): void {
+function frameEmbeddedResources(document: PageDocument, pageUrl: string): void {
 	for (const frame of document.querySelectorAll('noscript iframe')) frame.closest('noscript')?.remove();
 	for (const embed of document.querySelectorAll('iframe, blockquote.twitter-tweet')) {
-		const href =
-			embed.tagName === 'IFRAME'
-				? ['src', 'data-src', 'data-lazy-src'].map((name) => embed.getAttribute(name)).find((src) => src && src !== 'about:blank')
-				: [...embed.querySelectorAll('a[href]')].at(-1)?.getAttribute('href');
+		const post = embed.tagName !== 'IFRAME';
+		const href = post
+			? [...embed.querySelectorAll('a[href]')].at(-1)?.getAttribute('href')
+			: ['src', 'data-src', 'data-lazy-src'].map((name) => embed.getAttribute(name)).find((src) => src && src !== 'about:blank');
 		const resolved = resolveResourceUrl(URL.parse(href ?? '', pageUrl)?.toString());
 		if (!resolved?.resourcePlatform) continue;
-		const link = document.createElement('a', {});
-		link.setAttribute('href', resolved.normalizedUrl);
+		const frame = document.createElement('iframe', {});
+		frame.setAttribute('src', resolved.normalizedUrl);
 		// A frame is titled after its video, or after the player every embed of it shares.
-		const title = embed.tagName === 'IFRAME' ? cleanText(decodeCharacterReferences(embed.getAttribute('title') ?? '')) : '';
-		link.textContent = title && !/^youtube video( player)?$/i.test(title) ? title : resolved.normalizedUrl;
-		const line = document.createElement('p', {});
-		line.append(link);
-		(embed.tagName === 'IFRAME' ? withoutPlayerChrome(document, embed) : embed).replaceWith(line);
+		const title = post ? '' : decodeCharacterReferences(embed.getAttribute('title') ?? '');
+		if (title && !/^\s*youtube video( player)?\s*$/i.test(title)) frame.setAttribute('title', title);
+		// A player is a block, where its page may have written it inside a paragraph's markup.
+		const paragraph = embed.closest('p');
+		embed.replaceWith(frame);
+		paragraph?.after(frame);
 	}
 }
 
@@ -164,7 +150,16 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 		const image = document.createElement('img', {});
 		image.setAttribute('src', src.toString());
 		image.setAttribute('alt', video.getAttribute('aria-label')?.trim() ?? '');
-		withoutPlayerChrome(document, video).replaceWith(image);
+		// The image replaces its player chrome (wrappers, posters) up to the first text or other media,
+		// so no media-classed wrapper is left for the extractor to judge as page chrome.
+		let player: typeof video | NonNullable<typeof video.parentElement> = video;
+		for (let parent = player.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+			const media = parent.querySelectorAll('img:not([aria-hidden="true"]), picture, video, iframe, svg');
+			const text = parent.textContent?.replace(video.textContent ?? '', '').trim();
+			if (text || media.length > 1) break;
+			player = parent;
+		}
+		player.replaceWith(image);
 	}
 
 	// Defuddle sets a <picture>'s image to the first candidate of its <source> srcset, which
@@ -181,7 +176,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 		for (const source of picture?.querySelectorAll('source') ?? []) source.remove();
 	}
 
-	linkEmbeddedResources(document, url);
+	frameEmbeddedResources(document, url);
 
 	const printed = printedWork(document);
 	// Pull quotes repeat a sentence of the body as decoration.
@@ -207,6 +202,8 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 					return code;
 				},
 				figure: captionedFigure,
+				// A frame is a player, not text: one of a Resource is the body's embed of it, and any other is left out.
+				iframe: (_state, node) => embedOf(String(node.properties.src ?? ''), String(node.properties.title ?? '')),
 				// Defuddle rewrites every site's footnotes to one shape: <sup><a href="#fn:N"> markers and
 				// a <div id="footnotes"> list whose items end in a "↩" back-link. Markdown footnotes keep them notes.
 				sup(state, node) {

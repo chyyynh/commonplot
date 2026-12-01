@@ -4,7 +4,7 @@ import type { Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
 import { parseMarkdown, plainTextTree, resourceBody } from '../contracts/markdown';
-import { isSocialLinkHost } from '../contracts/resource-links';
+import { embedOf, isSocialLinkHost } from '../contracts/resource-links';
 import { isXHost, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { crawlerUserAgent } from '../services/response';
 import { fetchOk } from '../services/response';
@@ -163,10 +163,9 @@ function atomicBlock(block: DraftBlock, entities: DraftEntities, article: FxArti
 	if (entity?.type === 'DIVIDER') return [{ type: 'thematicBreak' }];
 	if (entity?.type === 'MARKDOWN') return typeof entity.data.markdown === 'string' ? parseMarkdown(entity.data.markdown).children : [];
 	if (entity?.type === 'TWEET') {
-		// An embedded post is its own Resource: its link makes it one this Article cites.
 		const id = z.string().regex(/^\d+$/).safeParse(entity.data.tweetId).data;
-		const url = id && `https://x.com/i/status/${id}`;
-		return url ? [paragraphOf({ type: 'link', url, children: [{ type: 'text', value: url }] })] : [];
+		const post = embedOf(id && `https://x.com/i/status/${id}`);
+		return post ? [post] : [];
 	}
 	if (entity?.type !== 'MEDIA') return [];
 	const { mediaItems, caption } = z
@@ -391,5 +390,5 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 }
 
 export function stageTwitterAcquisition(step: WorkflowStep, tweetId: string) {
-	return stepJson(step, 'acquire-twitter-v7', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeTweet(tweetId));
+	return stepJson(step, 'acquire-twitter-v8', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeTweet(tweetId));
 }
