@@ -4,7 +4,6 @@ import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { IMPORT_WORKFLOW_PREFIX, ResourceImportDispatchSchema } from './contracts/processing-target';
 import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
 import type {} from './env';
-import { coreExports, runState } from './exports';
 import { runMonitors } from './monitors';
 import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
 import { consumeSearchSyncBatch } from './search/sync-consumer';
@@ -18,18 +17,8 @@ import { stagePaperPage } from './workflows/paper-page';
 import { admitRequests, reconcileRequests } from './workflows/requests';
 import { requestContentTranslation } from './workflows/translation';
 
-const ImageBackfillOptionsSchema = z.strictObject({
-	after: z.uuid().optional(),
-	through: z.uuid().optional(),
-	limit: z.int().positive().optional(),
-	avatars: z.boolean().optional(),
-	purge: z.boolean().optional(),
-	dryRun: z.boolean().optional(),
-});
-
 export { ZoteroSdt } from './services/zotero-sdt-service';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
-export { ImageBackfillWorkflow, LegacyImagePurgeWorkflow } from './workflows/image-backfill';
 export { ResourceProcessingV2Workflow } from './workflows/processing';
 export { ResourceDerivationWorkflow } from './workflows/derivation';
 export { PageFetcher } from './services/page-fetcher';
@@ -138,31 +127,6 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	 */
 	cleanResource(resourceId: string) {
 		return cleanStoredArticle(this.env, z.uuid().parse(resourceId));
-	}
-
-	/**
-	 * Starts a run that gives stored Resources and accounts their own images, or with `purge` one that deletes the
-	 * ownerless images nothing shows after that (`dryRun`, the default, only counts them). Returns the run's id.
-	 */
-	async startImageBackfill(
-		options: { after?: string; through?: string; limit?: number; avatars?: boolean; purge?: boolean; dryRun?: boolean } = {},
-	) {
-		const { purge, dryRun, ...range } = ImageBackfillOptionsSchema.parse(options);
-		const run = purge
-			? await coreExports.LegacyImagePurgeWorkflow.create({ params: { dryRun: dryRun !== false } })
-			: await coreExports.ImageBackfillWorkflow.create({ params: range });
-		return run.id;
-	}
-
-	/** How an image backfill or purge run stands, and what it counted once it ended. */
-	async readImageBackfill(runId: string, purge: boolean) {
-		const workflow = purge ? coreExports.LegacyImagePurgeWorkflow : coreExports.ImageBackfillWorkflow;
-		const id = z.string().min(1).parse(runId);
-		// A run never started, or past its retention, is no error to whoever asks after it.
-		const state = purge ? await runState(coreExports.LegacyImagePurgeWorkflow, id) : await runState(coreExports.ImageBackfillWorkflow, id);
-		if (state === 'absent') return null;
-		const { status, output, error } = await (await workflow.get(id)).status();
-		return { status, output: output ?? null, error: error?.message ?? null };
 	}
 
 	/** Renders the first page of a paper or a document over its image, for those that arrived before this and after a design change. */
