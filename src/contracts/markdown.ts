@@ -34,6 +34,7 @@ import { cjkFriendlyExtension } from 'micromark-extension-cjk-friendly';
 import { gfmStrikethroughCjkFriendly } from 'micromark-extension-cjk-friendly-gfm-strikethrough';
 import { gfm } from 'micromark-extension-gfm';
 import { math } from 'micromark-extension-math';
+import { isHostedImageUrl } from './image-mapping';
 
 /*
  * A Resource body is this mdast tree. Beyond mdast and its GFM, math and footnote
@@ -61,6 +62,13 @@ declare module 'mdast' {
 	interface BlockContentMap {
 		container: Container;
 		embed: Embed;
+	}
+	interface Image {
+		/** Where Core hosts a copy of the picture at `url`; a reader loads this one, and `url` stays what the picture is. */
+		hosted?: string;
+		/** The picture's size in pixels, so a reader holds its place before it loads. */
+		width?: number;
+		height?: number;
 	}
 	interface TableCell {
 		/** Whether the cell heads its column or row. A table has no header row of its own: its cells say. */
@@ -616,12 +624,23 @@ function allowedUrl(url: string, schemes: ReadonlySet<string>): boolean {
  * (`javascript:`) or carries its bytes (`data:`). A link that leads anywhere else than the web or a mailbox stays as
  * its words, and an image from anywhere else than the web is left out, so a body is safe wherever it is shown.
  */
+/** A picture's hosted copy is one of Core's, and its size a pair of whole pixels; anything else written there is dropped. */
+function safeImage(image: Image): Image {
+	if (image.hosted !== undefined && !(typeof image.hosted === 'string' && isHostedImageUrl(image.hosted))) delete image.hosted;
+	const sized = [image.width, image.height].every((side) => Number.isSafeInteger(side) && (side as number) > 0);
+	if (!sized) {
+		delete image.width;
+		delete image.height;
+	}
+	return image;
+}
+
 function withSafeUrls(node: Parents): void {
 	node.children = (node.children as Nodes[]).flatMap((child): Nodes[] => {
 		if (child.type === 'link') withSafeUrls(child);
 		if (child.type === 'link') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : child.children;
 		if (child.type === 'definition') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : [];
-		if (child.type === 'image') return allowedUrl(child.url, IMAGE_SCHEMES) ? [child] : [];
+		if (child.type === 'image') return allowedUrl(child.url, IMAGE_SCHEMES) ? [safeImage(child)] : [];
 		if (child.type === 'embed') return allowedUrl(child.url, LINK_SCHEMES) ? [child] : [];
 		if (!('children' in child)) return [child];
 		const held = child.children.length;

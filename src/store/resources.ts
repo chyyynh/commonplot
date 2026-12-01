@@ -1,10 +1,17 @@
+import { hash } from 'node:crypto';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { type SQL, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { numberBlocks } from '../contracts/block-ids';
-import { type HostedPreview, PAPER_PAGE_SIZE } from '../contracts/image-mapping';
+import {
+	bodyImagePresentations,
+	type HostedPreview,
+	normalizedResourceImageUrl,
+	PAPER_PAGE_SIZE,
+	presentBodyImages,
+} from '../contracts/image-mapping';
 import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import type { NormalizedResource } from '../contracts/normalize-resource';
@@ -28,8 +35,8 @@ type HostedResource = NormalizedResource & HostedPreview & Readonly<{ qualitySco
  * last committed one may replace its original, so an older attempt that finishes later loses.
  */
 export type ResourcePersistenceTarget =
-	/** `uploadId` is the stored object of an upload that identified this draft. */
-	| Readonly<{ kind: 'draft'; uploadId?: string }>
+	/** `id` is the one a new row takes, which its images are already kept under; `uploadId` is the stored object of an upload that identified this draft. */
+	| Readonly<{ kind: 'draft'; id: string; uploadId?: string }>
 	| Readonly<{ kind: 'existing'; resourceId: string; fence: number; force?: boolean; rederive?: boolean }>
 	/** An unidentified upload's file Resource, which Core writes with its stored object's id. */
 	| Readonly<{ kind: 'upload'; objectId: string }>;
@@ -269,6 +276,7 @@ async function writeCanonicalResource(
 		SELECT 1 FROM written_resource
 	`);
 	if (!written.rows.length) throw new Error(`Resource ${resourceId} was not written`);
+	if (existing) await carryImagesToTranslations(db, resourceId, resource.tree);
 	await writeResourceKeys(db, resourceId, resource.normalizedUrl, resource.resourceIdentifiers, existing);
 	await writeResourceCreators(db, resourceId, resource.creators, existing);
 	if (resource.references?.length) {
@@ -528,7 +536,8 @@ async function claimRow(
 	const existingId = target.kind === 'existing' ? target.resourceId : target.kind === 'upload' ? target.objectId : rootCandidates[0]?.id;
 	const root = existingId ? await lockResourceIfAny(tx, existingId) : null;
 	if (target.kind === 'existing' && !root) throw new Error(`Resource ${target.resourceId} was not found`);
-	const resourceId = root?.id ?? existingId ?? crypto.randomUUID();
+	// Only a draft reaches here without a row: it takes the id its run chose before hosting its images.
+	const resourceId = root?.id ?? existingId ?? (target.kind === 'draft' ? target.id : crypto.randomUUID());
 	const fence = target.kind === 'existing' ? target.fence : null;
 	if (root && fence !== null && root.committedSeq > fence) {
 		console.info({
@@ -695,29 +704,60 @@ const NO_PREVIEW = { url: null, width: null, height: null } as const;
 /** Pages of one host sharing a preview before it counts as the site's card; fewer is a reused photo. */
 const SITE_DEFAULT_PREVIEW_PAGES = 5;
 const HOST_SQL = (url: SQL) => sql`lower(substring(${url} from '://([^/]+)'))`;
+/** A hosted image's address ends with the hash of the source it was copied from, whoever it is kept for. */
+const IMAGE_HASH_SUFFIX = /([a-f0-9]{64})\/public$/;
+const IMAGE_HASH_SQL = (url: SQL) => sql`substring(${url} from '([a-f0-9]{64})/public$')`;
+
+/**
+ * What a run needs before it hosts a Resource's images: the id they are kept under, and whether its preview is its
+ * site's default card, which is not hosted at all. The id is the row's when the Resource is known, by its target or by
+ * the identity it resolved to, and otherwise a new one, which persistence gives the row it inserts.
+ */
+export async function claimImageOwner(
+	db: NodePgDatabase,
+	target: Readonly<{ existingId?: string }>,
+	resource: Pick<NormalizedResource, 'kind' | 'url' | 'normalizedUrl' | 'resourceIdentifiers' | 'previewImageUrl'>,
+) {
+	const preview = resource.previewImageUrl && normalizedResourceImageUrl(resource.previewImageUrl);
+	const [candidates = []] = target.existingId
+		? []
+		: await findResourceCandidates(db, [{ normalizedUrl: resource.normalizedUrl, identifiers: resource.resourceIdentifiers }]);
+	const known =
+		preview && resource.url && RESOURCE_KINDS[resource.kind].sitePreview
+			? await db.execute(sql`
+					SELECT 1 FROM site_default_images
+					WHERE host = ${HOST_SQL(sql`${resource.url}::text`)} AND image_hash = ${hash('sha256', preview, 'hex')}
+				`)
+			: null;
+	const stored = target.existingId ?? soleOwner(candidates)?.id;
+	// `fresh`: no row has this id yet, so images kept under it belong to nothing unless this run writes it.
+	return { resourceId: stored ?? crypto.randomUUID(), fresh: !stored, siteDefaultPreview: !!known?.rows.length };
+}
 
 /**
  * An article's preview is its own picture, not the site's. Icons and avatars are dropped, and
  * so is a share image enough other pages of the same host carry: that is the site's default
- * card. It is recorded in `site_default_images` and cleared from the pages that had it.
+ * card. Each page keeps its own copy, so the copies are matched by the source they share. It is
+ * recorded in `site_default_images` and cleared from the pages that had it.
  */
 async function articlePreview(db: NodePgDatabase, resourceId: string, resource: HostedResource) {
 	const { previewImageUrl: url, previewImageWidth: width, previewImageHeight: height } = resource;
 	const preview = { url, width, height };
-	if (!url || !resource.url || !RESOURCE_KINDS[resource.kind].sitePreview) return preview;
+	const imageHash = url && IMAGE_HASH_SUFFIX.exec(url)?.[1];
+	if (!url || !imageHash || !resource.url || !RESOURCE_KINDS[resource.kind].sitePreview) return preview;
 	if (width !== null && height !== null && (width < 300 || height < 150)) return NO_PREVIEW;
 	const host = HOST_SQL(sql`${resource.url}::text`);
-	const known = await db.execute(sql`SELECT 1 FROM site_default_images WHERE host = ${host} AND image_url = ${url}`);
+	const known = await db.execute(sql`SELECT 1 FROM site_default_images WHERE host = ${host} AND image_hash = ${imageHash}`);
 	if (known.rows.length) return NO_PREVIEW;
 	const holders = sql`
 		SELECT id FROM resources
-		WHERE og_image_url = ${url} AND id <> ${resourceId}::uuid
+		WHERE ${IMAGE_HASH_SQL(sql`og_image_url`)} = ${imageHash} AND id <> ${resourceId}::uuid
 		  AND ${kindWhere(sql`kind`, 'sitePreview')} AND ${HOST_SQL(sql`url`)} = ${host}
 	`;
 	const recorded = await db.execute(sql`
 		WITH recorded AS (
-			INSERT INTO site_default_images (host, image_url)
-			SELECT ${host}, ${url} WHERE (SELECT count(*) FROM (${holders}) holder) >= ${SITE_DEFAULT_PREVIEW_PAGES - 1}
+			INSERT INTO site_default_images (host, image_hash)
+			SELECT ${host}, ${imageHash} WHERE (SELECT count(*) FROM (${holders}) holder) >= ${SITE_DEFAULT_PREVIEW_PAGES - 1}
 			ON CONFLICT DO NOTHING
 			RETURNING host
 		), cleared AS (
@@ -727,6 +767,26 @@ async function articlePreview(db: NodePgDatabase, resourceId: string, resource: 
 		SELECT 1 FROM recorded
 	`);
 	return recorded.rows.length ? NO_PREVIEW : preview;
+}
+
+/**
+ * A translation keeps its own copy of the original's pictures. Each takes what the original now says of where its
+ * picture is hosted and how large it is, which is no part of the text: a translation stays as it was made.
+ */
+export async function carryImagesToTranslations(db: NodePgDatabase, resourceId: string, tree: Root) {
+	const pictures = bodyImagePresentations(tree);
+	if (!pictures.size) return;
+	const { rows } = await db.execute<{ lang: string; tree: Root }>(sql`
+		SELECT lang, tree FROM resource_derivations
+		WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND tree IS NOT NULL
+	`);
+	for (const translation of rows) {
+		if (!presentBodyImages(translation.tree, pictures)) continue;
+		await db.execute(sql`
+			UPDATE resource_derivations SET tree = ${JSON.stringify(translation.tree)}::jsonb
+			WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND lang = ${translation.lang}
+		`);
+	}
 }
 
 /**

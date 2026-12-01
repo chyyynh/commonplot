@@ -7,14 +7,13 @@ import { defaultHandlers } from 'hast-util-to-mdast';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, PhrasingContent, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
-import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
+import { externalMediaUrl, LOOP_VIDEO_PATH, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { withoutPageHeading } from '../contracts/normalize-resource';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { embedOf } from '../contracts/resource-links';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
-import { rehostInlineImages } from '../services/image-rehosting';
 import { fetchPage } from '../services/page-fetcher';
 import { limitByteStream, responseError } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
@@ -24,7 +23,6 @@ import { readDiscourseTopic } from './discourse';
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
 const GENERIC_WEB_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36';
-const LOOP_VIDEO_PATH = /\.(?:mp4|webm|m4v|mov)$/i;
 const FOOTNOTE_TARGET = /^#fn:(.+)$/;
 const FOOTNOTE_ID = /^fn:(.+)$/;
 // Defuddle strips a site name it knows; pages without one keep it on the <title>
@@ -331,9 +329,7 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 	);
 	const html = decodeHtml(new Uint8Array(await new Response(body).arrayBuffer()), contentType);
 	const topic = await readDiscourseTopic(html, resolved.url);
-	const article = { ...(await acquireHtmlArticle(topic?.html ?? html, resolved.url)), ...topic?.read };
-	await rehostInlineImages(env.IMAGES, article.tree);
-	return article;
+	return { ...(await acquireHtmlArticle(topic?.html ?? html, resolved.url)), ...topic?.read };
 }
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */

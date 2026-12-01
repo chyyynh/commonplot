@@ -12,13 +12,14 @@ import { blobKey } from '../contracts/storage-keys';
 import { stageBoilerplate } from '../judge/boilerplate';
 import { stageLanguage } from '../judge/language';
 import { stageQuality } from '../judge/quality';
-import { stageResourceImages } from '../services/image-rehosting';
+import { deleteOwnedImages, stageResourceImages } from '../services/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../services/response';
 import { STORAGE_STEP, timedStep } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
 import { failRequests, judgeMonitorRequests } from '../store/requests';
 import {
 	claimAcquisitionFence,
+	claimImageOwner,
 	loadReacquisitionSource,
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
@@ -30,6 +31,12 @@ import { stagePaperPage } from './paper-page';
 import { stageResourceReferences } from './references';
 import { admitRequests } from './requests';
 import { admitTranslation } from './translation';
+
+/** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
+function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
+	if (target.kind === 'reacquire') return { existingId: target.resourceId };
+	return target.kind === 'storedBlob' && kind !== 'paper' ? { existingId: target.objectId } : {};
+}
 
 /** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
 const PAPER_PAGE_STEP = { retries: { limit: 1, delay: '30 seconds', backoff: 'constant' }, timeout: '5 minutes' } as const;
@@ -137,12 +144,21 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const cleaned = await stageBoilerplate(this.env, step, await stageResourceAcquisition(this.env, step, input, instanceId), instanceId);
 		// What a site adds to an article's page is gone before anything reads the article: its language, quality, images, links and cards.
 		const acquired = cleaned.resource;
-		const imageSources = resourceImageSources([acquired]);
+		// Images are kept for the Resource they belong to, so its id is settled before any is hosted.
+		const hostImages = async () => {
+			const owner = await step.do('claim-image-owner-v1', STORAGE_STEP, () =>
+				withCoreDb(this.env, (db) => claimImageOwner(db, existingResource(target, acquired.kind), acquired)),
+			);
+			// A site's default card is no page's own picture: it is not hosted.
+			const pictured = owner.siteDefaultPreview ? { ...acquired, previewImageUrl: null } : acquired;
+			const images = await stageResourceImages(this.env, step, instanceId, resourceImageSources(pictured, owner.resourceId));
+			return { ...owner, images };
+		};
 		// A monitor's entry is judged before its images are hosted, so a rejected one stores none. Whoever else asked chose it
 		// already: its images are hosted while its language is identified.
 		const [originalLang, earlyImages] = await Promise.all([
 			stageLanguage(this.env, step, acquired, instanceId),
-			target.requester === 'monitor' ? null : stageResourceImages(this.env, step, instanceId, imageSources),
+			target.requester === 'monitor' ? null : hostImages(),
 		]);
 		const resource = { ...acquired, originalLang };
 		const quality = target.requester === 'monitor' ? await stageQuality(this.env, step, resource, instanceId) : null;
@@ -157,7 +173,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		});
 		if (quality !== null && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
 			return { outcome: 'rejected', quality };
-		const persistenceTarget = await this.persistenceTarget(target, step, resource.kind);
+		const owned = earlyImages ?? (await hostImages());
+		const persistenceTarget = await this.persistenceTarget(target, step, resource.kind, owned.resourceId);
 		console.info({
 			tag: 'WORKFLOW',
 			msg: 'Starting',
@@ -167,7 +184,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			target_kind: target.kind,
 		});
 		const hosted = {
-			...withHostedImages(resource, earlyImages ?? (await stageResourceImages(this.env, step, instanceId, imageSources))),
+			...withHostedImages(owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource, owned.resourceId, owned.images),
 			qualityScore: quality,
 		};
 		const persistence = await step.do('persist-resolved-resource-v10', STORAGE_STEP, async () => ({
@@ -185,6 +202,10 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			writtenAt: Date.now(),
 		}));
 		if (persistence.outcome === 'superseded') return { outcome: 'superseded' };
+		// Another run wrote this Resource under its own id first, and this one's original was kept out: the images it
+		// hosted under the id it chose belong to no row.
+		if (owned.fresh && persistence.id !== owned.resourceId && persistence.outcome === 'kept')
+			await step.do('drop-unowned-images-v1', async () => ({ deleted: await deleteOwnedImages(this.env.IMAGES, owned.resourceId) }));
 		run.writtenAt = persistence.writtenAt;
 		await this.followUp(step, instanceId, hosted, persistence);
 		console.info({ tag: 'WORKFLOW', msg: 'Completed', resource_id: persistence.id, target_kind: target.kind });
@@ -253,10 +274,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		target: ResourceProcessingTarget,
 		step: WorkflowStep,
 		kind: ResourceKind,
+		newId: string,
 	): Promise<ResourcePersistenceTarget> {
 		switch (target.kind) {
 			case 'draft':
-				return { kind: 'draft' };
+				return { kind: 'draft', id: newId };
 			case 'reacquire':
 				return {
 					kind: 'existing',
@@ -268,7 +290,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					...(target.rederive ? { rederive: true } : {}),
 				};
 			case 'storedBlob':
-				return kind === 'paper' ? { kind: 'draft', uploadId: target.objectId } : { kind: 'upload', objectId: target.objectId };
+				return kind === 'paper' ? { kind: 'draft', id: newId, uploadId: target.objectId } : { kind: 'upload', objectId: target.objectId };
 		}
 	}
 

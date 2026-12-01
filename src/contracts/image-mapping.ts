@@ -1,16 +1,61 @@
 // Pure Resource image selection and Hosted Images URL mapping; Cloudflare I/O lives in image-rehosting.ts.
+import type { Image, Nodes, Root } from 'mdast';
 import type { ResourceCreator, ResourceKindMetadata } from './resource-kinds.ts';
 
 const PREVIEW_IMAGE_TARGET_WIDTH = 1200;
 const WORDPRESS_UPLOAD_PATH = /\/wp-content\/uploads\//i;
 
+/** A body's pictures hosted beyond this many stay where their page keeps them. */
+const MAX_BODY_IMAGES = 30;
+/** Core keeps a page's muted autoplay loop as an image of the video file, which is no picture to host. */
+export const LOOP_VIDEO_PATH = /\.(?:mp4|webm|m4v|mov)$/i;
+/** An image's public delivery address: Images' own, or on this machine the one `cf dev` serves its local store from. */
+const HOSTED_IMAGE_PATTERN =
+	/^(?:https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/__cf_local\/imagedelivery)\/[A-Za-z0-9._-]+\/public$/;
+
+export function isHostedImageUrl(url: string): boolean {
+	return HOSTED_IMAGE_PATTERN.test(url);
+}
+
 type ResourceImageFields = Readonly<{
 	creators: readonly ResourceCreator[];
 	kindMetadata: ResourceKindMetadata | null;
 	previewImageUrl: string | null;
+	tree: Root;
 }>;
 
+function bodyImages(node: Nodes, found: Image[] = []): Image[] {
+	if (node.type === 'image') found.push(node);
+	if ('children' in node) for (const child of node.children) bodyImages(child, found);
+	return found;
+}
+
+/** A body picture's source as it is hosted by; null for one Core hosts already, a video loop, or an address that is not the web's. */
+function bodyImageSource(image: Image): string | null {
+	if (isHostedImageUrl(image.url)) return null;
+	const url = normalizedResourceImageUrl(image.url);
+	return url && !LOOP_VIDEO_PATH.test(new URL(url).pathname) ? url : null;
+}
+
+/**
+ * Who a hosted image is kept for. Every image has one owner, so it is never shared and goes when its owner does:
+ * `creator` is what Images lists an owner's images by, and `prefix` starts their ids.
+ */
+export type ImageOwner = Readonly<{ creator: string; prefix: string }>;
+
+/** A Resource owns its preview, its attachments and the pictures Core makes for it. */
+export function resourceImageOwner(resourceId: string): ImageOwner {
+	return { creator: resourceId, prefix: `r-${resourceId}` };
+}
+
+/** What a key names owns the images kept for it: an account its avatar, a paper's arXiv id the figures cut from its PDF. */
+export function keyImageOwner(scheme: string, value: string): ImageOwner {
+	return { creator: `${scheme}:${value}`, prefix: `a-${scheme}-${value.replace(/[^A-Za-z0-9._-]/g, '_')}` };
+}
+
 export type HostedResourceImage = Readonly<{
+	/** Its owner's `creator`. */
+	owner: string;
 	deliveryUrl: string;
 	height: number | null;
 	sourceUrl: string;
@@ -45,31 +90,37 @@ export function normalizedResourceImageUrl(rawUrl: string | null | undefined, ba
 	return url.toString();
 }
 
-export type ResourceImageSources = Readonly<{ urls: readonly string[]; optional: ReadonlySet<string> }>;
+/** An image to host for its owner; an optional one is decoration, dropped when it cannot be hosted. */
+export type ResourceImageSource = Readonly<{ url: string; owner: ImageOwner; optional: boolean }>;
 
 /**
- * Every image the resources reference, in a stable order. A preview or avatar that nothing else uses is
- * optional: it is decoration, so a dead one is dropped instead of failing the resource.
+ * Every image the Resource `resourceId` references, in a stable order, each for its owner: the Resource's own, its
+ * body's pictures among them, and an avatar for its creator's account. A creator without an account has nowhere to keep one. A preview or avatar that
+ * nothing else uses is optional: it is decoration, so a dead one is dropped instead of failing the Resource.
  */
-export function resourceImageSources(resources: readonly ResourceImageFields[]): ResourceImageSources {
-	const urls = new Set<string>();
-	const required = new Set<string>();
-	const decorative = new Set<string>();
-	const add = (candidate: string | null | undefined, optional = false) => {
+export function resourceImageSources(resource: ResourceImageFields, resourceId: string): ResourceImageSource[] {
+	const sources = new Map<string, ResourceImageSource>();
+	const add = (candidate: string | null | undefined, owner: ImageOwner, optional = false) => {
 		if (candidate === null || candidate === undefined) return;
 		const url = normalizedResourceImageUrl(candidate);
 		if (!url) throw new TypeError('Resource image source URL is invalid');
-		urls.add(url);
-		(optional ? decorative : required).add(url);
+		const key = sourceKey(owner.creator, url);
+		sources.set(key, { url, owner, optional: optional && (sources.get(key)?.optional ?? true) });
 	};
-	for (const resource of resources) {
-		const attachments = attachmentUrls(resource.kindMetadata);
-		add(attachments[0]);
-		add(resource.previewImageUrl, true);
-		for (const url of attachments.slice(1)) add(url);
-		for (const creator of resource.creators) add(creator.avatarUrl, true);
-	}
-	return { urls: [...urls], optional: new Set([...decorative].filter((url) => !required.has(url))) };
+	const own = resourceImageOwner(resourceId);
+	const attachments = attachmentUrls(resource.kindMetadata);
+	add(attachments[0], own);
+	add(resource.previewImageUrl, own, true);
+	for (const url of attachments.slice(1)) add(url, own);
+	for (const { avatarUrl, account } of resource.creators) if (account) add(avatarUrl, keyImageOwner(account.platform, account.id), true);
+	// A body's pictures stay readable where their page keeps them, so each is optional, and only the first ones are hosted.
+	const pictures = new Set(bodyImages(resource.tree).flatMap((image) => bodyImageSource(image) ?? []));
+	for (const url of [...pictures].slice(0, MAX_BODY_IMAGES)) add(url, own, true);
+	return [...sources.values()];
+}
+
+function sourceKey(creator: string, url: string) {
+	return `${creator}\n${url}`;
 }
 
 function attachmentUrls(metadata: ResourceKindMetadata | null): string[] {
@@ -78,10 +129,18 @@ function attachmentUrls(metadata: ResourceKindMetadata | null): string[] {
 
 export type HostedPreview = Readonly<{ previewImageWidth: number | null; previewImageHeight: number | null }>;
 
-/** Substitute Hosted Images URLs for every source; a preview or avatar that could not be hosted is dropped. */
-export function withHostedImages<T extends ResourceImageFields>(resource: T, images: readonly HostedResourceImage[]): T & HostedPreview {
-	const bySource = new Map(images.map((image) => [image.sourceUrl, image]));
-	const hosted = (rawUrl: string) => bySource.get(normalizedResourceImageUrl(rawUrl) ?? '');
+/**
+ * Substitute Hosted Images URLs for every source of the Resource `resourceId`; a preview or avatar that could not be
+ * hosted is dropped. A body's picture keeps its address, which is what it is, and gains where it is hosted and its size.
+ */
+export function withHostedImages<T extends ResourceImageFields>(
+	resource: T,
+	resourceId: string,
+	images: readonly HostedResourceImage[],
+): T & HostedPreview {
+	const bySource = new Map(images.map((image) => [sourceKey(image.owner, image.sourceUrl), image]));
+	const hostedFor = (owner: ImageOwner, rawUrl: string) => bySource.get(sourceKey(owner.creator, normalizedResourceImageUrl(rawUrl) ?? ''));
+	const hosted = (rawUrl: string) => hostedFor(resourceImageOwner(resourceId), rawUrl);
 	const required = (rawUrl: string) => {
 		const image = hosted(rawUrl);
 		if (!image) throw new TypeError('Resource image was not hosted');
@@ -89,10 +148,20 @@ export function withHostedImages<T extends ResourceImageFields>(resource: T, ima
 	};
 	const metadata = resource.kindMetadata;
 	const preview = resource.previewImageUrl === null ? undefined : hosted(resource.previewImageUrl);
+	const pictures = new Map<string, ImagePresentation>();
+	for (const image of bodyImages(resource.tree)) {
+		const copy = hosted(image.url);
+		if (copy && bodyImageSource(image)) pictures.set(image.url, presentation(copy.deliveryUrl, copy.width, copy.height));
+	}
+	// A new tree: the Markdown of the one acquired is already kept by its object.
+	const tree = pictures.size ? structuredClone(resource.tree) : resource.tree;
+	if (pictures.size) presentBodyImages(tree, pictures);
 	return {
 		...resource,
+		tree,
 		creators: resource.creators.map(({ avatarUrl, ...creator }) => {
-			const avatar = avatarUrl === undefined ? undefined : hosted(avatarUrl);
+			const { account } = creator;
+			const avatar = avatarUrl === undefined || !account ? undefined : hostedFor(keyImageOwner(account.platform, account.id), avatarUrl);
 			return avatar ? { ...creator, avatarUrl: avatar.deliveryUrl } : creator;
 		}),
 		kindMetadata:
@@ -107,3 +176,33 @@ export function withHostedImages<T extends ResourceImageFields>(resource: T, ima
 
 /** A paper card's image: about the top half of a first page, large enough for a card on a dense screen. */
 export const PAPER_PAGE_SIZE = { width: 640, height: 414 } as const;
+
+/** Where a body's picture is hosted and how large it is: what a reader needs to hold its place before it loads. */
+type ImagePresentation = Pick<Image, 'hosted' | 'width' | 'height'>;
+
+function presentation(hosted: string | undefined, width: number | null | undefined, height: number | null | undefined): ImagePresentation {
+	return { ...(hosted ? { hosted } : {}), ...(width && height ? { width, height } : {}) };
+}
+
+/** What `tree`'s pictures say of where they are hosted and their size, by their address. */
+export function bodyImagePresentations(tree: Root): Map<string, ImagePresentation> {
+	const pictures = new Map<string, ImagePresentation>();
+	for (const image of bodyImages(tree)) {
+		const shown = presentation(image.hosted, image.width, image.height);
+		if (Object.keys(shown).length) pictures.set(image.url, shown);
+	}
+	return pictures;
+}
+
+/** Gives `tree`'s pictures what `pictures` says of theirs, and says whether any changed. */
+export function presentBodyImages(tree: Root, pictures: ReadonlyMap<string, ImagePresentation>): boolean {
+	let changed = false;
+	for (const image of bodyImages(tree)) {
+		const shown = pictures.get(image.url);
+		if (!shown || (image.hosted === shown.hosted && image.width === shown.width && image.height === shown.height)) continue;
+		for (const field of ['hosted', 'width', 'height'] as const) delete image[field];
+		Object.assign(image, shown);
+		changed = true;
+	}
+	return changed;
+}
