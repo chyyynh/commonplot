@@ -2,23 +2,25 @@ import { hash } from 'node:crypto';
 // Shared media rehosting for every Resource platform; this is not the image Resource kind adapter.
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
-import type { Image, Nodes, Parents, Root } from 'mdast';
 import pLimit from 'p-limit';
-import { type HostedResourceImage, PAPER_PAGE_SIZE, type ResourceImageSources } from '../contracts/image-mapping';
+import {
+	type HostedResourceImage,
+	type ImageOwner,
+	PAPER_PAGE_SIZE,
+	type ResourceImageSource,
+	resourceImageOwner,
+} from '../contracts/image-mapping';
 import { crawlerUserAgent, errorMessage, fetchOk, limitByteStream } from './response';
 
 const REHOST_TIMEOUT_MS = 8_000;
 // Hosted Images rejects larger uploads.
 const MAX_SOURCE_IMAGE_BYTES = 10 * 1024 * 1024;
 const SOURCE_USER_AGENT = crawlerUserAgent('commonplot-media-rehost');
+const IMAGE_LIST_PAGE = 100;
 const NULL_IMAGE_DIMENSIONS = { height: null, width: null } as const;
-const MAX_INLINE_IMAGES = 20;
-const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
-const IMAGE_UPLOAD_CONCURRENCY = 4;
-const INLINE_RASTER_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,([a-z0-9+/=]+)$/i;
 /** An image's public delivery address: Images' own, or on this machine the one `cf dev` serves its local store from. */
 const HOSTED_RESOURCE_IMAGE_PATTERN =
-	/^(?:https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/__cf_local\/imagedelivery)\/resource-[a-f0-9]{64}\/public$/;
+	/^(?:https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/__cf_local\/imagedelivery)\/[A-Za-z0-9._-]+\/public$/;
 
 type ImageDimensions = Readonly<Pick<HostedResourceImage, 'height' | 'width'>>;
 
@@ -100,14 +102,23 @@ async function hostedImage(images: ImagesBinding, imageId: string): Promise<Imag
 
 type ImageUpload = Readonly<{ bytes: ArrayBuffer; filename: string; metadata?: Record<string, unknown> }>;
 
-/** The image stored under `imageId`, uploaded from `load` only when it is missing. */
-async function storedImage(images: ImagesBinding, imageId: string, load: () => Promise<ImageUpload>): Promise<ImageMetadata> {
+/**
+ * The image `name` of `owner`, uploaded from `load` only when it is missing. Its id starts with its owner's prefix, a
+ * single path segment (the local store reads an id up to its first slash), and `creator` is what lists an owner's images.
+ */
+async function storedImage(
+	images: ImagesBinding,
+	owner: ImageOwner,
+	name: string,
+	load: () => Promise<ImageUpload>,
+): Promise<ImageMetadata> {
+	const imageId = `${owner.prefix}-${name}`;
 	const existing = await hostedImage(images, imageId);
 	if (existing) return existing;
 	const startedAt = performance.now();
 	const { bytes, filename, metadata } = await load();
 	try {
-		const image = await images.hosted.upload(bytes, { id: imageId, filename, metadata, requireSignedURLs: false });
+		const image = await images.hosted.upload(bytes, { id: imageId, creator: owner.creator, filename, metadata, requireSignedURLs: false });
 		console.info({
 			tag: 'RESOURCE_IMAGE',
 			event: 'original_ready',
@@ -125,7 +136,7 @@ async function storedImage(images: ImagesBinding, imageId: string, load: () => P
 
 /** One stored page per paper and PDF, so another PDF renders anew; `render` runs only when it is missing. */
 export async function hostedPaperPage(images: ImagesBinding, resourceId: string, pdf: string, render: () => Promise<ArrayBuffer>) {
-	const image = await storedImage(images, `resource-${hash('sha256', `paper-page-v2:${resourceId}:${pdf}`, 'hex')}`, async () => ({
+	const image = await storedImage(images, resourceImageOwner(resourceId), hash('sha256', `paper-page-v2:${pdf}`, 'hex'), async () => ({
 		bytes: await render(),
 		filename: 'paper-page.png',
 		metadata: { resourceId, ...PAPER_PAGE_SIZE },
@@ -133,20 +144,20 @@ export async function hostedPaperPage(images: ImagesBinding, resourceId: string,
 	return { deliveryUrl: deliveryUrl(image), ...PAPER_PAGE_SIZE };
 }
 
-/** One stored copy per source URL (already normalized by `resourceImageSources`), so acquiring a Resource again reuses its images. */
-async function rehostResourceImage(images: ImagesBinding, sourceUrl: string): Promise<HostedResourceImage> {
-	const image = await storedImage(images, `resource-${hash('sha256', sourceUrl, 'hex')}`, async () => {
+/** One stored copy per owner and source URL (already normalized by `resourceImageSources`), so acquiring a Resource again reuses its images. */
+async function rehostResourceImage(images: ImagesBinding, { url: sourceUrl, owner }: ResourceImageSource): Promise<HostedResourceImage> {
+	const image = await storedImage(images, owner, hash('sha256', sourceUrl, 'hex'), async () => {
 		const bytes = await fetchImageSource(sourceUrl);
 		const dimensions = await probeImageDimensions(images, new Blob([bytes]).stream(), sourceUrl);
 		const filename = new URL(sourceUrl).pathname.split('/').filter(Boolean).at(-1)?.slice(0, 180) || 'resource-image';
 		return { bytes, filename, metadata: { sourceUrl, ...dimensions } };
 	});
-	return { deliveryUrl: deliveryUrl(image), sourceUrl, ...(await hostedDimensions(images, image, sourceUrl)) };
+	return { owner: owner.creator, deliveryUrl: deliveryUrl(image), sourceUrl, ...(await hostedDimensions(images, image, sourceUrl)) };
 }
 
-/** An image Core made itself, such as a figure cropped from a PDF, as a hosted one: stored once by its bytes. */
-export async function hostImageBytes(images: ImagesBinding, bytes: Uint8Array, filename: string): Promise<string> {
-	const image = await storedImage(images, `resource-${hash('sha256', bytes, 'hex')}`, async () => ({
+/** An image Core made itself, such as a figure cropped from a PDF, as a hosted one of `owner`: stored once by its bytes. */
+export async function hostImageBytes(images: ImagesBinding, owner: ImageOwner, bytes: Uint8Array, filename: string): Promise<string> {
+	const image = await storedImage(images, owner, hash('sha256', bytes, 'hex'), async () => ({
 		// A copy: a Node buffer may be a view of a larger pooled one.
 		bytes: bytes.slice().buffer,
 		filename,
@@ -154,94 +165,40 @@ export async function hostImageBytes(images: ImagesBinding, bytes: Uint8Array, f
 	return deliveryUrl(image);
 }
 
-function markdownImages(node: Nodes, found: Image[] = []): Image[] {
-	if (node.type === 'image') found.push(node);
-	if ('children' in node) for (const child of node.children) markdownImages(child, found);
-	return found;
-}
-
-/**
- * Pages can embed images as `data:` URIs, which have no source to link. Hosted Images keeps
- * the first bounded set of raster images, rewritten in `tree`; the rest are dropped from it.
- */
-export async function rehostInlineImages(images: ImagesBinding, tree: Root): Promise<void> {
-	const inline = markdownImages(tree).filter((image) => image.url.startsWith('data:'));
-	if (!inline.length) return;
-	const kept = [
-		...new Set(
-			inline.flatMap((image) => {
-				const base64 = INLINE_RASTER_IMAGE.exec(image.url)?.[1];
-				return base64 && Buffer.byteLength(base64, 'base64') <= MAX_INLINE_IMAGE_BYTES ? [image.url] : [];
-			}),
-		),
-	].slice(0, MAX_INLINE_IMAGES);
-	const limit = pLimit(IMAGE_UPLOAD_CONCURRENCY);
-	const uploads = await Promise.all(
-		kept.map((dataUrl) =>
-			limit(async () => {
-				const bytes = new Uint8Array(Buffer.from(INLINE_RASTER_IMAGE.exec(dataUrl)![1]!, 'base64'));
-				// Content-addressed, so the same embedded image is stored once however often it is acquired.
-				// An image Images cannot read or store is dropped alone; the page still reads.
-				const url = await storedImage(images, `resource-${hash('sha256', bytes, 'hex')}`, async () => ({
-					bytes: bytes.buffer,
-					filename: 'inline-image',
-				}))
-					.then(deliveryUrl)
-					.catch((error: unknown) => {
-						console.warn({
-							tag: 'RESOURCE_IMAGE',
-							event: 'inline_image_failed',
-							error: errorMessage(error),
-						});
-						return null;
-					});
-				return url ? [[dataUrl, url] as const] : [];
-			}),
-		),
-	);
-	const hosted = new Map(uploads.flat());
-	let dropped = 0;
-	const rewrite = (node: Parents) => {
-		node.children = (node.children as Nodes[]).flatMap((child): Nodes[] => {
-			if (child.type === 'image' && child.url.startsWith('data:')) {
-				const url = hosted.get(child.url);
-				if (!url) {
-					dropped += 1;
-					return [];
-				}
-				child.url = url;
-			}
-			if ('children' in child) rewrite(child);
-			return [child];
-		}) as typeof node.children;
-	};
-	rewrite(tree);
-	console.info({ tag: 'RESOURCE_IMAGE', event: 'inline_images_rehosted', hosted: hosted.size, dropped });
+/** Deletes every image kept for the owner `creator`, and says how many there were. */
+export async function deleteOwnedImages(images: ImagesBinding, creator: string): Promise<number> {
+	let deleted = 0;
+	for (;;) {
+		// Each page is deleted before the next is listed, so the list is always what remains.
+		const page = await images.hosted.list({ creator, limit: IMAGE_LIST_PAGE });
+		for (const { id } of page.images) if (await images.hosted.image(id).delete()) deleted += 1;
+		if (page.listComplete || !page.images.length) return deleted;
+	}
 }
 
 export async function stageResourceImages(
 	env: CoreEnv,
 	step: WorkflowStep,
 	processingId: string,
-	{ urls: sourceUrls, optional }: ResourceImageSources,
+	sources: readonly ResourceImageSource[],
 ): Promise<HostedResourceImage[]> {
-	if (sourceUrls.length === 0) return [];
+	if (sources.length === 0) return [];
 	// Step names follow source order, so replay stays deterministic however the pool interleaves.
-	const images = await pLimit(3).map(sourceUrls, (url, index) =>
+	const images = await pLimit(3).map(sources, (source, index) =>
 		step
 			.do(
-				`rehost-resource-image-v4-${index}`,
+				`rehost-resource-image-v5-${index}`,
 				// An optional image (a preview or avatar) is tried once; nothing waits on it.
-				{ retries: { limit: optional.has(url) ? 0 : 3, delay: '5 seconds', backoff: 'exponential' }, timeout: '10 minutes' },
-				() => rehostResourceImage(env.IMAGES, url),
+				{ retries: { limit: source.optional ? 0 : 3, delay: '5 seconds', backoff: 'exponential' }, timeout: '10 minutes' },
+				() => rehostResourceImage(env.IMAGES, source),
 			)
 			.catch((error: unknown) => {
-				if (!optional.has(url)) throw error;
+				if (!source.optional) throw error;
 				console.warn({
 					tag: 'RESOURCE_IMAGE',
 					event: 'optional_image_skipped',
 					processing_id: processingId,
-					source_host: new URL(url).hostname,
+					source_host: new URL(source.url).hostname,
 					error: errorMessage(error),
 				});
 				return null;

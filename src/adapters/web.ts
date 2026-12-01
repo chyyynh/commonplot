@@ -14,7 +14,6 @@ import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { embedOf } from '../contracts/resource-links';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
-import { rehostInlineImages } from '../services/image-rehosting';
 import { fetchPage } from '../services/page-fetcher';
 import { limitByteStream, responseError } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
@@ -331,9 +330,7 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 	);
 	const html = decodeHtml(new Uint8Array(await new Response(body).arrayBuffer()), contentType);
 	const topic = await readDiscourseTopic(html, resolved.url);
-	const article = { ...(await acquireHtmlArticle(topic?.html ?? html, resolved.url)), ...topic?.read };
-	await rehostInlineImages(env.IMAGES, article.tree);
-	return article;
+	return { ...(await acquireHtmlArticle(topic?.html ?? html, resolved.url)), ...topic?.read };
 }
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */

@@ -79,24 +79,21 @@ const check = (name, ok, detail) => {
 
 // 1. A new draft, then the same step again.
 const importA = crypto.randomUUID();
+// The id a run chooses before it hosts the draft's images.
+const draftA = { kind: 'draft', id: crypto.randomUUID() };
 const [leadA] = await recordRequests(db, [{ requester: 'user', id: importA, userId: users[0], target: { kind: 'draft', url } }]);
-const first = await persistResolvedResource(db, hosted('hello world, the first text'), { kind: 'draft' }, leadA.id, leadA.workflowId, blob);
-const again = await persistResolvedResource(db, hosted('hello world, the first text'), { kind: 'draft' }, leadA.id, leadA.workflowId, blob);
+const first = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId, blob);
+const again = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId, blob);
 check('draft: first run writes', first.outcome === 'written' && first.imports[0] === importA && first.derivations.length > 0, view(first));
+check('draft: a new row takes the id its run chose', first.id === draftA.id, { chosen: draftA.id, written: first.id });
 check('draft: replay answers the same', same(first, again), { first: view(first), again: view(again) });
 
 // 2. Another user's import of the same URL keeps the original; its replay names only that import.
 const importB = crypto.randomUUID();
+const draftB = { kind: 'draft', id: crypto.randomUUID() };
 const [leadB] = await recordRequests(db, [{ requester: 'user', id: importB, userId: users[1], target: { kind: 'draft', url } }]);
-const kept = await persistResolvedResource(db, hosted('hello world, the first text'), { kind: 'draft' }, leadB.id, leadB.workflowId, blob);
-const keptAgain = await persistResolvedResource(
-	db,
-	hosted('hello world, the first text'),
-	{ kind: 'draft' },
-	leadB.id,
-	leadB.workflowId,
-	blob,
-);
+const kept = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId, blob);
+const keptAgain = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId, blob);
 check(
 	'kept: second import keeps',
 	kept.outcome === 'kept' && kept.imports.length === 1 && kept.imports[0] === importB && kept.derivations.length === 0,

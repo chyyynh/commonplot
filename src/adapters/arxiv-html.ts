@@ -5,6 +5,7 @@ import { toText } from 'hast-util-to-text';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Nodes, Parents, PhrasingContent, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
+import { keyImageOwner } from '../contracts/image-mapping';
 import { type Container, captionedFigure, carried, citeOf, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
@@ -431,7 +432,7 @@ async function stagePdfFigures(env: CoreEnv, step: WorkflowStep, arxivId: string
 	const figures = figuresWithoutPictures(tree);
 	if (!figures.size) return;
 	try {
-		const hosted = await stepJson(step, 'arxiv-pdf-figures-v1', PDF_FIGURES_STEP, async () => {
+		const hosted = await stepJson(step, 'arxiv-pdf-figures-v2', PDF_FIGURES_STEP, async () => {
 			const response = await fetchOk(`https://arxiv.org/pdf/${arxivId}`, {
 				label: 'arXiv PDF request',
 				timeoutMs: ARXIV_HTML_TIMEOUT_MS,
@@ -440,7 +441,14 @@ async function stagePdfFigures(env: CoreEnv, step: WorkflowStep, arxivId: string
 			});
 			if (!response.body) throw new Error('arXiv PDF response has no body');
 			const body = limitByteStream(response.body, MAX_PDF_BYTES, () => new NonRetryableError(`arXiv PDF exceeded ${MAX_PDF_BYTES} bytes`));
-			return hostPdfFigures(env, await new Response(body).arrayBuffer(), [...figures.keys()], `arXiv PDF ${arxivId}`);
+			// The paper is known here by its arXiv id alone, so that is who the figures are kept for.
+			return hostPdfFigures(
+				env,
+				keyImageOwner('arxiv', arxivId),
+				await new Response(body).arrayBuffer(),
+				[...figures.keys()],
+				`arXiv PDF ${arxivId}`,
+			);
 		});
 		for (const [name, figure] of figures) {
 			const url = hosted[name];

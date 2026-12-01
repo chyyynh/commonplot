@@ -3,6 +3,7 @@ import { hash } from 'node:crypto';
 import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { ReadDocument } from '../contracts/acquired-resource.ts';
+import type { ImageOwner } from '../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../contracts/paper-identity.ts';
 import { blobKey, storedPdfCropUrlPrefix, structuredPdfCropKey, structuredPdfDocumentKey, PDF_MIME } from '../contracts/storage-keys.ts';
 import { coreExports } from '../exports.ts';
@@ -141,11 +142,12 @@ export async function renderPdfArea(
 
 /**
  * The pictures of a PDF's numbered figures (`Figure 3`), cropped from its pages and hosted as images, for a paper read
- * from a rendering that could not draw them. A figure of panels is one picture, the box around them. The PDF is read
- * and let go: nothing of it is stored.
+ * from a rendering that could not draw them, kept for `owner`. A figure of panels is one picture, the box around them.
+ * The PDF is read and let go: nothing of it is stored.
  */
 export async function hostPdfFigures(
 	env: CoreEnv,
+	owner: ImageOwner,
 	pdf: ArrayBuffer,
 	figureIds: readonly string[],
 	sourceLabel: string,
@@ -178,7 +180,7 @@ export async function hostPdfFigures(
 			if (!figureId) continue;
 			// One figure that cannot be drawn or stored leaves the others theirs.
 			try {
-				hosted[figureId] = await hostImageBytes(env.IMAGES, cropRowPng(row), 'figure.png');
+				hosted[figureId] = await hostImageBytes(env.IMAGES, owner, cropRowPng(row), 'figure.png');
 			} catch (error) {
 				console.warn({ tag: 'PDF_PARSE', event: 'pdf_figure_failed', source: sourceLabel, figure: figureId, error: errorMessage(error) });
 			}
