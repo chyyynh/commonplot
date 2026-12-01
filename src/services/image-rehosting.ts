@@ -6,6 +6,7 @@ import pLimit from 'p-limit';
 import {
 	type HostedResourceImage,
 	type ImageOwner,
+	isHostedImageUrl,
 	PAPER_PAGE_SIZE,
 	type ResourceImageSource,
 	resourceImageOwner,
@@ -18,9 +19,6 @@ const MAX_SOURCE_IMAGE_BYTES = 10 * 1024 * 1024;
 const SOURCE_USER_AGENT = crawlerUserAgent('commonplot-media-rehost');
 const IMAGE_LIST_PAGE = 100;
 const NULL_IMAGE_DIMENSIONS = { height: null, width: null } as const;
-/** An image's public delivery address: Images' own, or on this machine the one `cf dev` serves its local store from. */
-const HOSTED_RESOURCE_IMAGE_PATTERN =
-	/^(?:https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/__cf_local\/imagedelivery)\/[A-Za-z0-9._-]+\/public$/;
 
 type ImageDimensions = Readonly<Pick<HostedResourceImage, 'height' | 'width'>>;
 
@@ -44,7 +42,7 @@ async function fetchImageSource(sourceUrl: string): Promise<ArrayBuffer> {
 
 function deliveryUrl(image: ImageMetadata): string {
 	const hosted = image.variants.find((variant) => variant.endsWith(`/${image.id}/public`))?.trim();
-	if (!hosted || !HOSTED_RESOURCE_IMAGE_PATTERN.test(hosted)) throw new Error('images_write_invalid: public delivery variant missing');
+	if (!hosted || !isHostedImageUrl(hosted)) throw new Error('images_write_invalid: public delivery variant missing');
 	return hosted;
 }
 
@@ -71,7 +69,7 @@ async function probeImageDimensions(
 		console.warn({
 			tag: 'RESOURCE_IMAGE',
 			event: 'dimensions_unavailable',
-			source_host: new URL(sourceUrl).hostname,
+			source_host: URL.parse(sourceUrl)?.hostname ?? sourceUrl,
 			error: errorMessage(error),
 		});
 		return NULL_IMAGE_DIMENSIONS;
@@ -156,13 +154,15 @@ async function rehostResourceImage(images: ImagesBinding, { url: sourceUrl, owne
 }
 
 /** An image Core made itself, such as a figure cropped from a PDF, as a hosted one of `owner`: stored once by its bytes. */
-export async function hostImageBytes(images: ImagesBinding, owner: ImageOwner, bytes: Uint8Array, filename: string): Promise<string> {
+export async function hostImageBytes(images: ImagesBinding, owner: ImageOwner, bytes: Uint8Array, filename: string) {
 	const image = await storedImage(images, owner, hash('sha256', bytes, 'hex'), async () => ({
 		// A copy: a Node buffer may be a view of a larger pooled one.
 		bytes: bytes.slice().buffer,
 		filename,
+		metadata: await probeImageDimensions(images, new Blob([bytes.slice()]).stream(), filename),
 	}));
-	return deliveryUrl(image);
+	const meta = image.meta ?? {};
+	return { url: deliveryUrl(image), width: storedDimension(meta.width), height: storedDimension(meta.height) };
 }
 
 /** Deletes every image kept for the owner `creator`, and says how many there were. */

@@ -451,11 +451,16 @@ async function stagePdfFigures(env: CoreEnv, step: WorkflowStep, arxivId: string
 			);
 		});
 		for (const [name, figure] of figures) {
-			const url = hosted[name];
-			if (!url) continue;
+			const picture = hosted[name];
+			if (!picture) continue;
+			const { url, width, height } = picture;
 			const caption = figure.children.find((child) => child.type === 'caption');
 			const alt = caption ? cleanText(toString(caption)).slice(0, MAX_FIGURE_ALT_CHARS) : name;
-			figure.children.unshift({ type: 'paragraph', children: [{ type: 'image', url, alt }] });
+			// The picture is Core's own, so its address is the hosted one.
+			figure.children.unshift({
+				type: 'paragraph',
+				children: [{ type: 'image', url, alt, ...(width && height ? { width, height } : {}) }],
+			});
 		}
 	} catch (error) {
 		console.warn({ tag: 'PAPER_CONTENT', event: 'arxiv_pdf_figures_failed', arxiv_id: arxivId, error: errorMessage(error) });

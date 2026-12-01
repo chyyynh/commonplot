@@ -7,7 +7,7 @@ import { defaultHandlers } from 'hast-util-to-mdast';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, PhrasingContent, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
-import { externalMediaUrl, normalizedResourceImageUrl } from '../contracts/image-mapping';
+import { externalMediaUrl, LOOP_VIDEO_PATH, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { withoutPageHeading } from '../contracts/normalize-resource';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
@@ -23,7 +23,6 @@ import { readDiscourseTopic } from './discourse';
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
 const GENERIC_WEB_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36';
-const LOOP_VIDEO_PATH = /\.(?:mp4|webm|m4v|mov)$/i;
 const FOOTNOTE_TARGET = /^#fn:(.+)$/;
 const FOOTNOTE_ID = /^fn:(.+)$/;
 // Defuddle strips a site name it knows; pages without one keep it on the <title>

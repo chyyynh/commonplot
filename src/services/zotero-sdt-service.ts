@@ -140,6 +140,8 @@ export async function renderPdfArea(
 	throw new Error('Zotero crop batch returned nothing');
 }
 
+type HostedFigure = Awaited<ReturnType<typeof hostImageBytes>>;
+
 /**
  * The pictures of a PDF's numbered figures (`Figure 3`), cropped from its pages and hosted as images, for a paper read
  * from a rendering that could not draw them, kept for `owner`. A figure of panels is one picture, the box around them.
@@ -151,7 +153,7 @@ export async function hostPdfFigures(
 	pdf: ArrayBuffer,
 	figureIds: readonly string[],
 	sourceLabel: string,
-): Promise<Record<string, string>> {
+): Promise<Record<string, HostedFigure>> {
 	const stream = () => new Blob([pdf]).stream();
 	const document = await parsePdfArtifactStream(stream(), pdf.byteLength, sourceLabel);
 	const { crops } = normalizeStructuredPdf(document, '');
@@ -172,7 +174,7 @@ export async function hostPdfFigures(
 	});
 	// The container names a crop by a plain token, so each area goes by its place in the list.
 	const named = areas.map(({ figureId: _figureId, ...area }, index) => ({ id: `figure-${index}`, ...area }));
-	const hosted: Record<string, string> = {};
+	const hosted: Record<string, HostedFigure> = {};
 	for (let offset = 0; offset < areas.length; offset += CROP_BATCH_SIZE) {
 		for await (const value of await requestCropRows(stream(), pdf.byteLength, named.slice(offset, offset + CROP_BATCH_SIZE))) {
 			const row = value as Record<string, unknown>;
