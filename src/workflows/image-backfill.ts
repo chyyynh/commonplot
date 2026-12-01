@@ -129,7 +129,9 @@ export class ImageBackfillWorkflow extends WorkflowEntrypoint<CoreEnv, ImageBack
 }
 
 const REFERENCE_PAGE = 200;
-const LIST_PAGE = 100;
+/** As many as a step may delete within its subrequests: one to list them and one for each. */
+const LIST_PAGE = 500;
+const DELETE_CONCURRENCY = 8;
 /** More ownerless images still shown than this, and the backfill has not run: nothing is deleted. */
 const MAX_REFERENCED = 5000;
 
@@ -159,14 +161,13 @@ export class LegacyImagePurgeWorkflow extends WorkflowEntrypoint<CoreEnv, Legacy
 		for (let page = 0, cursor: string | undefined; ; page++) {
 			const done: typeof counts & { next?: string } = await step.do(`purge-${page}`, PAGE_STEP, async () => {
 				const list = await this.env.IMAGES.hosted.list({ limit: LIST_PAGE, sortOrder: 'asc', ...(cursor ? { cursor } : {}) });
-				const page = { listed: 0, kept: 0, deleted: 0 };
-				for (const image of list.images) {
-					// An owned image names its owner; Web's account avatars are not `resource-`.
-					if (image.creator || !/^resource-[a-f0-9]{64}$/.test(image.id)) continue;
-					page.listed += 1;
-					if (kept.has(image.id)) page.kept += 1;
-					else if (dryRun || (await this.env.IMAGES.hosted.image(image.id).delete())) page.deleted += 1;
-				}
+				// An owned image names its owner; Web's account avatars are not `resource-`.
+				const ownerless = list.images.filter((image) => !image.creator && /^resource-[a-f0-9]{64}$/.test(image.id));
+				const unshown = ownerless.filter((image) => !kept.has(image.id));
+				const gone = dryRun
+					? unshown.map(() => true)
+					: await pLimit(DELETE_CONCURRENCY).map(unshown, (image) => this.env.IMAGES.hosted.image(image.id).delete());
+				const page = { listed: ownerless.length, kept: ownerless.length - unshown.length, deleted: gone.filter(Boolean).length };
 				return { ...page, ...(list.listComplete || !list.cursor ? {} : { next: list.cursor }) };
 			});
 			for (const key of ['listed', 'kept', 'deleted'] as const) counts[key] += done[key];
