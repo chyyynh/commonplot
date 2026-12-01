@@ -22,6 +22,7 @@ const ImageBackfillOptionsSchema = z.strictObject({
 	after: z.uuid().optional(),
 	through: z.uuid().optional(),
 	limit: z.int().positive().optional(),
+	avatars: z.boolean().optional(),
 	purge: z.boolean().optional(),
 	dryRun: z.boolean().optional(),
 });
@@ -143,7 +144,9 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	 * Starts a run that gives stored Resources and accounts their own images, or with `purge` one that deletes the
 	 * ownerless images nothing shows after that (`dryRun`, the default, only counts them). Returns the run's id.
 	 */
-	async startImageBackfill(options: { after?: string; through?: string; limit?: number; purge?: boolean; dryRun?: boolean } = {}) {
+	async startImageBackfill(
+		options: { after?: string; through?: string; limit?: number; avatars?: boolean; purge?: boolean; dryRun?: boolean } = {},
+	) {
 		const { purge, dryRun, ...range } = ImageBackfillOptionsSchema.parse(options);
 		const run = purge
 			? await coreExports.LegacyImagePurgeWorkflow.create({ params: { dryRun: dryRun !== false } })

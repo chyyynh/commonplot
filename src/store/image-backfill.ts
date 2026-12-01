@@ -1,7 +1,8 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
-import { presentBodyImages } from '../contracts/image-mapping';
+import { presentBodyImages, relocateBodyImages } from '../contracts/image-mapping';
+import { stringifyMarkdown } from '../contracts/markdown';
 import type { ResourceKindMetadata } from '../contracts/resource-kinds';
 import { carryImagesToTranslations } from './resources';
 
@@ -17,8 +18,11 @@ export async function loadImageBackfillPage(db: NodePgDatabase, after: string | 
 		preview: string | null;
 		kindMetadata: ResourceKindMetadata | null;
 		tree: Root | null;
+		textHash: string | null;
+		arxivId: string | null;
 	}>(sql`
-		SELECT resource.id::text, resource.og_image_url AS preview, resource.kind_metadata AS "kindMetadata",
+		SELECT resource.id::text, resource.og_image_url AS preview, resource.kind_metadata AS "kindMetadata", resource.text_hash AS "textHash",
+		       (SELECT key.value FROM resource_keys key WHERE key.resource_id = resource.id AND key.scheme = 'arxiv' LIMIT 1) AS "arxivId",
 		       (SELECT body.tree FROM resource_content body WHERE body.resource_id = resource.id) AS tree
 		FROM resources resource
 		WHERE (${after}::uuid IS NULL OR resource.id > ${after}::uuid) AND (${through}::uuid IS NULL OR resource.id <= ${through}::uuid)
@@ -66,6 +70,56 @@ export async function writeBackfilledImages(
 		if (presentBodyImages(tree, pictures))
 			await tx.execute(sql`UPDATE resource_content SET tree = ${JSON.stringify(tree)}::jsonb WHERE resource_id = ${resourceId}::uuid`);
 		await carryImagesToTranslations(tx, resourceId, tree);
+	});
+}
+
+/**
+ * Moves the pictures of a body whose own address is an ownerless image, a figure Core cut from a PDF, to the copies
+ * `moved` names, in the original and its translations. A picture's address is part of the text, so the text's hash
+ * changes with it; what was derived from the text read nothing of a picture's address and now names the new hash,
+ * so no card or translation is made again. False when the original changed since `textHash`.
+ */
+export async function relocateStoredBodyImages(
+	db: NodePgDatabase,
+	resourceId: string,
+	textHash: string,
+	moved: ReadonlyMap<string, string>,
+) {
+	return db.transaction(async (tx) => {
+		const stored = await tx.execute<{ textHash: string | null }>(
+			sql`SELECT text_hash AS "textHash" FROM resources WHERE id = ${resourceId}::uuid FOR UPDATE`,
+		);
+		if (stored.rows[0]?.textHash !== textHash) return false;
+		const body = await tx.execute<{ tree: Root }>(
+			sql`SELECT tree FROM resource_content WHERE resource_id = ${resourceId}::uuid FOR UPDATE`,
+		);
+		const tree = body.rows[0]?.tree;
+		if (!tree || !relocateBodyImages(tree, moved)) return false;
+		const content = stringifyMarkdown(tree);
+		await tx.execute(sql`
+			UPDATE resource_content SET (tree, characters) = (${JSON.stringify(tree)}::jsonb, char_length(${content}::text))
+			WHERE resource_id = ${resourceId}::uuid
+		`);
+		await tx.execute(sql`
+			UPDATE resources SET text_hash = MD5(jsonb_build_array(original_lang, title, ${content}::text)::text) WHERE id = ${resourceId}::uuid
+		`);
+		await tx.execute(sql`
+			UPDATE resource_derivations derivation SET input_hash = resource.text_hash
+			FROM resources resource
+			WHERE resource.id = ${resourceId}::uuid AND derivation.resource_id = resource.id AND derivation.input_hash = ${textHash}
+		`);
+		const translations = await tx.execute<{ lang: string; tree: Root }>(sql`
+			SELECT lang, tree FROM resource_derivations
+			WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND tree IS NOT NULL
+		`);
+		for (const translation of translations.rows) {
+			if (!relocateBodyImages(translation.tree, moved)) continue;
+			await tx.execute(sql`
+				UPDATE resource_derivations SET tree = ${JSON.stringify(translation.tree)}::jsonb
+				WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND lang = ${translation.lang}
+			`);
+		}
+		return true;
 	});
 }
 
