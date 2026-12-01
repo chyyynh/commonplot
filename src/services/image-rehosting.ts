@@ -165,6 +165,27 @@ export async function hostImageBytes(images: ImagesBinding, owner: ImageOwner, b
 	return { url: deliveryUrl(image), width: storedDimension(meta.width), height: storedDimension(meta.height) };
 }
 
+/** An image its owner stopped showing this long ago was replaced. A newer one may belong to a run that has yet to write it. */
+const REPLACED_IMAGE_AGE_MS = 60 * 60 * 1000;
+
+/**
+ * Deletes the images kept for the owner `creator` that it no longer shows, `shown` being the ids it does, and says how
+ * many: a preview, an avatar or a picture that a later acquisition replaced.
+ */
+export async function pruneOwnedImages(images: ImagesBinding, creator: string, shown: ReadonlySet<string>): Promise<number> {
+	const replaced: string[] = [];
+	for (let cursor: string | undefined; ;) {
+		const page = await images.hosted.list({ creator, limit: IMAGE_LIST_PAGE, ...(cursor ? { cursor } : {}) });
+		for (const { id, uploaded } of page.images)
+			if (!shown.has(id) && uploaded && Date.now() - new Date(uploaded).getTime() > REPLACED_IMAGE_AGE_MS) replaced.push(id);
+		if (page.listComplete || !page.cursor) break;
+		cursor = page.cursor;
+	}
+	let deleted = 0;
+	for (const id of replaced) if (await images.hosted.image(id).delete()) deleted += 1;
+	return deleted;
+}
+
 /** Deletes every image kept for the owner `creator`, and says how many there were. */
 export async function deleteOwnedImages(images: ImagesBinding, creator: string): Promise<number> {
 	let deleted = 0;

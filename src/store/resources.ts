@@ -706,6 +706,8 @@ const SITE_DEFAULT_PREVIEW_PAGES = 5;
 const HOST_SQL = (url: SQL) => sql`lower(substring(${url} from '://([^/]+)'))`;
 /** A hosted image's address ends with the hash of the source it was copied from, whoever it is kept for. */
 const IMAGE_HASH_SUFFIX = /([a-f0-9]{64})\/public$/;
+/** A hosted image's id as its address holds it, before the variant. */
+const HOSTED_IMAGE_ID_SQL = sql`'/([A-Za-z0-9._-]+)/public'`;
 const IMAGE_HASH_SQL = (url: SQL) => sql`substring(${url} from '([a-f0-9]{64})/public$')`;
 
 /**
@@ -767,6 +769,33 @@ async function articlePreview(db: NodePgDatabase, resourceId: string, resource: 
 		SELECT 1 FROM recorded
 	`);
 	return recorded.rows.length ? NO_PREVIEW : preview;
+}
+
+/**
+ * The hosted images a Resource shows, as the ids Images knows them by: its preview, its attachments and the pictures of
+ * its body and translations, and beside them each of its creators' accounts with the avatar it shows. What an owner
+ * keeps beyond these, a later acquisition replaced.
+ */
+export async function loadShownImages(db: NodePgDatabase, resourceId: string) {
+	const { rows } = await db.execute<{ shown: string[]; accounts: { scheme: string; value: string; avatar: string | null }[] }>(sql`
+		WITH texts AS (
+			SELECT COALESCE(resource.og_image_url, '') || ' ' || COALESCE(resource.kind_metadata::text, '') AS text
+			FROM resources resource WHERE resource.id = ${resourceId}::uuid
+			UNION ALL SELECT body.tree::text FROM resource_content body WHERE body.resource_id = ${resourceId}::uuid
+			UNION ALL SELECT derived.tree::text FROM resource_derivations derived
+			WHERE derived.resource_id = ${resourceId}::uuid AND derived.tree IS NOT NULL
+		)
+		SELECT
+			COALESCE((SELECT array_agg(DISTINCT found[1]) FROM texts, regexp_matches(texts.text, ${HOSTED_IMAGE_ID_SQL}, 'g') found), '{}') AS shown,
+			COALESCE((
+				SELECT jsonb_agg(DISTINCT jsonb_build_object('scheme', account.scheme, 'value', account.value,
+					'avatar', substring(account.profile->>'avatarUrl' from ${HOSTED_IMAGE_ID_SQL})))
+				FROM resource_creators creator
+				JOIN entity_keys account ON account.scheme = creator.account_scheme AND account.value = creator.account_value
+				WHERE creator.resource_id = ${resourceId}::uuid
+			), '[]'::jsonb) AS accounts
+	`);
+	return rows[0] ?? { shown: [], accounts: [] };
 }
 
 /**
