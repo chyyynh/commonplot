@@ -773,7 +773,7 @@ async function articlePreview(db: NodePgDatabase, resourceId: string, resource: 
  * A translation keeps its own copy of the original's pictures. Each takes what the original now says of where its
  * picture is hosted and how large it is, which is no part of the text: a translation stays as it was made.
  */
-async function carryImagesToTranslations(db: NodePgDatabase, resourceId: string, tree: Root) {
+export async function carryImagesToTranslations(db: NodePgDatabase, resourceId: string, tree: Root) {
 	const pictures = bodyImagePresentations(tree);
 	if (!pictures.size) return;
 	const { rows } = await db.execute<{ lang: string; tree: Root }>(sql`

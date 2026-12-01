@@ -108,6 +108,16 @@ export const coreWorker = defineWorker(() => ({
 			name: 'newsence-corpus-vectors-backfill',
 			limits: { steps: 25000 },
 		}),
+		/** Gives every stored Resource and account its own images, a few Resources per step. */
+		ImageBackfillWorkflow: exports.workflow({
+			name: 'newsence-image-backfill',
+			limits: { steps: 25000 },
+		}),
+		/** Deletes the ownerless images nothing shows any more, a page of Images per step. */
+		LegacyImagePurgeWorkflow: exports.workflow({
+			name: 'newsence-legacy-image-purge',
+			limits: { steps: 25000 },
+		}),
 	},
 }));
 
