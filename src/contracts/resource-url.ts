@@ -68,7 +68,6 @@ export type ResolvedResourceUrl = {
 /** Query parameters that say how a reader came to a page, not which page it is. */
 const TRACKING_PARAMETERS: (RegExp | string)[] = [
 	/^utm_/i,
-	/^x-amz-/i,
 	/^hsa_/i,
 	/^(pk|mtm|piwik)_/i,
 	// Ad and campaign click identifiers
@@ -111,14 +110,10 @@ const TRACKING_PARAMETERS: (RegExp | string)[] = [
 	'trkInfo',
 	'sk',
 	'linkId',
-	// Access credentials and signatures authorize a fetch; they do not identify a document
-	'access_token',
-	'token',
-	'auth',
-	'signature',
-	'sig',
-	'expires',
 ];
+
+/** Credentials and signatures authorize a fetch: they stay on the address fetched and are no part of which document it is. */
+const ACCESS_PARAMETERS: (RegExp | string)[] = [/^x-amz-/i, 'access_token', 'token', 'auth', 'signature', 'sig', 'expires'];
 
 /** Whether a query parameter only tracks the visit. */
 export function isTrackingParameter(name: string) {
@@ -135,7 +130,7 @@ const GENERIC_IDENTITY_OPTIONS: Options = {
 	stripHash: true,
 	removeDirectoryIndex: true,
 	removeExplicitPort: true,
-	removeQueryParameters: TRACKING_PARAMETERS,
+	removeQueryParameters: [...TRACKING_PARAMETERS, ...ACCESS_PARAMETERS],
 };
 
 /**
