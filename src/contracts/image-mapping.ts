@@ -11,10 +11,15 @@ const MAX_BODY_IMAGES = 30;
 export const LOOP_VIDEO_PATH = /\.(?:mp4|webm|m4v|mov)$/i;
 /** An image's public delivery address: Images' own, or on this machine the one `cf dev` serves its local store from. */
 const HOSTED_IMAGE_PATTERN =
-	/^(?:https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/__cf_local\/imagedelivery)\/[A-Za-z0-9._-]+\/public$/;
+	/^(?:https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/__cf_local\/imagedelivery)\/([A-Za-z0-9._-]+)\/public$/;
+
+/** The id Images knows a hosted image by, read from its delivery address; null for any other address. */
+export function hostedImageId(url: string): string | null {
+	return HOSTED_IMAGE_PATTERN.exec(url)?.[1] ?? null;
+}
 
 export function isHostedImageUrl(url: string): boolean {
-	return HOSTED_IMAGE_PATTERN.test(url);
+	return hostedImageId(url) !== null;
 }
 
 type ResourceImageFields = Readonly<{
@@ -182,23 +187,6 @@ type ImagePresentation = Pick<Image, 'hosted' | 'width' | 'height'>;
 
 function presentation(hosted: string | undefined, width: number | null | undefined, height: number | null | undefined): ImagePresentation {
 	return { ...(hosted ? { hosted } : {}), ...(width && height ? { width, height } : {}) };
-}
-
-/** Moves `tree`'s pictures to the addresses `moved` names for theirs, and says whether any moved. A picture's address is part of the text. */
-export function relocateBodyImages(tree: Root, moved: ReadonlyMap<string, string>): boolean {
-	let changed = false;
-	for (const image of bodyImages(tree)) {
-		const address = moved.get(image.url);
-		if (!address) continue;
-		image.url = address;
-		changed = true;
-	}
-	return changed;
-}
-
-/** The addresses of `tree`'s pictures. */
-export function bodyImageUrls(tree: Root): string[] {
-	return bodyImages(tree).map((image) => image.url);
 }
 
 /** What `tree`'s pictures say of where they are hosted and their size, by their address. */

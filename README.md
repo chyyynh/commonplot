@@ -150,7 +150,7 @@ Run locally with `pnpm dev`, then `curl "localhost:8787/__scheduled?cron=*/5+*+*
 | Binding | Purpose |
 | --- | --- |
 | `HYPERDRIVE` | Postgres |
-| `R2` | Uploaded PDFs, parsed documents and figure crops |
+| `R2` | Uploaded and fetched PDFs and their parsed documents |
 | `AI` | AI Gateway (summaries, translations) and Workers AI embeddings |
 | `IMAGES` | Hosted previews and avatars |
 | `CORPUS_VECTORS` | Vectorize index for search and related Resources ([runbook](CORPUS_VECTORS_RUNBOOK.md)) |

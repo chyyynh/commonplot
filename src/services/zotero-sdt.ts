@@ -211,6 +211,9 @@ export type StructuredPdfSourceCrop = Readonly<{
 	suppressedBlockPaths: readonly string[];
 }>;
 
+/** A crop as it is hosted: its address and, when known, its size. */
+export type CropPicture = Readonly<{ url: string; width: number | null; height: number | null }>;
+
 type MissingFigure = Readonly<{ figureId: string; reason: string }>;
 
 function pageRects(node: SdtNode): PageRect[] {
@@ -288,7 +291,7 @@ function isChartLabels(node: SdtBlockNode, caption: PageRect): boolean {
 }
 
 /** Plan semantic crops plus conservative caption-bounded recoveries; never infer an entire page. */
-function structuredPdfVisualPlan(document: StructuredPdfDocument) {
+export function structuredPdfVisualPlan(document: StructuredPdfDocument) {
 	const crops: StructuredPdfSourceCrop[] = [];
 	const missing: MissingFigure[] = [];
 	const excludedAuthorTables = authorTablePaths(document);
@@ -515,7 +518,8 @@ function firstPageIdentifierText(document: StructuredPdfDocument): string | null
 	return combined || null;
 }
 
-export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlPrefix: string) {
+/** The PDF's body, references and what identifies it. `pictures` holds every planned crop as it is hosted, by the crop's id. */
+export function normalizeStructuredPdf(document: StructuredPdfDocument, pictures: ReadonlyMap<string, CropPicture>) {
 	const entries = walkNodes(document.content);
 	const referenceEntries = entries.filter(
 		(entry): entry is { node: SdtBlockNode; path: number[] } => 'reference' in entry.node && entry.node.reference === true,
@@ -555,9 +559,11 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 	const linkedNotes = new Map<string, Set<string>>();
 	const visualPlan = structuredPdfVisualPlan(document);
 	const suppressedBlockPaths = new Set<string>();
-	const sourceCropsByBlock = new Map<string, Array<{ altText: string; placement: 'before' | 'replace'; url: string }>>();
+	const sourceCropsByBlock = new Map<string, Array<{ altText: string; placement: 'before' | 'replace'; picture: CropPicture }>>();
 	for (const crop of visualPlan.crops) {
-		const entry = { altText: crop.altText, placement: crop.placement, url: `${cropUrlPrefix}${crop.id}.png` };
+		const picture = pictures.get(crop.id);
+		if (!picture) throw new Error(`Structured PDF crop ${crop.id} is not hosted`);
+		const entry = { altText: crop.altText, placement: crop.placement, picture };
 		for (const path of crop.suppressedBlockPaths) suppressedBlockPaths.add(path);
 		const existing = sourceCropsByBlock.get(crop.blockPath);
 		if (existing) existing.push(entry);
@@ -687,9 +693,10 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 		if (suppressedBlockPaths.has(refKey(path))) return [];
 		const crops = sourceCropsByBlock.get(refKey(path));
 		if (crops?.length) {
-			const images: BlockContent[] = crops.map(({ altText, url }) => ({
+			const images: BlockContent[] = crops.map(({ altText, picture: { url, width, height } }) => ({
 				type: 'paragraph',
-				children: [{ type: 'image', alt: altText, url }],
+				// Its size is known, so the reader holds its place before it loads.
+				children: [{ type: 'image', alt: altText, url, ...(width && height ? { width, height } : {}) }],
 			}));
 			if (crops[0]?.placement === 'before')
 				images.push({ type: 'paragraph', children: [{ type: 'emphasis', children: inline(node.content, true) }] });
@@ -779,6 +786,5 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, cropUrlP
 			totalPages: document.catalog.pages.length,
 		},
 		references,
-		crops: visualPlan.crops,
 	};
 }

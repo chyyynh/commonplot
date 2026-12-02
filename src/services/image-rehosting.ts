@@ -143,10 +143,7 @@ export async function hostedPaperPage(images: ImagesBinding, resourceId: string,
 }
 
 /** One stored copy per owner and source URL (already normalized by `resourceImageSources`), so acquiring a Resource again reuses its images. */
-export async function rehostResourceImage(
-	images: ImagesBinding,
-	{ url: sourceUrl, owner }: ResourceImageSource,
-): Promise<HostedResourceImage> {
+async function rehostResourceImage(images: ImagesBinding, { url: sourceUrl, owner }: ResourceImageSource): Promise<HostedResourceImage> {
 	const image = await storedImage(images, owner, hash('sha256', sourceUrl, 'hex'), async () => {
 		const bytes = await fetchImageSource(sourceUrl);
 		const dimensions = await probeImageDimensions(images, new Blob([bytes]).stream(), sourceUrl);
@@ -156,42 +153,33 @@ export async function rehostResourceImage(
 	return { owner: owner.creator, deliveryUrl: deliveryUrl(image), sourceUrl, ...(await hostedDimensions(images, image, sourceUrl)) };
 }
 
-/** An image Core made itself, such as a figure cropped from a PDF, as a hosted one of `owner`: stored once by its bytes. */
-export async function hostImageBytes(images: ImagesBinding, owner: ImageOwner, bytes: Uint8Array, filename: string) {
-	const image = await storedImage(images, owner, hash('sha256', bytes, 'hex'), async () => ({
+export type HostedPicture = Readonly<{ url: string; width: number | null; height: number | null }>;
+
+function hostedPicture(image: ImageMetadata): HostedPicture {
+	const meta = image.meta ?? {};
+	return { url: deliveryUrl(image), width: storedDimension(meta.width), height: storedDimension(meta.height) };
+}
+
+/** The image `name` kept for `owner`, when it is stored. */
+export async function ownedImage(images: ImagesBinding, owner: ImageOwner, name: string): Promise<HostedPicture | null> {
+	const image = await hostedImage(images, `${owner.prefix}-${name}`);
+	return image && hostedPicture(image);
+}
+
+/** An image Core made itself, such as an area cropped from a PDF, as the hosted image `name` of `owner`, stored once. */
+export async function hostOwnedImage(images: ImagesBinding, owner: ImageOwner, name: string, bytes: Uint8Array, filename: string) {
+	const image = await storedImage(images, owner, name, async () => ({
 		// A copy: a Node buffer may be a view of a larger pooled one.
 		bytes: bytes.slice().buffer,
 		filename,
 		metadata: await probeImageDimensions(images, new Blob([bytes.slice()]).stream(), filename),
 	}));
-	const meta = image.meta ?? {};
-	return { url: deliveryUrl(image), width: storedDimension(meta.width), height: storedDimension(meta.height) };
+	return hostedPicture(image);
 }
 
-/** An image hosted before images had owners: its id is `resource-` and the hash of its source or bytes, shared by all who used it. */
-const LEGACY_IMAGE_ADDRESS = /\/(resource-([a-f0-9]{64}))\/public$/;
-
-/** The id of the ownerless image at `url`; null for any other address. */
-export function legacyImageId(url: string): string | null {
-	return LEGACY_IMAGE_ADDRESS.exec(url)?.[1] ?? null;
-}
-
-/**
- * `owner`'s own copy of the ownerless image at `url`, read from Images, so a source that is gone is no loss; null when
- * `url` is not such an image or Images no longer has it. The copy keeps the hash, which is what a site's default card
- * is known by.
- */
-export async function copyLegacyImage(images: ImagesBinding, owner: ImageOwner, url: string) {
-	const [, legacyId, name] = LEGACY_IMAGE_ADDRESS.exec(url) ?? [];
-	if (!legacyId || !name) return null;
-	const legacy = await hostedImage(images, legacyId);
-	if (!legacy) return null;
-	const image = await storedImage(images, owner, name, async () => {
-		const bytes = await images.hosted.image(legacyId).bytes();
-		if (!bytes) throw new Error(`images_read_error: ${legacyId} has no bytes`);
-		return { bytes: await new Response(bytes).arrayBuffer(), filename: legacy.filename ?? 'image', metadata: legacy.meta };
-	});
-	return deliveryUrl(image);
+/** An image Core made, named by its bytes. */
+export function hostImageBytes(images: ImagesBinding, owner: ImageOwner, bytes: Uint8Array, filename: string) {
+	return hostOwnedImage(images, owner, hash('sha256', bytes, 'hex'), bytes, filename);
 }
 
 /** Deletes every image kept for the owner `creator`, and says how many there were. */

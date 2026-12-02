@@ -773,7 +773,7 @@ async function articlePreview(db: NodePgDatabase, resourceId: string, resource: 
  * A translation keeps its own copy of the original's pictures. Each takes what the original now says of where its
  * picture is hosted and how large it is, which is no part of the text: a translation stays as it was made.
  */
-export async function carryImagesToTranslations(db: NodePgDatabase, resourceId: string, tree: Root) {
+async function carryImagesToTranslations(db: NodePgDatabase, resourceId: string, tree: Root) {
 	const pictures = bodyImagePresentations(tree);
 	if (!pictures.size) return;
 	const { rows } = await db.execute<{ lang: string; tree: Root }>(sql`
@@ -825,4 +825,26 @@ async function writeResourceKeys(
 	`);
 	for (const { scheme, value, holder } of held)
 		console.warn({ tag: 'PERSIST', event: 'resource_duplicate', resource_id: resourceId, holder, scheme, value });
+}
+
+/**
+ * Deletes the Resource, whose rows in every table that names it go with it, and says what it leaves outside the
+ * database: the arXiv ids that own figures cut for it, and the carriers that discussed it, whose vectors name it.
+ */
+export async function deleteResource(
+	db: NodePgDatabase,
+	resourceId: string,
+): Promise<{ deleted: boolean; arxivIds: string[]; carriers: string[] }> {
+	return db.transaction(async (tx) => {
+		const { rows: keys } = await tx.execute<{ value: string }>(
+			sql`SELECT value FROM resource_keys WHERE resource_id = ${resourceId}::uuid AND scheme = 'arxiv'`,
+		);
+		const { rows: carriers } = await tx.execute<{ id: string }>(
+			sql`SELECT id::text FROM resources WHERE subject_resource_id = ${resourceId}::uuid`,
+		);
+		const { rows: deleted } = await tx.execute<{ id: string }>(
+			sql`DELETE FROM resources WHERE id = ${resourceId}::uuid RETURNING id::text`,
+		);
+		return { deleted: deleted.length > 0, arxivIds: keys.map((key) => key.value), carriers: carriers.map((carrier) => carrier.id) };
+	});
 }
