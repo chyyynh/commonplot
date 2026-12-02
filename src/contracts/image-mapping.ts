@@ -11,10 +11,15 @@ const MAX_BODY_IMAGES = 30;
 export const LOOP_VIDEO_PATH = /\.(?:mp4|webm|m4v|mov)$/i;
 /** An image's public delivery address: Images' own, or on this machine the one `cf dev` serves its local store from. */
 const HOSTED_IMAGE_PATTERN =
-	/^(?:https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/__cf_local\/imagedelivery)\/[A-Za-z0-9._-]+\/public$/;
+	/^(?:https:\/\/imagedelivery\.net\/[a-zA-Z0-9_-]+|http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/__cf_local\/imagedelivery)\/([A-Za-z0-9._-]+)\/public$/;
+
+/** The id Images knows a hosted image by, read from its delivery address; null for any other address. */
+export function hostedImageId(url: string): string | null {
+	return HOSTED_IMAGE_PATTERN.exec(url)?.[1] ?? null;
+}
 
 export function isHostedImageUrl(url: string): boolean {
-	return HOSTED_IMAGE_PATTERN.test(url);
+	return hostedImageId(url) !== null;
 }
 
 type ResourceImageFields = Readonly<{

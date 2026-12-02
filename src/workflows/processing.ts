@@ -2,7 +2,7 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../adapters/acquire';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
-import { keyImageOwner, resourceImageOwner, resourceImageSources, withHostedImages } from '../contracts/image-mapping';
+import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
@@ -12,7 +12,7 @@ import { blobKey } from '../contracts/storage-keys';
 import { stageBoilerplate } from '../judge/boilerplate';
 import { stageLanguage } from '../judge/language';
 import { stageQuality } from '../judge/quality';
-import { deleteOwnedImages, pruneOwnedImages, stageResourceImages } from '../services/image-rehosting';
+import { deleteOwnedImages, stageResourceImages } from '../services/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../services/response';
 import { STORAGE_STEP, timedStep } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
@@ -20,7 +20,6 @@ import { failRequests, judgeMonitorRequests } from '../store/requests';
 import {
 	claimAcquisitionFence,
 	claimImageOwner,
-	loadShownImages,
 	loadReacquisitionSource,
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
@@ -392,25 +391,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				name: 'references',
 				when: persistence.kind === 'paper' && written && !!hosted.references?.some(({ doi, arxivId }) => !doi && !arxivId),
 				run: () => stageResourceReferences(this.env, step, resourceId),
-			},
-			{
-				// An acquisition that replaced a preview, a picture or an avatar leaves the old one with its owner.
-				name: 'prune-images',
-				when: written,
-				run: () =>
-					step.do('prune-replaced-images-v1', STORAGE_STEP, async () => {
-						const { shown, accounts } = await withCoreDb(this.env, (db) => loadShownImages(db, resourceId));
-						const owners = [
-							{ creator: resourceImageOwner(resourceId).creator, shown },
-							...accounts.map(({ scheme, value, avatar }) => ({
-								creator: keyImageOwner(scheme, value).creator,
-								shown: avatar ? [avatar] : [],
-							})),
-						];
-						let deleted = 0;
-						for (const owner of owners) deleted += await pruneOwnedImages(this.env.IMAGES, owner.creator, new Set(owner.shown));
-						return { deleted };
-					}),
 			},
 			{
 				// The card of a paper or a document shows its first page, whatever image its site gave it.
