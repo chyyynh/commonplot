@@ -110,7 +110,7 @@ function bibliography(document: Dom) {
 /** Typewriter text set a word a span reads as one run of code, not a row of them. */
 function joinCode(node: Parents): void {
 	const children: Nodes[] = [];
-	for (const child of node.children as Nodes[]) {
+	for (const child of node.children) {
 		const previous = children.at(-1);
 		const before = children.at(-2);
 		if (child.type === 'inlineCode' && previous?.type === 'inlineCode') previous.value += child.value;

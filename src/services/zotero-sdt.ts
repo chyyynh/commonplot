@@ -722,7 +722,7 @@ export function normalizeStructuredPdf(document: StructuredPdfDocument, pictures
 				{
 					type: 'list',
 					ordered: node.ordered ?? false,
-					start: node.startIndex ?? 1,
+					...(node.ordered ? { start: node.startIndex ?? 1 } : {}),
 					children: node.content.map((item, index) => ({ type: 'listItem', children: blocks(item.content, [...path, index]) })),
 				},
 			];

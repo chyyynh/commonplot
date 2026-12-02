@@ -28,7 +28,7 @@ import type {
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
 import { gfmTableToMarkdown } from 'mdast-util-gfm-table';
-import { mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
+import { type InlineMath, mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
 import { type Handler as ToHastHandler, type Options as ToHastOptions, toHast } from 'mdast-util-to-hast';
 import { toMarkdown } from 'mdast-util-to-markdown';
 import { cjkFriendlyToMarkdown } from 'mdast-util-to-markdown-cjk-friendly';
@@ -266,6 +266,8 @@ export function tableOf(rows: readonly (readonly TableCellSource[])[]): Table {
 
 const GFM_TRANSFORMS = gfmFromMarkdown().flatMap((extension) => extension.transforms ?? []);
 const GFM_TO_MARKDOWN = gfmToMarkdown({ tablePipeAlign: false });
+const MATH_TO_MARKDOWN = mathToMarkdown();
+const inlineMath = MATH_TO_MARKDOWN.handlers!.inlineMath!;
 const gfmTable = gfmTableToMarkdown({ tablePipeAlign: false }).handlers!.table!;
 
 const citeText = (cite: Cite) => cite.enumerator ?? cite.label;
@@ -304,8 +306,13 @@ function markdownTable(table: Table): Table {
 	return { ...table, children: [header, ...table.children] };
 }
 
-/** How the body's own nodes become HTML, for the parts of its Markdown written as HTML. */
+/**
+ * How the nodes HTML has no element for become HTML, for the parts of a body's Markdown written as HTML: the body's
+ * own, and a formula and a footnote mark as the Markdown that says them.
+ */
 const TO_HAST_HANDLERS: NonNullable<ToHastOptions['handlers']> = {
+	inlineMath: (_state, node: InlineMath) => ({ type: 'text', value: `$${node.value}$` }),
+	footnoteReference: (_state, node: FootnoteReference) => ({ type: 'text', value: `[^${node.label ?? node.identifier}]` }),
 	cite: (_state, node: Cite) => ({ type: 'text', value: `[${citeText(node)}]` }),
 	citeGroup: (_state, node: CiteGroup) => ({ type: 'text', value: `[${node.children.map(citeText).join(', ')}]` }),
 	superscript: (state, node: Superscript) => h('sup', state.all(node)),
@@ -347,13 +354,20 @@ export function stringifyMarkdown(tree: Nodes): string {
 function writeMarkdown(tree: Nodes): string {
 	return toMarkdown(tree, {
 		bullet: '-',
-		extensions: [mathToMarkdown(), GFM_TO_MARKDOWN, CJK_MARKDOWN, cjkFriendlyGfmStrikethroughToMarkdown()],
+		extensions: [MATH_TO_MARKDOWN, GFM_TO_MARKDOWN, CJK_MARKDOWN, cjkFriendlyGfmStrikethroughToMarkdown()],
 		handlers: {
 			cite: (node: Cite) => `[${citeText(node)}]`,
 			citeGroup: (node: CiteGroup) => `[${node.children.map(citeText).join(', ')}]`,
 			container: (node: Container, _parent, state, info) => state.containerFlow(node, info),
 			caption: (node: Caption, _parent, state, info) => state.containerFlow(node, info),
 			embed: (node: Embed, parent, state, info) => state.handle(embedLink(node), parent, state, info),
+			// A table's row is one line and its cells end at a pipe, which a formula cannot escape: in a cell, a formula's
+			// line ends are the spaces TeX reads them as, and its bars are written `\vert`, which draws the same bar.
+			inlineMath: (node: InlineMath, parent, state, info) => {
+				const written = inlineMath(node, parent, state, info);
+				if (!state.stack.includes('tableCell')) return written;
+				return written.replace(/\s*\n\s*/gu, ' ').replace(/(\\.)|\|/gsu, (_bar, escaped?: string) => escaped ?? '\\vert ');
+			},
 			superscript: (node: Superscript, _parent, state, info) =>
 				`<sup>${state.containerPhrasing(node, { ...info, before: '>', after: '<' })}</sup>`,
 			subscript: (node: Subscript, _parent, state, info) =>
@@ -403,7 +417,7 @@ type Carrier = FootnoteReference & { data: { carried: PhrasingContent } };
  * across the phrasing mdast defines, so in a list item or a caption a `superscript` or `cite` would break its sentence
  * into blocks: it crosses as a footnote reference carrying it, which `htmlToMdast` puts back.
  */
-export function carried(node: Cite | Superscript | Subscript): FootnoteReference {
+export function carried(node: PhrasingContent): FootnoteReference {
 	const carrier: Carrier = { type: 'footnoteReference', identifier: '', data: { carried: node } };
 	return carrier;
 }
@@ -504,32 +518,34 @@ const HTML_ELEMENTS = new Set(
 /**
  * Nodes that hold raw HTML, as mdast without it: the HTML is parsed where it stands among them, so a tag Markdown
  * split from its content is paired with it again, and a tag HTML does not define stays the text its author wrote.
+ * Nodes HTML cannot carry (math, footnote references, citations) cross as placeholders and come back as they were.
  */
-function withHtmlParsed(nodes: Nodes[], toHastHandlers: NonNullable<ToHastOptions['handlers']>, options?: ToMdastOptions): Root {
-	const hast = toHast({ type: 'root', children: nodes as Root['children'] }, { handlers: toHastHandlers, allowDangerousHtml: true });
+function withHtmlParsed(nodes: Nodes[], options: ToMdastOptions = {}): Root {
+	const kept: PhrasingContent[] = [];
+	// The placeholder holds a character: around an empty element the spaces on its two sides would collapse into one.
+	const keep: ToHastHandler = (_state, node) => h('data', { value: String(kept.push(node) - 1) }, '​');
+	const hast = toHast(
+		{ type: 'root', children: nodes as Root['children'] },
+		{ handlers: { ...TO_HAST_HANDLERS, inlineMath: keep, footnoteReference: keep, cite: keep, citeGroup: keep }, allowDangerousHtml: true },
+	);
 	visit(hast, 'raw', (html) => {
 		html.value = html.value.replace(HTML_TAG, (tag, name: string) =>
 			HTML_ELEMENTS.has(name.toLowerCase()) ? tag : tag.replace('<', '&lt;'),
 		);
 	});
-	return hastToMdast(raw(hast), options);
+	return hastToMdast(raw(hast), {
+		...options,
+		handlers: { ...options.handlers, data: (_state, node) => carried(kept[Number(node.properties.value)]!) },
+	});
 }
 
 const hasHtml = (nodes: readonly Nodes[]): boolean =>
 	nodes.some((node) => node.type === 'html' || ('children' in node && hasHtml(node.children)));
 
-/** Phrasing with raw HTML in it. Nodes HTML cannot carry (math, footnote references, citations) cross as placeholders and come back as they were. */
+/** Phrasing with raw HTML in it. */
 function phrasingWithoutHtml(children: PhrasingContent[]): PhrasingContent[] {
 	if (!hasHtml(children)) return children;
-	const kept: PhrasingContent[] = [];
-	// The placeholder holds a character: around an empty element the spaces on its two sides would collapse into one.
-	const keep: ToHastHandler = (_state, node) => h('data', { value: String(kept.push(node) - 1) }, '\u200b');
-	const tree = withHtmlParsed(
-		[{ type: 'paragraph', children }],
-		{ ...TO_HAST_HANDLERS, inlineMath: keep, footnoteReference: keep, cite: keep, citeGroup: keep },
-		{ handlers: { data: (_state, node) => kept[Number(node.properties.value)] as ReturnType<Handle> } },
-	);
-	return tree.children.flatMap((block) => (block.type === 'paragraph' ? block.children : []));
+	return withHtmlParsed([{ type: 'paragraph', children }]).children.flatMap((block) => (block.type === 'paragraph' ? block.children : []));
 }
 
 function flowWithoutHtml(children: Nodes[]): Nodes[] {
@@ -548,7 +564,7 @@ function flowWithoutHtml(children: Nodes[]): Nodes[] {
 			? children.findIndex((candidate, at) => at >= index && candidate.type === 'html' && /<\/figure>/iu.test(candidate.value))
 			: index;
 		const run = children.slice(index, end < 0 ? index + 1 : end + 1);
-		flow.push(...withHtmlParsed(run, TO_HAST_HANDLERS, { handlers: { figure: captionedFigure } }).children);
+		flow.push(...withHtmlParsed(run, { handlers: { figure: captionedFigure } }).children);
 		if (end > index) index = end;
 	}
 	return flow;
