@@ -89,6 +89,9 @@ importers:
       structured-document-text:
         specifier: github:zotero/structured-document-text#7963c11faac4595be3bbe86b7574704a22c67bed
         version: https://codeload.github.com/zotero/structured-document-text/tar.gz/7963c11faac4595be3bbe86b7574704a22c67bed
+      unist-util-visit:
+        specifier: 5.2.0
+        version: 5.2.0
       zod:
         specifier: 4.6.7
         version: 4.6.7

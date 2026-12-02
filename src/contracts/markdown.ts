@@ -34,6 +34,7 @@ import { cjkFriendlyExtension } from 'micromark-extension-cjk-friendly';
 import { gfmStrikethroughCjkFriendly } from 'micromark-extension-cjk-friendly-gfm-strikethrough';
 import { gfm } from 'micromark-extension-gfm';
 import { math } from 'micromark-extension-math';
+import { visit } from 'unist-util-visit';
 import { isHostedImageUrl } from './image-mapping';
 
 /*
@@ -193,10 +194,10 @@ export function decodeCharacterReferences(text: string): string {
 }
 
 /** A Markdown table's first row is its header, which its cells say, as every table's do. */
-function withMarkdownHeaders(node: Nodes): void {
-	if (node.type === 'table')
-		for (const [index, row] of node.children.entries()) for (const cell of row.children) cell.header ??= index === 0;
-	else if ('children' in node) for (const child of node.children) withMarkdownHeaders(child);
+function withMarkdownHeaders(tree: Nodes): void {
+	visit(tree, 'table', (table) => {
+		for (const [index, row] of table.children.entries()) for (const cell of row.children) cell.header ??= index === 0;
+	});
 }
 
 /** Markdown as a body's tree: no raw HTML and no source positions. */
@@ -599,10 +600,11 @@ export function withoutRawHtml(tree: Root): Root {
  * A body keeps neither source positions, which describe the HTML or Markdown it was read from, nor a parser's hints
  * for rendering a node (a formula's `hName` and `hChildren`), which repeat the node.
  */
-function withoutSourceData(node: Nodes): void {
-	delete node.position;
-	delete node.data;
-	if ('children' in node) for (const child of node.children) withoutSourceData(child);
+function withoutSourceData(tree: Nodes): void {
+	visit(tree, (node) => {
+		delete node.position;
+		delete node.data;
+	});
 }
 
 // A Resource body or translation as stored: its tree, built by an adapter.

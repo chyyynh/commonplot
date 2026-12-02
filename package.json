@@ -38,6 +38,7 @@
 		"p-limit": "7.3.3",
 		"pg": "8.23.1",
 		"structured-document-text": "github:zotero/structured-document-text#7963c11faac4595be3bbe86b7574704a22c67bed",
+		"unist-util-visit": "5.2.0",
 		"zod": "4.6.7"
 	},
 	"devDependencies": {

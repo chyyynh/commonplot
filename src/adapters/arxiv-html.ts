@@ -5,6 +5,7 @@ import { toText } from 'hast-util-to-text';
 import { DOMParser } from 'linkedom';
 import type { FootnoteDefinition, Nodes, Parents, PhrasingContent, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
+import { SKIP, visit } from 'unist-util-visit';
 import { keyImageOwner } from '../contracts/image-mapping';
 import { type Container, captionedFigure, carried, citeOf, cleanText, htmlToMdast, resourceBody } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
@@ -408,18 +409,15 @@ function figuresWithoutPictures(tree: Root): Map<string, Container> {
 	const figures = new Map<string, Container>();
 	const shown = (node: Nodes): boolean =>
 		['image', 'table', 'code', 'math', 'blockquote'].includes(node.type) || ('children' in node && node.children.some(shown));
-	const visit = (node: Nodes) => {
-		if (node.type === 'container' && node.kind === 'figure') {
-			const caption = node.children.find((child) => child.type === 'caption');
-			const number = /^(?:figure|fig\.?)\s*(\d+(?:\.\d+)*)/iu.exec(caption ? cleanText(toString(caption)) : '')?.[1];
-			if (number && !figures.has(`Figure ${number}`) && !shown({ ...node, children: node.children.filter((child) => child !== caption) }))
-				figures.set(`Figure ${number}`, node);
-			// A figure's panels are part of it, not figures to fill themselves.
-			return;
-		}
-		if ('children' in node) for (const child of node.children) visit(child);
-	};
-	visit(tree);
+	visit(tree, 'container', (node) => {
+		if (node.kind !== 'figure') return;
+		const caption = node.children.find((child) => child.type === 'caption');
+		const number = /^(?:figure|fig\.?)\s*(\d+(?:\.\d+)*)/iu.exec(caption ? cleanText(toString(caption)) : '')?.[1];
+		if (number && !figures.has(`Figure ${number}`) && !shown({ ...node, children: node.children.filter((child) => child !== caption) }))
+			figures.set(`Figure ${number}`, node);
+		// A figure's panels are part of it, not figures to fill themselves.
+		return SKIP;
+	});
 	return figures;
 }
 

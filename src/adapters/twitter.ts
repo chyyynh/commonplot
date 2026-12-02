@@ -1,6 +1,7 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast';
+import { visit } from 'unist-util-visit';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
 import { parseMarkdown, plainTextTree, resourceBody } from '../contracts/markdown';
@@ -325,11 +326,12 @@ function expandTweetUrls(tweet: FxTweet, expansions: Map<string, string>): strin
 }
 
 /** Mapped t.co tokens expanded in an Article's text, link and image URLs; an unmapped one is the Article's own link. */
-function expandKnownTweetUrlsIn(node: Nodes, expansions: Map<string, string>): void {
+function expandKnownTweetUrlsIn(tree: Nodes, expansions: Map<string, string>): void {
 	const expand = (text: string) => text.replace(TCO_TOKEN_RE, (token) => expansions.get(token) ?? token);
-	if ('value' in node && typeof node.value === 'string') node.value = expand(node.value);
-	if ('url' in node && typeof node.url === 'string') node.url = expand(node.url);
-	if ('children' in node) for (const child of node.children) expandKnownTweetUrlsIn(child, expansions);
+	visit(tree, (node) => {
+		if ('value' in node && typeof node.value === 'string') node.value = expand(node.value);
+		if ('url' in node && typeof node.url === 'string') node.url = expand(node.url);
+	});
 }
 
 /**
