@@ -3,11 +3,11 @@ import { hash } from 'node:crypto';
 import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { ReadDocument } from '../contracts/acquired-resource.ts';
-import type { ImageOwner } from '../contracts/image-mapping.ts';
+import { type ImageOwner, keyImageOwner } from '../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../contracts/paper-identity.ts';
-import { blobKey, storedPdfCropUrlPrefix, structuredPdfCropKey, structuredPdfDocumentKey, PDF_MIME } from '../contracts/storage-keys.ts';
+import { blobKey, structuredPdfDocumentKey, PDF_MIME } from '../contracts/storage-keys.ts';
 import { coreExports } from '../exports.ts';
-import { hostImageBytes } from './image-rehosting.ts';
+import { deleteOwnedImages, type HostedPicture, hostImageBytes, hostOwnedImage, ownedImage } from './image-rehosting.ts';
 import { errorMessage, limitByteStream, readBoundedResponseText, statusError } from './response.ts';
 import { stepJson } from './workflow-step.ts';
 
@@ -16,12 +16,12 @@ import {
 	parseStructuredPdfDocumentJson,
 	type StructuredPdfDocument,
 	type StructuredPdfSourceCrop,
+	structuredPdfVisualPlan,
 	ZOTERO_SDT_ARTIFACT_VERSION,
 } from './zotero-sdt.ts';
 
 export const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4_096;
-const SOURCE_CROP_ARTIFACT_VERSION = 'commonplot-zotero-source-crop-v2';
 const ZOTERO_SDT_CONTAINER_NAME = 'structured-pdf-v1';
 const ZOTERO_SDT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 const CROP_BATCH_SIZE = 8;
@@ -140,8 +140,6 @@ export async function renderPdfArea(
 	throw new Error('Zotero crop batch returned nothing');
 }
 
-type HostedFigure = Awaited<ReturnType<typeof hostImageBytes>>;
-
 /**
  * The pictures of a PDF's numbered figures (`Figure 3`), cropped from its pages and hosted as images, for a paper read
  * from a rendering that could not draw them, kept for `owner`. A figure of panels is one picture, the box around them.
@@ -153,10 +151,10 @@ export async function hostPdfFigures(
 	pdf: ArrayBuffer,
 	figureIds: readonly string[],
 	sourceLabel: string,
-): Promise<Record<string, HostedFigure>> {
+): Promise<Record<string, HostedPicture>> {
 	const stream = () => new Blob([pdf]).stream();
 	const document = await parsePdfArtifactStream(stream(), pdf.byteLength, sourceLabel);
-	const { crops } = normalizeStructuredPdf(document, '');
+	const { crops } = structuredPdfVisualPlan(document);
 	const areas = figureIds.flatMap((figureId) => {
 		const [first, ...rest] = crops.filter((crop) => crop.figureId === figureId);
 		if (!first) return [];
@@ -174,7 +172,7 @@ export async function hostPdfFigures(
 	});
 	// The container names a crop by a plain token, so each area goes by its place in the list.
 	const named = areas.map(({ figureId: _figureId, ...area }, index) => ({ id: `figure-${index}`, ...area }));
-	const hosted: Record<string, HostedFigure> = {};
+	const hosted: Record<string, HostedPicture> = {};
 	for (let offset = 0; offset < areas.length; offset += CROP_BATCH_SIZE) {
 		for await (const value of await requestCropRows(stream(), pdf.byteLength, named.slice(offset, offset + CROP_BATCH_SIZE))) {
 			const row = value as Record<string, unknown>;
@@ -199,8 +197,11 @@ export async function hostPdfFigures(
 	return hosted;
 }
 
-/** Materialize Zotero Reading Mode source crops beside the stored PDF. */
-async function ensureStructuredPdfSourceCrops(
+/**
+ * Every planned crop of a stored PDF as a hosted image, by the crop's id. They are kept for the PDF, whose bytes decide
+ * them, and go when it does. Those hosted already are the checkpoints a retried step resumes from.
+ */
+async function hostStructuredPdfCrops(
 	env: CoreEnv,
 	input: Readonly<{
 		crops: readonly StructuredPdfSourceCrop[];
@@ -208,22 +209,20 @@ async function ensureStructuredPdfSourceCrops(
 		pdfStorageKey: string;
 		sourceLabel: string;
 	}>,
-): Promise<void> {
-	const cropKey = (id: string) => structuredPdfCropKey(input.pdfStorageKey, input.inputContentHash, id);
-	const plannedIds = new Set(input.crops.map(({ id }) => id));
-	if (plannedIds.size !== input.crops.length) throw new Error('Structured PDF crop IDs must be unique');
-	const readyCropIds = new Set<string>();
+): Promise<Map<string, HostedPicture>> {
+	const owner = keyImageOwner('pdf', input.inputContentHash);
+	if (new Set(input.crops.map(({ id }) => id)).size !== input.crops.length) throw new Error('Structured PDF crop IDs must be unique');
+	const hosted = new Map<string, HostedPicture>();
 	const failed = new Map<string, ReturnType<typeof cropFailure>>();
-	// HEAD only this recipe's keys: old parser revisions cannot exhaust a LIST page.
 	for (let offset = 0; offset < input.crops.length; offset += CROP_BATCH_SIZE) {
 		await Promise.all(
-			input.crops.slice(offset, offset + CROP_BATCH_SIZE).map(async (crop) => {
-				const object = await env.R2.head(cropKey(crop.id));
-				if (object?.customMetadata?.artifactVersion === SOURCE_CROP_ARTIFACT_VERSION) readyCropIds.add(crop.id);
+			input.crops.slice(offset, offset + CROP_BATCH_SIZE).map(async ({ id }) => {
+				const picture = await ownedImage(env.IMAGES, owner, id);
+				if (picture) hosted.set(id, picture);
 			}),
 		);
 	}
-	const missing = input.crops.filter(({ id }) => !readyCropIds.has(id));
+	const missing = input.crops.filter(({ id }) => !hosted.has(id));
 	for (let offset = 0; offset < missing.length; offset += CROP_BATCH_SIZE) {
 		const batch = missing.slice(offset, offset + CROP_BATCH_SIZE);
 		try {
@@ -239,40 +238,40 @@ async function ensureStructuredPdfSourceCrops(
 				if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string' || !expected.delete(value.id)) {
 					throw new Error('Zotero crop batch returned an unexpected or duplicate ID');
 				}
-				const row = value as Record<string, unknown>;
 				const id = value.id;
 				try {
-					await putPdfDerivative(env, input.pdfStorageKey, cropKey(id), cropRowPng(row), {
-						customMetadata: { artifactVersion: SOURCE_CROP_ARTIFACT_VERSION },
-						httpMetadata: { contentType: 'image/png' },
-					});
-					readyCropIds.add(id);
+					hosted.set(id, await hostOwnedImage(env.IMAGES, owner, id, cropRowPng(value as Record<string, unknown>), `${id}.png`));
 				} catch (error) {
 					failed.set(id, cropFailure(error));
 				}
 			}
 			for (const id of expected) failed.set(id, { reason: 'Zotero crop batch ended before this crop was returned', retryable: true });
 		} catch (error) {
-			for (const { id } of batch) if (!readyCropIds.has(id)) failed.set(id, cropFailure(error));
+			for (const { id } of batch) if (!hosted.has(id)) failed.set(id, cropFailure(error));
 		}
 	}
 	console.info({
 		tag: 'PDF_PARSE',
 		event: 'zotero_source_crops_completed',
 		crop_count: input.crops.length,
-		ready_count: readyCropIds.size,
+		ready_count: hosted.size,
 		source: input.sourceLabel,
 	});
-	if (readyCropIds.size !== plannedIds.size) {
-		// Stored PNGs are the retry checkpoints: Workflow retries reuse the parsed document and every finished crop.
+	if (hosted.size !== input.crops.length) {
 		// A partial batch must never become a successful acquisition checkpoint.
 		const retryable = [...failed.values()].some(({ retryable }) => retryable);
 		const ErrorType = retryable ? Error : NonRetryableError;
 		const [firstId, first] = [...failed][0] ?? [];
 		throw new ErrorType(
-			`Structured PDF crops incomplete: ${readyCropIds.size}/${plannedIds.size}${first ? `; ${firstId}: ${first.reason}` : ''}`,
+			`Structured PDF crops incomplete: ${hosted.size}/${input.crops.length}${first ? `; ${firstId}: ${first.reason}` : ''}`,
 		);
 	}
+	// A PDF removed meanwhile was swept before these were stored: nothing would remove them later.
+	if (missing.length && !(await env.R2.head(input.pdfStorageKey))) {
+		await deleteOwnedImages(env.IMAGES, owner.creator);
+		throw new NonRetryableError('PDF source was removed during processing');
+	}
+	return hosted;
 }
 
 async function parsePdfArtifactStream(input: ReadableStream<Uint8Array>, byteLength: number, sourceLabel: string) {
@@ -342,9 +341,12 @@ async function parseStoredPdfRepresentation(env: CoreEnv, { inputContentHash, so
 			customMetadata: { artifactVersion: ZOTERO_SDT_ARTIFACT_VERSION, inputSha256: inputContentHash },
 		});
 	}
-	const normalized = normalizeStructuredPdf(document, storedPdfCropUrlPrefix(inputContentHash));
-	// The body becomes readable only after every planned crop is stored.
-	await ensureStructuredPdfSourceCrops(env, { crops: normalized.crops, inputContentHash, pdfStorageKey, sourceLabel });
+	// The body is written only once every planned crop is hosted: its pictures name where they are.
+	const { crops } = structuredPdfVisualPlan(document);
+	const normalized = normalizeStructuredPdf(
+		document,
+		await hostStructuredPdfCrops(env, { crops, inputContentHash, pdfStorageKey, sourceLabel }),
+	);
 	console.info({ tag: 'PDF_PARSE', event: 'zotero_sdt_completed', source: sourceLabel, ...normalized.parse });
 	return normalized;
 }

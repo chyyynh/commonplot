@@ -153,16 +153,33 @@ async function rehostResourceImage(images: ImagesBinding, { url: sourceUrl, owne
 	return { owner: owner.creator, deliveryUrl: deliveryUrl(image), sourceUrl, ...(await hostedDimensions(images, image, sourceUrl)) };
 }
 
-/** An image Core made itself, such as a figure cropped from a PDF, as a hosted one of `owner`: stored once by its bytes. */
-export async function hostImageBytes(images: ImagesBinding, owner: ImageOwner, bytes: Uint8Array, filename: string) {
-	const image = await storedImage(images, owner, hash('sha256', bytes, 'hex'), async () => ({
+export type HostedPicture = Readonly<{ url: string; width: number | null; height: number | null }>;
+
+function hostedPicture(image: ImageMetadata): HostedPicture {
+	const meta = image.meta ?? {};
+	return { url: deliveryUrl(image), width: storedDimension(meta.width), height: storedDimension(meta.height) };
+}
+
+/** The image `name` kept for `owner`, when it is stored. */
+export async function ownedImage(images: ImagesBinding, owner: ImageOwner, name: string): Promise<HostedPicture | null> {
+	const image = await hostedImage(images, `${owner.prefix}-${name}`);
+	return image && hostedPicture(image);
+}
+
+/** An image Core made itself, such as an area cropped from a PDF, as the hosted image `name` of `owner`, stored once. */
+export async function hostOwnedImage(images: ImagesBinding, owner: ImageOwner, name: string, bytes: Uint8Array, filename: string) {
+	const image = await storedImage(images, owner, name, async () => ({
 		// A copy: a Node buffer may be a view of a larger pooled one.
 		bytes: bytes.slice().buffer,
 		filename,
 		metadata: await probeImageDimensions(images, new Blob([bytes.slice()]).stream(), filename),
 	}));
-	const meta = image.meta ?? {};
-	return { url: deliveryUrl(image), width: storedDimension(meta.width), height: storedDimension(meta.height) };
+	return hostedPicture(image);
+}
+
+/** An image Core made, named by its bytes. */
+export function hostImageBytes(images: ImagesBinding, owner: ImageOwner, bytes: Uint8Array, filename: string) {
+	return hostOwnedImage(images, owner, hash('sha256', bytes, 'hex'), bytes, filename);
 }
 
 /** Deletes every image kept for the owner `creator`, and says how many there were. */
