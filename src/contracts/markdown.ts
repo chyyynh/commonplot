@@ -1,10 +1,13 @@
 // A Resource body's tree, and Core's one Markdown dialect (math, GFM, CJK-friendly emphasis): the Markdown a stored
 // tree is written out as for search, enrichment and LLM reads, and the parser for sources that arrive as Markdown.
-import type { Element, ElementContent } from 'hast';
+import { decodeNamedCharacterReference } from 'decode-named-character-reference';
+import type { Element, ElementContent, Nodes as HastNodes } from 'hast';
 import { fromHtml } from 'hast-util-from-html';
+import { raw } from 'hast-util-raw';
 import { toHtml } from 'hast-util-to-html';
 import { type Handle, type Options as ToMdastOptions, toMdast } from 'hast-util-to-mdast';
 import { toText } from 'hast-util-to-text';
+import { h } from 'hastscript';
 import type {
 	BlockContent,
 	FootnoteReference,
@@ -25,7 +28,7 @@ import type {
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
 import { gfmTableToMarkdown } from 'mdast-util-gfm-table';
-import { mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
+import { type InlineMath, mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
 import { type Handler as ToHastHandler, type Options as ToHastOptions, toHast } from 'mdast-util-to-hast';
 import { toMarkdown } from 'mdast-util-to-markdown';
 import { cjkFriendlyToMarkdown } from 'mdast-util-to-markdown-cjk-friendly';
@@ -34,6 +37,7 @@ import { cjkFriendlyExtension } from 'micromark-extension-cjk-friendly';
 import { gfmStrikethroughCjkFriendly } from 'micromark-extension-cjk-friendly-gfm-strikethrough';
 import { gfm } from 'micromark-extension-gfm';
 import { math } from 'micromark-extension-math';
+import { visit } from 'unist-util-visit';
 import { isHostedImageUrl } from './image-mapping';
 
 /*
@@ -164,39 +168,23 @@ export function cleanText(value: string | null | undefined): string {
 	return (value ?? '').replace(/\s+/gu, ' ').trim();
 }
 
-const NAMED_CHARACTERS: Record<string, string> = {
-	amp: '&',
-	lt: '<',
-	gt: '>',
-	quot: '"',
-	apos: "'",
-	nbsp: ' ',
-	ndash: '–',
-	mdash: '—',
-	lsquo: '‘',
-	rsquo: '’',
-	ldquo: '“',
-	rdquo: '”',
-	hellip: '…',
-};
-
 /**
  * Text with its HTML character references read: a headline taken from a page's metadata keeps them (`India&#8217;s`),
- * since nothing parsed it as HTML. A reference this does not know stays as written.
+ * since nothing parsed it as HTML. A reference HTML does not define stays as written.
  */
 export function decodeCharacterReferences(text: string): string {
-	return text.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/giu, (reference, code: string) => {
-		if (!code.startsWith('#')) return NAMED_CHARACTERS[code.toLowerCase()] ?? reference;
+	return text.replace(/&(#x[\da-f]+|#\d+|[a-z][a-z\d]*);/giu, (reference, code: string) => {
+		if (!code.startsWith('#')) return decodeNamedCharacterReference(code) || reference;
 		const point = code[1]?.toLowerCase() === 'x' ? Number.parseInt(code.slice(2), 16) : Number.parseInt(code.slice(1), 10);
 		return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : reference;
 	});
 }
 
 /** A Markdown table's first row is its header, which its cells say, as every table's do. */
-function withMarkdownHeaders(node: Nodes): void {
-	if (node.type === 'table')
-		for (const [index, row] of node.children.entries()) for (const cell of row.children) cell.header ??= index === 0;
-	else if ('children' in node) for (const child of node.children) withMarkdownHeaders(child);
+function withMarkdownHeaders(tree: Nodes): void {
+	visit(tree, 'table', (table) => {
+		for (const [index, row] of table.children.entries()) for (const cell of row.children) cell.header ??= index === 0;
+	});
 }
 
 /** Markdown as a body's tree: no raw HTML and no source positions. */
@@ -278,6 +266,8 @@ export function tableOf(rows: readonly (readonly TableCellSource[])[]): Table {
 
 const GFM_TRANSFORMS = gfmFromMarkdown().flatMap((extension) => extension.transforms ?? []);
 const GFM_TO_MARKDOWN = gfmToMarkdown({ tablePipeAlign: false });
+const MATH_TO_MARKDOWN = mathToMarkdown();
+const inlineMath = MATH_TO_MARKDOWN.handlers!.inlineMath!;
 const gfmTable = gfmTableToMarkdown({ tablePipeAlign: false }).handlers!.table!;
 
 const citeText = (cite: Cite) => cite.enumerator ?? cite.label;
@@ -316,40 +306,30 @@ function markdownTable(table: Table): Table {
 	return { ...table, children: [header, ...table.children] };
 }
 
-/** How the body's own nodes become HTML, for the parts of its Markdown written as HTML. */
+/**
+ * How the nodes HTML has no element for become HTML, for the parts of a body's Markdown written as HTML: the body's
+ * own, and a formula and a footnote mark as the Markdown that says them.
+ */
 const TO_HAST_HANDLERS: NonNullable<ToHastOptions['handlers']> = {
+	inlineMath: (_state, node: InlineMath) => ({ type: 'text', value: `$${node.value}$` }),
+	footnoteReference: (_state, node: FootnoteReference) => ({ type: 'text', value: `[^${node.label ?? node.identifier}]` }),
 	cite: (_state, node: Cite) => ({ type: 'text', value: `[${citeText(node)}]` }),
 	citeGroup: (_state, node: CiteGroup) => ({ type: 'text', value: `[${node.children.map(citeText).join(', ')}]` }),
-	superscript: (state, node: Superscript) => ({ type: 'element', tagName: 'sup', properties: {}, children: state.all(node) }),
-	subscript: (state, node: Subscript) => ({ type: 'element', tagName: 'sub', properties: {}, children: state.all(node) }),
-	embed: (state, node: Embed) => ({
-		type: 'element',
-		tagName: 'p',
-		properties: {},
-		children: state.all({ type: 'paragraph', children: [embedLink(node)] }),
-	}),
+	superscript: (state, node: Superscript) => h('sup', state.all(node)),
+	subscript: (state, node: Subscript) => h('sub', state.all(node)),
+	embed: (state, node: Embed) => h('p', state.all({ type: 'paragraph', children: [embedLink(node)] })),
 };
 
 function htmlTable(table: Table): string {
 	const phrasing = (children: PhrasingContent[]): ElementContent[] =>
 		(toHast({ type: 'paragraph', children }, { handlers: TO_HAST_HANDLERS }) as Element).children;
-	const rows: Element[] = table.children.map((row) => ({
-		type: 'element',
-		tagName: 'tr',
-		properties: {},
-		children: row.children.map((cell) => ({
-			type: 'element',
-			tagName: cell.header ? 'th' : 'td',
-			properties: { colSpan: cell.colspan, rowSpan: cell.rowspan },
-			children: phrasing(cell.children),
-		})),
-	}));
-	return toHtml({
-		type: 'element',
-		tagName: 'table',
-		properties: {},
-		children: [{ type: 'element', tagName: 'tbody', properties: {}, children: rows }],
-	});
+	const rows = table.children.map((row) =>
+		h(
+			'tr',
+			row.children.map((cell) => h(cell.header ? 'th' : 'td', { colSpan: cell.colspan, rowSpan: cell.rowspan }, phrasing(cell.children))),
+		),
+	);
+	return toHtml(h('table', [h('tbody', rows)]));
 }
 
 /** Bare URLs and emails in `tree`'s text become links in place, as GFM reads them from Markdown; links stay as they are. */
@@ -374,13 +354,20 @@ export function stringifyMarkdown(tree: Nodes): string {
 function writeMarkdown(tree: Nodes): string {
 	return toMarkdown(tree, {
 		bullet: '-',
-		extensions: [mathToMarkdown(), GFM_TO_MARKDOWN, CJK_MARKDOWN, cjkFriendlyGfmStrikethroughToMarkdown()],
+		extensions: [MATH_TO_MARKDOWN, GFM_TO_MARKDOWN, CJK_MARKDOWN, cjkFriendlyGfmStrikethroughToMarkdown()],
 		handlers: {
 			cite: (node: Cite) => `[${citeText(node)}]`,
 			citeGroup: (node: CiteGroup) => `[${node.children.map(citeText).join(', ')}]`,
 			container: (node: Container, _parent, state, info) => state.containerFlow(node, info),
 			caption: (node: Caption, _parent, state, info) => state.containerFlow(node, info),
 			embed: (node: Embed, parent, state, info) => state.handle(embedLink(node), parent, state, info),
+			// A table's row is one line and its cells end at a pipe, which a formula cannot escape: in a cell, a formula's
+			// line ends are the spaces TeX reads them as, and its bars are written `\vert`, which draws the same bar.
+			inlineMath: (node: InlineMath, parent, state, info) => {
+				const written = inlineMath(node, parent, state, info);
+				if (!state.stack.includes('tableCell')) return written;
+				return written.replace(/\s*\n\s*/gu, ' ').replace(/(\\.)|\|/gsu, (_bar, escaped?: string) => escaped ?? '\\vert ');
+			},
 			superscript: (node: Superscript, _parent, state, info) =>
 				`<sup>${state.containerPhrasing(node, { ...info, before: '>', after: '<' })}</sup>`,
 			subscript: (node: Subscript, _parent, state, info) =>
@@ -430,7 +417,7 @@ type Carrier = FootnoteReference & { data: { carried: PhrasingContent } };
  * across the phrasing mdast defines, so in a list item or a caption a `superscript` or `cite` would break its sentence
  * into blocks: it crosses as a footnote reference carrying it, which `htmlToMdast` puts back.
  */
-export function carried(node: Cite | Superscript | Subscript): FootnoteReference {
+export function carried(node: PhrasingContent): FootnoteReference {
 	const carrier: Carrier = { type: 'footnoteReference', identifier: '', data: { carried: node } };
 	return carrier;
 }
@@ -492,9 +479,9 @@ const htmlTableHandle: Handle = (state, node) => {
 	return container as unknown as ReturnType<Handle>;
 };
 
-/** An HTML fragment as mdast. HTML comments are invisible implementation metadata, never content. */
-export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
-	const tree = toMdast(fromHtml(html, { fragment: true }), {
+/** A hast tree as mdast. HTML comments are invisible implementation metadata, never content. */
+function hastToMdast(hast: HastNodes, options: ToMdastOptions = {}): Root {
+	const tree = toMdast(hast, {
 		...options,
 		handlers: {
 			sup: (state, node) => carried({ type: 'superscript', children: state.all(node) as PhrasingContent[] }),
@@ -515,6 +502,11 @@ export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 	return tree;
 }
 
+/** An HTML fragment as mdast. */
+export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
+	return hastToMdast(fromHtml(html, { fragment: true }), options);
+}
+
 const HTML_TAG = /<\/?([a-z][\w-]*)\b[^>]*>/giu;
 /** Elements a body's HTML may carry. Any other tag, like `<think>`, is text its author wrote. */
 const HTML_ELEMENTS = new Set(
@@ -523,36 +515,37 @@ const HTML_ELEMENTS = new Set(
 	),
 );
 
-/** Raw HTML from Markdown as mdast; a tag HTML does not define stays the text its author wrote. */
-function rawHtmlToMdast(html: string, options?: ToMdastOptions): Root {
-	return htmlToMdast(
-		html.replace(HTML_TAG, (tag, name: string) => (HTML_ELEMENTS.has(name.toLowerCase()) ? tag : tag.replace('<', '&lt;'))),
-		options,
+/**
+ * Nodes that hold raw HTML, as mdast without it: the HTML is parsed where it stands among them, so a tag Markdown
+ * split from its content is paired with it again, and a tag HTML does not define stays the text its author wrote.
+ * Nodes HTML cannot carry (math, footnote references, citations) cross as placeholders and come back as they were.
+ */
+function withHtmlParsed(nodes: Nodes[], options: ToMdastOptions = {}): Root {
+	const kept: PhrasingContent[] = [];
+	// The placeholder holds a character: around an empty element the spaces on its two sides would collapse into one.
+	const keep: ToHastHandler = (_state, node) => h('data', { value: String(kept.push(node) - 1) }, '​');
+	const hast = toHast(
+		{ type: 'root', children: nodes as Root['children'] },
+		{ handlers: { ...TO_HAST_HANDLERS, inlineMath: keep, footnoteReference: keep, cite: keep, citeGroup: keep }, allowDangerousHtml: true },
 	);
+	visit(hast, 'raw', (html) => {
+		html.value = html.value.replace(HTML_TAG, (tag, name: string) =>
+			HTML_ELEMENTS.has(name.toLowerCase()) ? tag : tag.replace('<', '&lt;'),
+		);
+	});
+	return hastToMdast(raw(hast), {
+		...options,
+		handlers: { ...options.handlers, data: (_state, node) => carried(kept[Number(node.properties.value)]!) },
+	});
 }
 
 const hasHtml = (nodes: readonly Nodes[]): boolean =>
 	nodes.some((node) => node.type === 'html' || ('children' in node && hasHtml(node.children)));
 
-/**
- * Phrasing with raw HTML in it, read as one HTML fragment, so parse5 pairs tags Markdown split around their content.
- * Nodes HTML cannot carry (math, footnote references, citations) cross as placeholders and come back as they were.
- */
+/** Phrasing with raw HTML in it. */
 function phrasingWithoutHtml(children: PhrasingContent[]): PhrasingContent[] {
 	if (!hasHtml(children)) return children;
-	const kept: PhrasingContent[] = [];
-	const keep: ToHastHandler = (_state, node) => {
-		const placeholder: Element = { type: 'element', tagName: 'data', properties: { value: String(kept.push(node) - 1) }, children: [] };
-		return placeholder;
-	};
-	const hast = toHast(
-		{ type: 'paragraph', children },
-		{ handlers: { ...TO_HAST_HANDLERS, inlineMath: keep, footnoteReference: keep, cite: keep, citeGroup: keep }, allowDangerousHtml: true },
-	);
-	const tree = rawHtmlToMdast(toHtml(hast, { allowDangerousHtml: true }), {
-		handlers: { data: (_state, node) => kept[Number(node.properties.value)] as ReturnType<Handle> },
-	});
-	return tree.children.flatMap((block) => (block.type === 'paragraph' ? block.children : []));
+	return withHtmlParsed([{ type: 'paragraph', children }]).children.flatMap((block) => (block.type === 'paragraph' ? block.children : []));
 }
 
 function flowWithoutHtml(children: Nodes[]): Nodes[] {
@@ -570,15 +563,8 @@ function flowWithoutHtml(children: Nodes[]): Nodes[] {
 		const end = /^\s*<figure\b/iu.test(node.value)
 			? children.findIndex((candidate, at) => at >= index && candidate.type === 'html' && /<\/figure>/iu.test(candidate.value))
 			: index;
-		const html = children
-			.slice(index, end < 0 ? index + 1 : end + 1)
-			.map((part) =>
-				part.type === 'html'
-					? part.value
-					: toHtml(toHast(part, { handlers: TO_HAST_HANDLERS, allowDangerousHtml: true }), { allowDangerousHtml: true }),
-			)
-			.join('\n');
-		flow.push(...rawHtmlToMdast(html, { handlers: { figure: captionedFigure } }).children);
+		const run = children.slice(index, end < 0 ? index + 1 : end + 1);
+		flow.push(...withHtmlParsed(run, { handlers: { figure: captionedFigure } }).children);
 		if (end > index) index = end;
 	}
 	return flow;
@@ -599,10 +585,11 @@ export function withoutRawHtml(tree: Root): Root {
  * A body keeps neither source positions, which describe the HTML or Markdown it was read from, nor a parser's hints
  * for rendering a node (a formula's `hName` and `hChildren`), which repeat the node.
  */
-function withoutSourceData(node: Nodes): void {
-	delete node.position;
-	delete node.data;
-	if ('children' in node) for (const child of node.children) withoutSourceData(child);
+function withoutSourceData(tree: Nodes): void {
+	visit(tree, (node) => {
+		delete node.position;
+		delete node.data;
+	});
 }
 
 // A Resource body or translation as stored: its tree, built by an adapter.

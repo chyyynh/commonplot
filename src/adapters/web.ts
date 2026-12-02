@@ -5,7 +5,7 @@ import { fromHtml } from 'hast-util-from-html';
 import { toHtml } from 'hast-util-to-html';
 import { defaultHandlers } from 'hast-util-to-mdast';
 import { DOMParser } from 'linkedom';
-import type { FootnoteDefinition, PhrasingContent, Root } from 'mdast';
+import type { PhrasingContent, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
 import { externalMediaUrl, LOOP_VIDEO_PATH, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
@@ -220,7 +220,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 									const identifier =
 										item.type === 'element' && item.tagName === 'li' ? FOOTNOTE_ID.exec(String(item.properties.id))?.[1] : undefined;
 									if (item.type !== 'element' || !identifier) return [];
-									const children = state.toFlow(state.all(item)) as FootnoteDefinition['children'];
+									const children = state.toFlow(state.all(item));
 									return [{ type: 'footnoteDefinition' as const, identifier, label: identifier, children }];
 								})
 							: [],

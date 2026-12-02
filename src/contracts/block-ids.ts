@@ -6,6 +6,7 @@
 // where the block sits. A translation's blocks go by their original's IDs.
 import type { Nodes, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
+import { visit } from 'unist-util-visit';
 
 const ID = '[1-9][0-9]{0,6}';
 
@@ -35,12 +36,10 @@ export const storedBlockId = (node: Nodes): number | undefined => {
 /** A stored body's blocks by ID. */
 export function blockIds(tree: Root): Map<Nodes, string> {
 	const ids = new Map<Nodes, string>();
-	const walk = (node: Nodes) => {
+	visit(tree, (node) => {
 		const id = storedBlockId(node);
 		if (id !== undefined) ids.set(node, String(id));
-		if ('children' in node) for (const child of node.children) walk(child);
-	};
-	walk(tree);
+	});
 	return ids;
 }
 
@@ -70,11 +69,9 @@ function blockText(node: Nodes): string {
 	const text = toString(node).normalize('NFC').replace(/\s+/g, ' ').trim();
 	if (text) return text;
 	const urls: string[] = [];
-	const collect = (inner: Nodes) => {
+	visit(node, (inner) => {
 		if (inner.type === 'image' || inner.type === 'embed') urls.push(inner.url);
-		if ('children' in inner) for (const child of inner.children) collect(child);
-	};
-	collect(node);
+	});
 	return urls.join(' ');
 }
 
@@ -92,11 +89,9 @@ const BLOCK_TYPES: ReadonlySet<Nodes['type']> = new Set([
 
 function blocksOf(tree: Root): Nodes[] {
 	const blocks: Nodes[] = [];
-	const walk = (node: Nodes) => {
+	visit(tree, (node) => {
 		if (BLOCK_TYPES.has(node.type)) blocks.push(node);
-		if ('children' in node) for (const child of node.children) walk(child);
-	};
-	walk(tree);
+	});
 	return blocks;
 }
 

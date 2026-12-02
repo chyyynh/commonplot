@@ -1,5 +1,6 @@
 // Pure Resource image selection and Hosted Images URL mapping; Cloudflare I/O lives in image-rehosting.ts.
 import type { Image, Nodes, Root } from 'mdast';
+import { visit } from 'unist-util-visit';
 import type { ResourceCreator, ResourceKindMetadata } from './resource-kinds.ts';
 
 const PREVIEW_IMAGE_TARGET_WIDTH = 1200;
@@ -29,9 +30,11 @@ type ResourceImageFields = Readonly<{
 	tree: Root;
 }>;
 
-function bodyImages(node: Nodes, found: Image[] = []): Image[] {
-	if (node.type === 'image') found.push(node);
-	if ('children' in node) for (const child of node.children) bodyImages(child, found);
+function bodyImages(tree: Nodes): Image[] {
+	const found: Image[] = [];
+	visit(tree, 'image', (image) => {
+		found.push(image);
+	});
 	return found;
 }
 

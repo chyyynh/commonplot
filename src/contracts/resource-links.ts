@@ -1,4 +1,5 @@
 import type { Nodes, Root } from 'mdast';
+import { visit } from 'unist-util-visit';
 import { cleanText, type Embed } from './markdown';
 import { canonicalPaperUrl, isPaperIdentifierScheme, PAPER_IDENTIFIERS } from './paper-identity';
 import { isXHost, type ResolvedResourceUrl, resolveResourceUrl } from './resource-url';
@@ -29,9 +30,11 @@ export function embedOf(href: string | null | undefined, title?: string | null):
 	return { type: 'embed', url: resolved.normalizedUrl, ...(named ? { title: named } : {}) };
 }
 
-function linkUrls(node: Nodes, found: string[] = []): string[] {
-	if (node.type === 'link' || node.type === 'definition' || node.type === 'embed') found.push(node.url);
-	if ('children' in node) for (const child of node.children) linkUrls(child, found);
+function linkUrls(tree: Nodes): string[] {
+	const found: string[] = [];
+	visit(tree, (node) => {
+		if (node.type === 'link' || node.type === 'definition' || node.type === 'embed') found.push(node.url);
+	});
 	return found;
 }
 
