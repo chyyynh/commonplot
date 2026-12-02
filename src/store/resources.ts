@@ -5,13 +5,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { numberBlocks } from '../contracts/block-ids';
-import {
-	bodyImagePresentations,
-	type HostedPreview,
-	normalizedResourceImageUrl,
-	PAPER_PAGE_SIZE,
-	presentBodyImages,
-} from '../contracts/image-mapping';
+import { type HostedPreview, normalizedResourceImageUrl, PAPER_PAGE_SIZE } from '../contracts/image-mapping';
 import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import type { NormalizedResource } from '../contracts/normalize-resource';
@@ -276,7 +270,6 @@ async function writeCanonicalResource(
 		SELECT 1 FROM written_resource
 	`);
 	if (!written.rows.length) throw new Error(`Resource ${resourceId} was not written`);
-	if (existing) await carryImagesToTranslations(db, resourceId, resource.tree);
 	await writeResourceKeys(db, resourceId, resource.normalizedUrl, resource.resourceIdentifiers, existing);
 	await writeResourceCreators(db, resourceId, resource.creators, existing);
 	if (resource.references?.length) {
@@ -767,26 +760,6 @@ async function articlePreview(db: NodePgDatabase, resourceId: string, resource: 
 		SELECT 1 FROM recorded
 	`);
 	return recorded.rows.length ? NO_PREVIEW : preview;
-}
-
-/**
- * A translation keeps its own copy of the original's pictures. Each takes what the original now says of where its
- * picture is hosted and how large it is, which is no part of the text: a translation stays as it was made.
- */
-async function carryImagesToTranslations(db: NodePgDatabase, resourceId: string, tree: Root) {
-	const pictures = bodyImagePresentations(tree);
-	if (!pictures.size) return;
-	const { rows } = await db.execute<{ lang: string; tree: Root }>(sql`
-		SELECT lang, tree FROM resource_derivations
-		WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND tree IS NOT NULL
-	`);
-	for (const translation of rows) {
-		if (!presentBodyImages(translation.tree, pictures)) continue;
-		await db.execute(sql`
-			UPDATE resource_derivations SET tree = ${JSON.stringify(translation.tree)}::jsonb
-			WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND lang = ${translation.lang}
-		`);
-	}
 }
 
 /**
