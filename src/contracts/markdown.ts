@@ -1,10 +1,13 @@
 // A Resource body's tree, and Core's one Markdown dialect (math, GFM, CJK-friendly emphasis): the Markdown a stored
 // tree is written out as for search, enrichment and LLM reads, and the parser for sources that arrive as Markdown.
-import type { Element, ElementContent } from 'hast';
+import { decodeNamedCharacterReference } from 'decode-named-character-reference';
+import type { Element, ElementContent, Nodes as HastNodes } from 'hast';
 import { fromHtml } from 'hast-util-from-html';
+import { raw } from 'hast-util-raw';
 import { toHtml } from 'hast-util-to-html';
 import { type Handle, type Options as ToMdastOptions, toMdast } from 'hast-util-to-mdast';
 import { toText } from 'hast-util-to-text';
+import { h } from 'hastscript';
 import type {
 	BlockContent,
 	FootnoteReference,
@@ -165,29 +168,13 @@ export function cleanText(value: string | null | undefined): string {
 	return (value ?? '').replace(/\s+/gu, ' ').trim();
 }
 
-const NAMED_CHARACTERS: Record<string, string> = {
-	amp: '&',
-	lt: '<',
-	gt: '>',
-	quot: '"',
-	apos: "'",
-	nbsp: ' ',
-	ndash: '–',
-	mdash: '—',
-	lsquo: '‘',
-	rsquo: '’',
-	ldquo: '“',
-	rdquo: '”',
-	hellip: '…',
-};
-
 /**
  * Text with its HTML character references read: a headline taken from a page's metadata keeps them (`India&#8217;s`),
- * since nothing parsed it as HTML. A reference this does not know stays as written.
+ * since nothing parsed it as HTML. A reference HTML does not define stays as written.
  */
 export function decodeCharacterReferences(text: string): string {
-	return text.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/giu, (reference, code: string) => {
-		if (!code.startsWith('#')) return NAMED_CHARACTERS[code.toLowerCase()] ?? reference;
+	return text.replace(/&(#x[\da-f]+|#\d+|[a-z][a-z\d]*);/giu, (reference, code: string) => {
+		if (!code.startsWith('#')) return decodeNamedCharacterReference(code) || reference;
 		const point = code[1]?.toLowerCase() === 'x' ? Number.parseInt(code.slice(2), 16) : Number.parseInt(code.slice(1), 10);
 		return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : reference;
 	});
@@ -321,36 +308,21 @@ function markdownTable(table: Table): Table {
 const TO_HAST_HANDLERS: NonNullable<ToHastOptions['handlers']> = {
 	cite: (_state, node: Cite) => ({ type: 'text', value: `[${citeText(node)}]` }),
 	citeGroup: (_state, node: CiteGroup) => ({ type: 'text', value: `[${node.children.map(citeText).join(', ')}]` }),
-	superscript: (state, node: Superscript) => ({ type: 'element', tagName: 'sup', properties: {}, children: state.all(node) }),
-	subscript: (state, node: Subscript) => ({ type: 'element', tagName: 'sub', properties: {}, children: state.all(node) }),
-	embed: (state, node: Embed) => ({
-		type: 'element',
-		tagName: 'p',
-		properties: {},
-		children: state.all({ type: 'paragraph', children: [embedLink(node)] }),
-	}),
+	superscript: (state, node: Superscript) => h('sup', state.all(node)),
+	subscript: (state, node: Subscript) => h('sub', state.all(node)),
+	embed: (state, node: Embed) => h('p', state.all({ type: 'paragraph', children: [embedLink(node)] })),
 };
 
 function htmlTable(table: Table): string {
 	const phrasing = (children: PhrasingContent[]): ElementContent[] =>
 		(toHast({ type: 'paragraph', children }, { handlers: TO_HAST_HANDLERS }) as Element).children;
-	const rows: Element[] = table.children.map((row) => ({
-		type: 'element',
-		tagName: 'tr',
-		properties: {},
-		children: row.children.map((cell) => ({
-			type: 'element',
-			tagName: cell.header ? 'th' : 'td',
-			properties: { colSpan: cell.colspan, rowSpan: cell.rowspan },
-			children: phrasing(cell.children),
-		})),
-	}));
-	return toHtml({
-		type: 'element',
-		tagName: 'table',
-		properties: {},
-		children: [{ type: 'element', tagName: 'tbody', properties: {}, children: rows }],
-	});
+	const rows = table.children.map((row) =>
+		h(
+			'tr',
+			row.children.map((cell) => h(cell.header ? 'th' : 'td', { colSpan: cell.colspan, rowSpan: cell.rowspan }, phrasing(cell.children))),
+		),
+	);
+	return toHtml(h('table', [h('tbody', rows)]));
 }
 
 /** Bare URLs and emails in `tree`'s text become links in place, as GFM reads them from Markdown; links stay as they are. */
@@ -493,9 +465,9 @@ const htmlTableHandle: Handle = (state, node) => {
 	return container as unknown as ReturnType<Handle>;
 };
 
-/** An HTML fragment as mdast. HTML comments are invisible implementation metadata, never content. */
-export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
-	const tree = toMdast(fromHtml(html, { fragment: true }), {
+/** A hast tree as mdast. HTML comments are invisible implementation metadata, never content. */
+function hastToMdast(hast: HastNodes, options: ToMdastOptions = {}): Root {
+	const tree = toMdast(hast, {
 		...options,
 		handlers: {
 			sup: (state, node) => carried({ type: 'superscript', children: state.all(node) as PhrasingContent[] }),
@@ -516,6 +488,11 @@ export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
 	return tree;
 }
 
+/** An HTML fragment as mdast. */
+export function htmlToMdast(html: string, options: ToMdastOptions = {}): Root {
+	return hastToMdast(fromHtml(html, { fragment: true }), options);
+}
+
 const HTML_TAG = /<\/?([a-z][\w-]*)\b[^>]*>/giu;
 /** Elements a body's HTML may carry. Any other tag, like `<think>`, is text its author wrote. */
 const HTML_ELEMENTS = new Set(
@@ -524,35 +501,34 @@ const HTML_ELEMENTS = new Set(
 	),
 );
 
-/** Raw HTML from Markdown as mdast; a tag HTML does not define stays the text its author wrote. */
-function rawHtmlToMdast(html: string, options?: ToMdastOptions): Root {
-	return htmlToMdast(
-		html.replace(HTML_TAG, (tag, name: string) => (HTML_ELEMENTS.has(name.toLowerCase()) ? tag : tag.replace('<', '&lt;'))),
-		options,
-	);
+/**
+ * Nodes that hold raw HTML, as mdast without it: the HTML is parsed where it stands among them, so a tag Markdown
+ * split from its content is paired with it again, and a tag HTML does not define stays the text its author wrote.
+ */
+function withHtmlParsed(nodes: Nodes[], toHastHandlers: NonNullable<ToHastOptions['handlers']>, options?: ToMdastOptions): Root {
+	const hast = toHast({ type: 'root', children: nodes as Root['children'] }, { handlers: toHastHandlers, allowDangerousHtml: true });
+	visit(hast, 'raw', (html) => {
+		html.value = html.value.replace(HTML_TAG, (tag, name: string) =>
+			HTML_ELEMENTS.has(name.toLowerCase()) ? tag : tag.replace('<', '&lt;'),
+		);
+	});
+	return hastToMdast(raw(hast), options);
 }
 
 const hasHtml = (nodes: readonly Nodes[]): boolean =>
 	nodes.some((node) => node.type === 'html' || ('children' in node && hasHtml(node.children)));
 
-/**
- * Phrasing with raw HTML in it, read as one HTML fragment, so parse5 pairs tags Markdown split around their content.
- * Nodes HTML cannot carry (math, footnote references, citations) cross as placeholders and come back as they were.
- */
+/** Phrasing with raw HTML in it. Nodes HTML cannot carry (math, footnote references, citations) cross as placeholders and come back as they were. */
 function phrasingWithoutHtml(children: PhrasingContent[]): PhrasingContent[] {
 	if (!hasHtml(children)) return children;
 	const kept: PhrasingContent[] = [];
-	const keep: ToHastHandler = (_state, node) => {
-		const placeholder: Element = { type: 'element', tagName: 'data', properties: { value: String(kept.push(node) - 1) }, children: [] };
-		return placeholder;
-	};
-	const hast = toHast(
-		{ type: 'paragraph', children },
-		{ handlers: { ...TO_HAST_HANDLERS, inlineMath: keep, footnoteReference: keep, cite: keep, citeGroup: keep }, allowDangerousHtml: true },
+	// The placeholder holds a character: around an empty element the spaces on its two sides would collapse into one.
+	const keep: ToHastHandler = (_state, node) => h('data', { value: String(kept.push(node) - 1) }, '\u200b');
+	const tree = withHtmlParsed(
+		[{ type: 'paragraph', children }],
+		{ ...TO_HAST_HANDLERS, inlineMath: keep, footnoteReference: keep, cite: keep, citeGroup: keep },
+		{ handlers: { data: (_state, node) => kept[Number(node.properties.value)] as ReturnType<Handle> } },
 	);
-	const tree = rawHtmlToMdast(toHtml(hast, { allowDangerousHtml: true }), {
-		handlers: { data: (_state, node) => kept[Number(node.properties.value)] as ReturnType<Handle> },
-	});
 	return tree.children.flatMap((block) => (block.type === 'paragraph' ? block.children : []));
 }
 
@@ -571,15 +547,8 @@ function flowWithoutHtml(children: Nodes[]): Nodes[] {
 		const end = /^\s*<figure\b/iu.test(node.value)
 			? children.findIndex((candidate, at) => at >= index && candidate.type === 'html' && /<\/figure>/iu.test(candidate.value))
 			: index;
-		const html = children
-			.slice(index, end < 0 ? index + 1 : end + 1)
-			.map((part) =>
-				part.type === 'html'
-					? part.value
-					: toHtml(toHast(part, { handlers: TO_HAST_HANDLERS, allowDangerousHtml: true }), { allowDangerousHtml: true }),
-			)
-			.join('\n');
-		flow.push(...rawHtmlToMdast(html, { handlers: { figure: captionedFigure } }).children);
+		const run = children.slice(index, end < 0 ? index + 1 : end + 1);
+		flow.push(...withHtmlParsed(run, TO_HAST_HANDLERS, { handlers: { figure: captionedFigure } }).children);
 		if (end > index) index = end;
 	}
 	return flow;
