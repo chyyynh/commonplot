@@ -1,7 +1,7 @@
 {
 	"name": "commonplot",
 	"displayName": "commonplot",
-	"version": "2.2.3",
+	"version": "2.2.5",
 	"description": "Save the articles, papers, posts and videos Claude recommends to your commonplot library with one tap, search and ask about what you saved, and work in your notebooks when you ask.",
 	"author": {
 		"name": "commonplot",
