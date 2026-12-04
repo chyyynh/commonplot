@@ -26,7 +26,7 @@ const ResourceCreatorSchema = z
 		verified: z.boolean().optional(),
 		/** The platform account behind the byline, by the id the platform never reassigns. */
 		get account() {
-			return z.strictObject({ platform: z.enum(RESOURCE_PLATFORM_NAMES), id: z.string().trim().min(1) }).optional();
+			return z.strictObject({ platform: z.enum(ENTITY_IDENTITY_SOURCES), id: z.string().trim().min(1) }).optional();
 		},
 	})
 	.refine((creator) => creator.given || creator.family || creator.literal, 'Creator must have a name');
@@ -149,8 +149,8 @@ export const RESOURCE_KEY_SCHEMES = ['url', ...PAPER_IDENTIFIER_SCHEMES, ...RESO
 export const ENTITY_TYPES = ['person', 'organization', 'product', 'work', 'event'] as const;
 export type EntityType = (typeof ENTITY_TYPES)[number];
 
-/** Where an entity has an identity of its own: a platform account, or a website by its registered domain. */
-export const ENTITY_IDENTITY_SOURCES = [...RESOURCE_PLATFORM_NAMES, 'web'] as const;
-export type EntityIdentitySource = ResourcePlatform | 'web';
+/** The platforms whose accounts are entities: a byline's account, and what an X or YouTube monitor follows. */
+export const ENTITY_IDENTITY_SOURCES = ['lesswrong', 'twitter', 'youtube'] as const satisfies readonly ResourcePlatform[];
+export type EntityIdentitySource = (typeof ENTITY_IDENTITY_SOURCES)[number];
 /** What an account shows, as its latest Resource had it; its name is its entity's and each byline's. */
 export type EntityIdentityProfile = Readonly<{ handle?: string; avatarUrl?: string; profileUrl?: string; verified?: boolean }>;

@@ -1,4 +1,4 @@
-import { type SQL, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { entityKey, type ResourceEntity } from '../contracts/resource';
 import type { EntityIdentitySource, EntityType } from '../contracts/resource-kinds';
@@ -60,19 +60,6 @@ export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number):
 	return rows;
 }
 
-/** Products this product's name starts with, as Claude Opus 4.5 starts with Claude, the shortest first. */
-export async function listProductLines(db: NodePgDatabase, id: string, name: string) {
-	// Dashes are compared as one, since GPT‑4.1 is written with a non-breaking hyphen.
-	const dashed = (value: SQL) => sql`translate(lower(${value}), '‐‑‒–—', '-----')`;
-	const { rows } = await db.execute<{ id: string; key: string; name: string }>(sql`
-		SELECT line.id::text, line.key, line.name FROM entities line
-		WHERE line.type = 'product' AND line.id <> ${id}::uuid
-			AND (starts_with(${dashed(sql`${name}`)}, ${dashed(sql`line.name`)} || ' ') OR starts_with(${dashed(sql`${name}`)}, ${dashed(sql`line.name`)} || '-'))
-		ORDER BY length(line.name) LIMIT 3
-	`);
-	return rows;
-}
-
 /** People named at least this often whose full name a one-word name is the first or last word of. */
 const FULL_NAME_MIN_USES = 3;
 
@@ -111,8 +98,9 @@ export async function deferEntityMatch(db: NodePgDatabase, id: string) {
 const ORPHAN_BATCH = 500;
 
 /**
- * Removes entities nothing holds any more: no Resource names them and they are no account's. A
- * Resource read again, or removed, leaves behind those only it named. One a day old or less is left alone, and one a
+ * Removes entities nothing holds any more: no Resource is mainly about them and they are no account's, which is what an
+ * entity is made for. A Resource read again, or removed, leaves behind those only it was about, with what merely
+ * mentions them. One a day old or less is left alone, and one a
  * writer holds is skipped: a writer that finds its entity gone makes it again.
  */
 export async function removeOrphanEntities(db: NodePgDatabase) {
@@ -120,7 +108,7 @@ export async function removeOrphanEntities(db: NodePgDatabase) {
 		DELETE FROM entities WHERE id IN (
 			SELECT e.id FROM entities e
 			WHERE e.created_at < NOW() - interval '1 day'
-				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id)
+				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id AND used.subject)
 				AND NOT EXISTS (SELECT 1 FROM entity_identities account WHERE account.entity_id = e.id)
 			LIMIT ${ORPHAN_BATCH} FOR UPDATE SKIP LOCKED
 		)
