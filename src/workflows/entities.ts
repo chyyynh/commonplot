@@ -42,7 +42,7 @@ const MAX_SUBJECT_QUESTIONS = 16;
 const SUBJECT_CONFIDENCE = 0.9;
 /** GLiNER is this sure a name is of its type before Jev is asked about a name no stored entity has. */
 const NAMED_CONFIDENCE = 0.8;
-/** A name becomes a new entity only when Jev is this sure it is a proper name; later texts link to it. */
+/** A name the text is mainly about becomes a new entity only when Jev is this sure it is a proper name; later texts link to it. */
 const NEW_ENTITY_CONFIDENCE = 0.8;
 /** Jev picks a stored candidate only with at least this probability. */
 const CANDIDATE_CONFIDENCE = 0.5;
@@ -272,22 +272,28 @@ function namedQuestion(span: Span): JevQuestion {
  * One Jev call settles each name, leading and most repeated names first, and asks of each whether it is one of the
  * text's main subjects: one question a name, so a text may have several subjects or none. Sets each settled span's entity and how
  * sure Jev is that it is a subject; returns the questions asked.
+ *
+ * A name no stored entity has becomes one only as a subject of the text. One a text names in passing, and no other
+ * text is about, would be an entity of its own that nothing leads to: two in three were, each matched against the
+ * rest for nothing. So only the names asked about as subjects are asked whether they are proper names.
  */
 async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, processingId: string) {
 	const ranked = [...spans].sort((a, b) => Number(b.lead) - Number(a.lead) || b.count - a.count || b.confidence - a.confidence);
 	const questions: Record<string, JevQuestion> = {};
-	const asked: { id: string; span: Span }[] = [];
-	for (const span of ranked) {
-		if (asked.length >= MAX_LINK_QUESTIONS) break;
-		if (span.entity || !(span.candidates.length || mayBeNew(span))) continue;
-		const id = `q${asked.length}`;
-		if (span.candidates.length) questions[id] = candidateQuestion(span);
-		if (mayBeNew(span)) questions[`n${asked.length}`] = namedQuestion(span);
-		asked.push({ id, span });
-	}
 	const subjects = ranked
 		.filter((span) => span.entity || span.candidates.length || span.confidence >= NAMED_CONFIDENCE)
 		.slice(0, MAX_SUBJECT_QUESTIONS);
+	const mayBeSubject = new Set(subjects);
+	const asked: { id: string; span: Span; fresh: boolean }[] = [];
+	for (const span of ranked) {
+		if (asked.length >= MAX_LINK_QUESTIONS) break;
+		const fresh = mayBeNew(span) && mayBeSubject.has(span);
+		if (span.entity || !(span.candidates.length || fresh)) continue;
+		const id = `q${asked.length}`;
+		if (span.candidates.length) questions[id] = candidateQuestion(span);
+		if (fresh) questions[`n${asked.length}`] = namedQuestion(span);
+		asked.push({ id, span, fresh });
+	}
 	for (const [index, span] of subjects.entries())
 		questions[`s${index}`] = {
 			type: 'noul',
@@ -296,21 +302,27 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 	if (!Object.keys(questions).length) return { questions: 0, tokens: 0, model: undefined };
 
 	const result = await askJev(env, { feature: 'resource-entities', processing_id: processingId }, text, questions);
-	for (const { id, span } of asked) {
+	for (const [index, span] of subjects.entries()) {
+		const answer = result.answers[`s${index}`];
+		if (answer && 'noul' in answer) span.subject = answer.noul;
+	}
+	for (const { id, span, fresh } of asked) {
 		const which = result.answers[id];
-		const named = result.answers[`n${id.slice(1)}`];
+		const named = fresh ? result.answers[`n${id.slice(1)}`] : undefined;
 		// A name unsure between stored candidates is neither: only one that is none of them may be new.
 		if (which && 'choice' in which && which.choice !== 'none') {
 			const picked = span.candidates[Number(which.choice.slice(1))];
 			const sure = which.probabilities[which.choice] ?? 0;
 			const needed = picked && entityKey(picked.name) === entityKey(span.text) ? SAME_NAME_CONFIDENCE : CANDIDATE_CONFIDENCE;
 			if (picked && sure >= needed) span.entity = { name: picked.name, type: picked.type, key: picked.key };
-		} else if (span.type !== 'place' && named && 'noul' in named && named.noul >= NEW_ENTITY_CONFIDENCE)
+		} else if (
+			span.type !== 'place' &&
+			span.subject >= SUBJECT_CONFIDENCE &&
+			named &&
+			'noul' in named &&
+			named.noul >= NEW_ENTITY_CONFIDENCE
+		)
 			span.entity = { name: span.text, type: span.type };
-	}
-	for (const [index, span] of subjects.entries()) {
-		const answer = result.answers[`s${index}`];
-		if (answer && 'noul' in answer) span.subject = answer.noul;
 	}
 	return { questions: Object.keys(questions).length, tokens: result.usage.input_tokens, model: result.model };
 }
