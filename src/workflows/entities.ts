@@ -87,7 +87,7 @@ type Span = {
 	candidates: EntityCandidate[];
 	/** Written as an @handle somewhere in the text. */
 	handle: boolean;
-	entity?: { name: string; type: EntityType; key?: string };
+	entity?: { name: string; type: EntityType; id?: string; rejected?: string[] };
 	/** How sure Jev is that the text is mainly about this name. */
 	subject: number;
 };
@@ -218,7 +218,7 @@ async function attachCandidates(spans: Map<string, Span>, text: string, env: Cor
 	);
 	for (const account of accounts) {
 		const span = spans.get(account.handle);
-		if (span) span.entity = { name: account.name, type: account.type, key: account.key };
+		if (span) span.entity = { name: account.name, type: account.type, id: account.id };
 	}
 	for (const [key, span] of spans) {
 		const queries = new Set([...lookupKeys(key), span.text.toLowerCase()]);
@@ -314,7 +314,7 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 			const picked = span.candidates[Number(which.choice.slice(1))];
 			const sure = which.probabilities[which.choice] ?? 0;
 			const needed = picked && entityKey(picked.name) === entityKey(span.text) ? SAME_NAME_CONFIDENCE : CANDIDATE_CONFIDENCE;
-			if (picked && sure >= needed) span.entity = { name: picked.name, type: picked.type, key: picked.key };
+			if (picked && sure >= needed) span.entity = { name: picked.name, type: picked.type, id: picked.id };
 		} else if (
 			span.type !== 'place' &&
 			span.subject >= SUBJECT_CONFIDENCE &&
@@ -322,7 +322,7 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 			'noul' in named &&
 			named.noul >= NEW_ENTITY_CONFIDENCE
 		)
-			span.entity = { name: span.text, type: span.type };
+			span.entity = { name: span.text, type: span.type, rejected: span.candidates.map(({ id }) => id) };
 	}
 	return { questions: Object.keys(questions).length, tokens: result.usage.input_tokens, model: result.model };
 }
@@ -333,10 +333,14 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
  * blog is about its own models.
  */
 function collectEntities(spans: Iterable<Span>, credited: readonly string[]): ResourceEntity[] {
-	const entities = new Map<string, { name: string; type: EntityType; subject: boolean; key?: string; names: string[]; count: number }>();
+	const entities = new Map<
+		string,
+		{ name: string; type: EntityType; subject: boolean; id?: string; rejected?: string[]; names: string[]; count: number }
+	>();
 	for (const span of spans) {
 		if (!span.entity) continue;
-		const key = span.entity.key ?? entityKey(span.entity.name);
+		// A new name is one entity per type: the same name as another type is another thing.
+		const key = span.entity.id ?? `${span.entity.type}:${entityKey(span.entity.name)}`;
 		const entity = entities.get(key) ?? { ...span.entity, subject: false, names: [], count: 0 };
 		entity.subject ||= span.subject >= SUBJECT_CONFIDENCE;
 		entity.count += span.count;
@@ -413,10 +417,11 @@ function describeEntity({ name, type, names, titles }: UnmatchedEntity) {
 	return lines.join('\n');
 }
 
-/** A candidate as Jev reads it, saying when it is itself an account rather than an entity Resources name. */
+/** A candidate as Jev reads it, saying when it is an account's entity. */
 function accountCriterion(candidate: EntityCandidate) {
-	const kind = ACCOUNT_KINDS[candidate.key.split(':')[0] as EntityIdentitySource];
-	return kind ? `${candidateCriterion(candidate)} (${kind.toLowerCase()})` : candidateCriterion(candidate);
+	return candidate.account
+		? `${candidateCriterion(candidate)} (${ACCOUNT_KINDS[candidate.account].toLowerCase()})`
+		: candidateCriterion(candidate);
 }
 
 /** Stored entities with a name like the entity's. */
@@ -483,7 +488,7 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 		by: 'account',
 		account: `${account.scheme}:${account.value}`,
 		name: account.name,
-		into: picked.key,
+		into: picked.name,
 	});
 	return 1;
 }
@@ -505,7 +510,7 @@ async function matchFullName(env: CoreEnv, db: NodePgDatabase, entity: Unmatched
 	const person = people[Number(answer.choice.slice(1))];
 	if (!person || (answer.probabilities[answer.choice] ?? 0) < MERGE_CONFIDENCE) return 0;
 	if (!(await mergeEntities(db, entity.id, person.id))) return 0;
-	console.info({ tag: 'AI', event: 'entity_merged', by: 'full_name', name: entity.name, into: person.key });
+	console.info({ tag: 'AI', event: 'entity_merged', by: 'full_name', name: entity.name, into: person.name });
 	return 1;
 }
 
@@ -540,14 +545,14 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
 		event: 'entity_judged',
 		name: entity.name,
 		uses: entity.uses,
-		same: same.map(({ key }) => key),
-		different: candidates.filter((candidate) => !same.includes(candidate)).map(({ key }) => key),
+		same: same.map(({ name }) => name),
+		different: candidates.filter((candidate) => !same.includes(candidate)).map(({ name }) => name),
 	});
-	const [winner, ...losers] = [{ id: entity.id, key: entity.name, uses: entity.uses }, ...same].sort((a, b) => b.uses - a.uses);
+	const [winner, ...losers] = [{ id: entity.id, name: entity.name, uses: entity.uses }, ...same].sort((a, b) => b.uses - a.uses);
 	let merged = 0;
 	for (const loser of losers)
 		if (await mergeEntities(db, loser.id, winner.id)) {
-			console.info({ tag: 'AI', event: 'entity_merged', by: 'same_name', name: loser.key, into: winner.key });
+			console.info({ tag: 'AI', event: 'entity_merged', by: 'same_name', name: loser.name, into: winner.name });
 			merged++;
 		}
 	return merged;

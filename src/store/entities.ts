@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { entityKey, type ResourceEntity } from '../contracts/resource';
 import type { EntityIdentitySource, EntityType } from '../contracts/resource-kinds';
+import { lockKeys } from './db';
 
 /** An entity waiting to be matched against the others: one an account became, or one Resources name. */
 export type UnmatchedEntity = Readonly<{
@@ -65,9 +66,9 @@ const FULL_NAME_MIN_USES = 3;
 
 /** People with a full name this one-word name begins or ends, as Joe Biden for Biden, the most named first. */
 export async function listFullNames(db: NodePgDatabase, id: string, name: string) {
-	const { rows } = await db.execute<{ id: string; key: string; name: string; uses: number }>(sql`
+	const { rows } = await db.execute<{ id: string; name: string; uses: number }>(sql`
 		SELECT * FROM (
-			SELECT person.id::text, person.key, person.name,
+			SELECT person.id::text, person.name,
 			       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = person.id) AS uses
 			FROM entities person
 			WHERE person.type = 'person' AND person.id <> ${id}::uuid AND person.name ~ ' '
@@ -145,40 +146,59 @@ export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerI
 	});
 }
 
+/** The lock namespace a new entity's name is made under, with its type: `<type>:<normalized name>`. */
+const ENTITY_NAME_LOCK = 'entity-name:';
+
 /**
- * Replaces what a Resource is about, and records each name the text used for each entity. Run inside the caller's transaction.
+ * Replaces what a Resource is about, and records each name the text used for each entity. Run inside the caller's
+ * transaction. A settled entity keeps its id. A new name becomes a stored entity of its type written alike that it was
+ * not judged different from, else a new one: made under a lock on its name and type, so writers making the same name
+ * at once make one entity. A settled entity merged away meanwhile is found the same way, by the names it moved with.
  */
 export async function replaceResourceEntities(db: NodePgDatabase, resourceId: string, entities: readonly ResourceEntity[]) {
 	await db.execute(sql`DELETE FROM resource_entities WHERE resource_id = ${resourceId}::uuid`);
 	if (!entities.length) return;
-	// Sorted keys lock entity rows in one order across concurrent writers.
-	const rows = entities
-		.map(({ names, ...entity }) => ({
-			...entity,
-			key: entity.key ?? entityKey(entity.name),
-			names: names.map((name) => ({ key: entityKey(name), name: name.toLowerCase() })).filter(({ key }) => key),
-		}))
-		.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+	const rows = entities.map(({ names, ...entity }) => ({
+		id: entity.id ?? null,
+		name: entity.name,
+		type: entity.type,
+		subject: entity.subject,
+		normalized: entityKey(entity.name),
+		rejected: entity.rejected ?? [],
+		names: names.map((name) => ({ key: entityKey(name), name: name.toLowerCase() })).filter(({ key }) => key),
+	}));
+	await lockKeys(
+		db,
+		ENTITY_NAME_LOCK,
+		rows.map(({ type, normalized }) => `${type}:${normalized}`),
+	);
 	await db.execute(sql`
-		WITH incoming AS (
-			SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
-			AS incoming(key text, name text, type text, subject boolean, names jsonb)
-		), stored AS (
-			INSERT INTO entities (key, name, type)
-			SELECT DISTINCT ON (key) key, name, type FROM incoming ORDER BY key, subject DESC
-			ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
-			RETURNING id, key
+		WITH incoming AS MATERIALIZED (
+			SELECT incoming.*, gen_random_uuid() AS fresh FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
+			AS incoming(id uuid, name text, type text, subject boolean, normalized text, rejected jsonb, names jsonb)
+		), resolved AS MATERIALIZED (
+			SELECT incoming.*, COALESCE(
+				(SELECT settled.id FROM entities settled WHERE settled.id = incoming.id),
+				(SELECT alike.id FROM entity_aliases written JOIN entities alike ON alike.id = written.entity_id
+				 WHERE written.normalized = incoming.normalized AND alike.type = incoming.type AND NOT (incoming.rejected ? alike.id::text)
+				 ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = alike.id) DESC, alike.created_at
+				 LIMIT 1),
+				incoming.fresh
+			) AS entity_id
+			FROM incoming
+		), created AS (
+			INSERT INTO entities (id, name, type)
+			SELECT entity_id, name, type FROM resolved WHERE entity_id = fresh
 		), linked AS (
 			INSERT INTO resource_entities (resource_id, entity_id, subject)
-			SELECT DISTINCT ON (stored.id) ${resourceId}::uuid, stored.id, incoming.subject
-			FROM incoming JOIN stored USING (key)
-			ORDER BY stored.id, incoming.subject DESC
+			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, subject
+			FROM resolved
+			ORDER BY entity_id, subject DESC
 		)
 		INSERT INTO entity_aliases (normalized, entity_id, written)
-		SELECT DISTINCT ON (written.key, stored.id) written.key, stored.id, written.name
-		FROM incoming JOIN stored USING (key)
-		CROSS JOIN jsonb_to_recordset(incoming.names) AS written(key text, name text)
-		ORDER BY written.key, stored.id
+		SELECT DISTINCT ON (written.key, resolved.entity_id) written.key, resolved.entity_id, written.name
+		FROM resolved CROSS JOIN jsonb_to_recordset(resolved.names) AS written(key text, name text)
+		ORDER BY written.key, resolved.entity_id
 		ON CONFLICT (normalized, entity_id) DO NOTHING
 	`);
 }
@@ -186,8 +206,8 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 /** The entities of the X accounts with these lowercase handles. */
 export async function listHandleEntities(db: NodePgDatabase, handles: readonly string[]) {
 	if (!handles.length) return [];
-	const result = await db.execute<{ handle: string; key: string; name: string; type: EntityType }>(sql`
-		SELECT lower(account.profile ->> 'handle') AS handle, entity.key, entity.name, entity.type
+	const result = await db.execute<{ handle: string; id: string; name: string; type: EntityType }>(sql`
+		SELECT lower(account.profile ->> 'handle') AS handle, entity.id::text, entity.name, entity.type
 		FROM entity_identities account JOIN entities entity ON entity.id = account.entity_id
 		WHERE account.source = 'twitter' AND lower(account.profile ->> 'handle') = ANY(${sql.param([...handles])}::text[])
 	`);
@@ -195,12 +215,13 @@ export async function listHandleEntities(db: NodePgDatabase, handles: readonly s
 }
 
 export type EntityCandidate = Readonly<{
-	/** The name key or the name it was found by. */
+	/** The normalized name or the name it was found by. */
 	query: string;
 	id: string;
-	key: string;
 	name: string;
 	type: EntityType;
+	/** The platform of the account it is, if it is one's. */
+	account: EntityIdentitySource | null;
 	/** How alike the name it was found by is to one of its names: 1 when the keys are the same. */
 	score: number;
 	/** How many Resources name it. */
@@ -233,7 +254,8 @@ export async function listEntityCandidates(
 				WHERE written % query.name ORDER BY score DESC LIMIT ${SIMILAR_NAMES}
 			) alike
 		)
-		SELECT DISTINCT ON (found.query, e.id) found.query, e.id::text, e.key, e.name, e.type, found.score,
+		SELECT DISTINCT ON (found.query, e.id) found.query, e.id::text, e.name, e.type, found.score,
+		       (SELECT account.source FROM entity_identities account WHERE account.entity_id = e.id ORDER BY account.source LIMIT 1) AS account,
 		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = e.id) AS uses,
 		       -- An untitled Resource, such as a post, shows its summary instead.
 		       (SELECT left(COALESCE(r.title, (SELECT card.summary FROM resource_derivations card

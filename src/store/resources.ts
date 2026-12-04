@@ -128,10 +128,13 @@ async function lockResourceIfAny(db: NodePgDatabase, resourceId: string): Promis
  * Replaces a Resource's byline. Each platform account it names is upserted by the id the platform never reassigns, so
  * its handle, name and avatar follow this latest acquisition.
  */
+/** The lock namespace an account's entity is made under: `<platform>:<id>`. */
+const ACCOUNT_LOCK = 'entity-account:';
+
 /**
- * Writes a Resource's byline. An account seen for the first time becomes an entity of its own, keyed
- * `<platform>:<id>`, named by its name and handle, and taken for a person until the account matching merges it into
- * the entity it is; a known one keeps its entity and takes the newest profile.
+ * Writes a Resource's byline. An account seen for the first time becomes an entity of its own, named by its name and
+ * handle, and taken for a person until the account matching merges it into the entity it is; it is made under a lock
+ * on the account, so writers that meet it at once make one. A known one keeps its entity and takes the newest profile.
  */
 async function writeResourceCreators(db: NodePgDatabase, resourceId: string, creators: NormalizedResource['creators'], existing: boolean) {
 	if (existing) await db.execute(sql`DELETE FROM resource_creators WHERE resource_id = ${resourceId}::uuid`);
@@ -151,26 +154,30 @@ async function writeResourceCreators(db: NodePgDatabase, resourceId: string, cre
 			profile,
 		};
 	});
+	await lockKeys(
+		db,
+		ACCOUNT_LOCK,
+		rows.flatMap(({ scheme, value }) => (scheme && value ? [`${scheme}:${value}`] : [])),
+	);
 	await db.execute(sql`
 		WITH incoming AS (
 			SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS creator(
 				position integer, role text, name text, names jsonb, scheme text, value text, profile jsonb
 			)
-		), account AS (
-			SELECT DISTINCT ON (scheme, value) scheme, value, name, names, profile
+		), account AS MATERIALIZED (
+			SELECT DISTINCT ON (scheme, value) scheme, value, name, names, profile, gen_random_uuid() AS fresh
 			FROM incoming WHERE scheme IS NOT NULL
 			ORDER BY scheme, value, position
 		), created AS (
-			INSERT INTO entities (key, name, type)
-			SELECT account.scheme || ':' || account.value, account.name, 'person'
+			INSERT INTO entities (id, name, type)
+			SELECT account.fresh, account.name, 'person'
 			FROM account
 			WHERE NOT EXISTS (SELECT 1 FROM entity_identities known WHERE known.source = account.scheme AND known.external_id = account.value)
-			ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
-			RETURNING id, key
+			RETURNING id
 		), named AS (
 			INSERT INTO entity_aliases (normalized, entity_id, written)
 			SELECT DISTINCT ON (written.key, created.id) written.key, created.id, written.name
-			FROM account JOIN created ON created.key = account.scheme || ':' || account.value
+			FROM account JOIN created ON created.id = account.fresh
 			CROSS JOIN jsonb_to_recordset(account.names) AS written(key text, name text)
 			ORDER BY written.key, created.id
 			ON CONFLICT DO NOTHING
@@ -179,7 +186,7 @@ async function writeResourceCreators(db: NodePgDatabase, resourceId: string, cre
 			SELECT account.scheme, account.value, COALESCE(known.entity_id, created.id), account.profile
 			FROM account
 			LEFT JOIN entity_identities known ON known.source = account.scheme AND known.external_id = account.value
-			LEFT JOIN created ON created.key = account.scheme || ':' || account.value
+			LEFT JOIN created ON created.id = account.fresh
 			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
 			RETURNING source AS scheme, external_id AS value
 		)
