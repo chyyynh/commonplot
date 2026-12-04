@@ -111,7 +111,7 @@ export async function deferEntityMatch(db: NodePgDatabase, id: string) {
 const ORPHAN_BATCH = 500;
 
 /**
- * Removes entities nothing holds any more: no Resource names them, they are no account's and nobody's topic. A
+ * Removes entities nothing holds any more: no Resource names them and they are no account's. A
  * Resource read again, or removed, leaves behind those only it named. One a day old or less is left alone, and one a
  * writer holds is skipped: a writer that finds its entity gone makes it again.
  */
@@ -122,7 +122,6 @@ export async function removeOrphanEntities(db: NodePgDatabase) {
 			WHERE e.created_at < NOW() - interval '1 day'
 				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id)
 				AND NOT EXISTS (SELECT 1 FROM entity_identities account WHERE account.entity_id = e.id)
-				AND NOT EXISTS (SELECT 1 FROM entity_follows follow WHERE follow.entity_id = e.id AND follow.removed_at IS NULL)
 			LIMIT ${ORPHAN_BATCH} FOR UPDATE SKIP LOCKED
 		)
 	`);
@@ -130,7 +129,7 @@ export async function removeOrphanEntities(db: NodePgDatabase) {
 }
 
 /**
- * Merges `loserId` into `winnerId`: its links (a subject of either stays one), accounts, names and followers move to the
+ * Merges `loserId` into `winnerId`: its links (a subject of either stays one), accounts and names move to the
  * winner, its URL and those that led to it now lead to the winner, and it is deleted with what stayed on it. False
  * when either is gone, merged by another sweep meanwhile.
  */
@@ -150,13 +149,6 @@ export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerI
 			INSERT INTO entity_aliases (normalized, entity_id, written)
 			SELECT normalized, ${winner}, written FROM entity_aliases WHERE entity_id = ${loser}
 			ON CONFLICT (normalized, entity_id) DO NOTHING
-		`);
-		// A follower of both keeps following the winner.
-		await tx.execute(sql`
-			UPDATE entity_follows follow SET entity_id = ${winner}
-			WHERE follow.entity_id = ${loser} AND (follow.removed_at IS NOT NULL OR NOT EXISTS (
-				SELECT 1 FROM entity_follows kept WHERE kept.user_id = follow.user_id AND kept.entity_id = ${winner} AND kept.removed_at IS NULL
-			))
 		`);
 		await tx.execute(sql`UPDATE entity_redirects SET entity_id = ${winner} WHERE entity_id = ${loser}`);
 		await tx.execute(sql`INSERT INTO entity_redirects (short_id, entity_id) SELECT short_id, ${winner} FROM entities WHERE id = ${loser}`);
