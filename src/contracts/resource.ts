@@ -48,8 +48,10 @@ export type ResourceEntity = Readonly<{
 	name: string;
 	type: EntityType;
 	subject: boolean;
-	/** The stored entity's key when it is not its name's, as for an X account named by its @handle. */
-	key?: string;
+	/** The stored entity it is, when the text's name was settled as one. */
+	id?: string;
+	/** For a name that is no stored entity, the stored ones written alike that were judged different: it never becomes one of them. */
+	rejected?: readonly string[];
 	/** The names the text wrote it with, which find it again in later texts. */
 	names: readonly string[];
 }>;
