@@ -13,7 +13,6 @@ import {
 	listHandleEntities,
 	claimUnmatchedEntities,
 	listFullNames,
-	listProductLines,
 	mergeEntities,
 	removeOrphanEntities,
 	setEntityType,
@@ -392,21 +391,17 @@ const MATCH_BATCH = 300;
 const MATCH_CONCURRENCY = 4;
 /** How sure Jev must be before two entities merge, since a wrong merge moves Resources. */
 const MERGE_CONFIDENCE = 0.8;
-/** Asked from the name alone, Jev gives Claude 0.7 and GPT 0.55 as a product's name, and Pro, v4 or Studio under 0.4. */
-const PRODUCT_LINE_NAMED = 0.5;
 
 type UnmatchedAccount = UnmatchedEntity & { scheme: EntityIdentitySource; value: string };
 
 const ACCOUNT_KINDS: Record<EntityIdentitySource, string> = {
 	twitter: 'An X account',
 	youtube: 'A YouTube channel',
-	hackernews: 'A Hacker News user',
 	lesswrong: 'A LessWrong user',
-	web: 'A website',
 };
 
-function describeAccount({ scheme, value, name, handle, titles }: UnmatchedAccount) {
-	const lines = [`${ACCOUNT_KINDS[scheme]} named "${name}"${handle ? ` (@${handle})` : ''}${scheme === 'web' ? ` at ${value}` : ''}.`];
+function describeAccount({ scheme, name, handle, titles }: UnmatchedAccount) {
+	const lines = [`${ACCOUNT_KINDS[scheme]} named "${name}"${handle ? ` (@${handle})` : ''}.`];
 	if (titles.length) lines.push('Its latest posts:', ...titles.map((title) => `- ${title}`));
 	return lines.join('\n');
 }
@@ -493,44 +488,6 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 	return 1;
 }
 
-/** Questions asking whether a product is a version of each product line its name starts with. */
-function productLineQuestions(name: string, lines: readonly { name: string }[]): Record<string, JevQuestion> {
-	return Object.fromEntries(
-		lines.map((line, index) => [
-			`line${index}`,
-			{
-				type: 'choice',
-				instructions: `What is "${name}"?`,
-				criteria: {
-					version: `A model, version, tier, size or edition of ${line.name} itself`,
-					separate: `A separate app, tool, feature, service, platform or program that carries the ${line.name} name`,
-					unrelated: 'Something unrelated that only shares the name',
-				},
-			},
-		]),
-	);
-}
-
-/** How sure Jev is that each product line's name is a product's, asked once a sweep from the name alone. */
-type LineNames = Map<string, Promise<number>>;
-
-/** Whether a product line's name is a product's (Claude, GPT) rather than a generic word (Pro, v4); asked apart from any version, which would sway it. */
-function lineNamed(env: CoreEnv, named: LineNames, line: { id: string; name: string }) {
-	let sure = named.get(line.id);
-	if (!sure) {
-		sure = askJev(env, { feature: 'entity-matching', processing_id: line.id }, `"${line.name}", a product name.`, {
-			named: {
-				type: 'noul',
-				instructions: `Is "${line.name}" on its own the name of one specific product or product line, rather than a generic word, tier or version number?`,
-			},
-		}).then(({ answers }) => (answers.named && 'noul' in answers.named ? answers.named.noul : 0));
-		// A failed question is asked again by the next entity.
-		sure.catch(() => named.delete(line.id));
-		named.set(line.id, sure);
-	}
-	return sure;
-}
-
 /**
  * A person named by one word (Biden, Elon) against the people whose full name that word begins or ends: Jev reads what
  * Resources say about them and picks the one meant, which the name merges into.
@@ -554,62 +511,43 @@ async function matchFullName(env: CoreEnv, db: NodePgDatabase, entity: Unmatched
 
 /**
  * An entity Resources name against the stored entities named alike, one question each, since several may be it. Those
- * Jev is sure are the same merge into the most named of them. A product that
- * is a version of a product line its name starts with (Claude Opus 4.5 of Claude) merges into that line instead.
+ * Jev is sure are the same merge into the most named of them.
  */
-async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: UnmatchedEntity, named: LineNames) {
+async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: UnmatchedEntity) {
 	if (entity.type === 'person' && !/\s/u.test(entity.name)) {
 		const merged = await matchFullName(env, db, entity);
 		if (merged) return merged;
 	}
-	const types = LINKABLE_TYPES[entity.type];
-	const [candidates, lines] = await Promise.all([
-		listMatchCandidates(db, entity, [entity.name, ...entity.names], types),
-		entity.type === 'product' ? listProductLines(db, entity.id, entity.name) : [],
-	]);
-	if (!candidates.length && !lines.length) return 0;
-	const questions: Record<string, JevQuestion> = {
-		...Object.fromEntries(
-			candidates.map((candidate, index) => [
-				`c${index}`,
-				{
-					type: 'noul',
-					instructions: `Is "${entity.name}" described here the same thing as ${accountCriterion(candidate)}? ${PRODUCT_LINE_RULE} A company and its product, or a person and their company, are not the same. A similar name alone is not enough.`,
-				},
-			]),
-		),
-		...productLineQuestions(entity.name, lines),
-	};
-	const [{ answers }, lineSure] = await Promise.all([
-		askJev(env, { feature: 'entity-matching', processing_id: entity.id }, describeEntity(entity), questions),
-		Promise.all(lines.map((line) => lineNamed(env, named, line))),
-	]);
+	const candidates = await listMatchCandidates(db, entity, [entity.name, ...entity.names], LINKABLE_TYPES[entity.type]);
+	if (!candidates.length) return 0;
+	const questions: Record<string, JevQuestion> = Object.fromEntries(
+		candidates.map((candidate, index) => [
+			`c${index}`,
+			{
+				type: 'noul',
+				instructions: `Is "${entity.name}" described here the same thing as ${accountCriterion(candidate)}? ${PRODUCT_LINE_RULE} A company and its product, or a person and their company, are not the same. A similar name alone is not enough.`,
+			},
+		]),
+	);
+	const { answers } = await askJev(env, { feature: 'entity-matching', processing_id: entity.id }, describeEntity(entity), questions);
 	const sure = (id: string) => {
 		const answer = answers[id];
 		return answer && 'noul' in answer ? answer.noul : 0;
 	};
-	const line = lines.find((_, index) => {
-		const answer = answers[`line${index}`];
-		const version = answer && 'probabilities' in answer ? (answer.probabilities.version ?? 0) : 0;
-		return version >= MERGE_CONFIDENCE && lineSure[index] >= PRODUCT_LINE_NAMED;
-	});
 	const same = candidates.filter((_, index) => sure(`c${index}`) >= MERGE_CONFIDENCE);
 	console.info({
 		tag: 'AI',
 		event: 'entity_judged',
 		name: entity.name,
 		uses: entity.uses,
-		line: line?.key,
 		same: same.map(({ key }) => key),
 		different: candidates.filter((candidate) => !same.includes(candidate)).map(({ key }) => key),
 	});
-	// A version merges into its line alone: what it was judged the same as may be the wider line itself.
-	const self = { id: entity.id, key: entity.name, uses: entity.uses };
-	const [winner, ...losers] = line ? [line, self] : [self, ...same].sort((a, b) => b.uses - a.uses);
+	const [winner, ...losers] = [{ id: entity.id, key: entity.name, uses: entity.uses }, ...same].sort((a, b) => b.uses - a.uses);
 	let merged = 0;
 	for (const loser of losers)
 		if (await mergeEntities(db, loser.id, winner.id)) {
-			console.info({ tag: 'AI', event: 'entity_merged', by: line ? 'product_line' : 'same_name', name: loser.key, into: winner.key });
+			console.info({ tag: 'AI', event: 'entity_merged', by: 'same_name', name: loser.key, into: winner.key });
 			merged++;
 		}
 	return merged;
@@ -624,14 +562,11 @@ export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
 	if (removed) console.info({ tag: 'AI', event: 'entities_orphaned', removed });
 	const entities = await claimUnmatchedEntities(db, MATCH_BATCH);
 	const limit = pLimit(MATCH_CONCURRENCY);
-	const named: LineNames = new Map();
 	const merged = await Promise.all(
 		entities.map((entity) =>
 			limit(async () => {
 				try {
-					const merged = await (entity.scheme
-						? matchAccount(env, db, entity as UnmatchedAccount)
-						: matchNamedEntity(env, db, entity, named));
+					const merged = await (entity.scheme ? matchAccount(env, db, entity as UnmatchedAccount) : matchNamedEntity(env, db, entity));
 					await finishEntityMatch(db, entity.id);
 					return merged;
 				} catch (error) {
