@@ -390,7 +390,7 @@ export async function extractResourceEntities(
 /** Entities matched in one sweep, and how many at once. */
 const MATCH_BATCH = 300;
 const MATCH_CONCURRENCY = 4;
-/** How sure Jev must be before two entities merge, since a wrong merge moves Resources and followers. */
+/** How sure Jev must be before two entities merge, since a wrong merge moves Resources. */
 const MERGE_CONFIDENCE = 0.8;
 /** Asked from the name alone, Jev gives Claude 0.7 and GPT 0.55 as a product's name, and Pro, v4 or Studio under 0.4. */
 const PRODUCT_LINE_NAMED = 0.5;
