@@ -12,7 +12,7 @@ export type UnmatchedEntity = Readonly<{
 	scheme: EntityKeyScheme | null;
 	value: string | null;
 	handle: string | null;
-	/** Its most used names. */
+	/** Some of the names it has been written by. */
 	names: string[];
 	/** How many Resources name it. */
 	uses: number;
@@ -38,7 +38,7 @@ export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number):
 			RETURNING id, name, type
 		)
 		SELECT claimed.id::text, claimed.name, claimed.type, account.scheme, account.value, account.profile ->> 'handle' AS handle,
-		       ARRAY(SELECT known.name FROM entity_names known WHERE known.entity_id = claimed.id ORDER BY known.uses DESC LIMIT 5) AS names,
+		       ARRAY(SELECT known.name FROM entity_names known WHERE known.entity_id = claimed.id ORDER BY known.name LIMIT 5) AS names,
 		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = claimed.id) AS uses,
 		       CASE WHEN account.scheme IS NULL THEN ARRAY(
 		         SELECT r.title FROM resource_entities used JOIN resources r ON r.id = used.resource_id
@@ -102,6 +102,28 @@ export async function deferEntityMatch(db: NodePgDatabase, id: string) {
 	await db.execute(sql`UPDATE entities SET match_due_at = NOW() + ${MATCH_RETRY} WHERE id = ${id}::uuid`);
 }
 
+/** Entities removed in one sweep. */
+const ORPHAN_BATCH = 500;
+
+/**
+ * Removes entities nothing holds any more: no Resource names them, they are no account's and nobody's topic. A
+ * Resource read again, or removed, leaves behind those only it named. One a day old or less is left alone, and one a
+ * writer holds is skipped: a writer that finds its entity gone makes it again.
+ */
+export async function removeOrphanEntities(db: NodePgDatabase) {
+	const { rowCount } = await db.execute(sql`
+		DELETE FROM entities WHERE id IN (
+			SELECT e.id FROM entities e
+			WHERE e.created_at < NOW() - interval '1 day'
+				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id)
+				AND NOT EXISTS (SELECT 1 FROM entity_keys account WHERE account.entity_id = e.id)
+				AND NOT EXISTS (SELECT 1 FROM user_topics topic WHERE topic.entity_id = e.id AND topic.removed_at IS NULL)
+			LIMIT ${ORPHAN_BATCH} FOR UPDATE SKIP LOCKED
+		)
+	`);
+	return rowCount ?? 0;
+}
+
 /**
  * Merges `loserId` into `winnerId`: its links (a subject of either stays one), accounts, names and followers move to the
  * winner, its URL and those that led to it now lead to the winner, and it is deleted with what stayed on it. False
@@ -120,9 +142,9 @@ export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerI
 		`);
 		await tx.execute(sql`UPDATE entity_keys SET entity_id = ${winner} WHERE entity_id = ${loser}`);
 		await tx.execute(sql`
-			INSERT INTO entity_names AS known (key, entity_id, name, uses)
-			SELECT key, ${winner}, name, uses FROM entity_names WHERE entity_id = ${loser}
-			ON CONFLICT (key, entity_id) DO UPDATE SET uses = known.uses + EXCLUDED.uses
+			INSERT INTO entity_names (key, entity_id, name)
+			SELECT key, ${winner}, name FROM entity_names WHERE entity_id = ${loser}
+			ON CONFLICT (key, entity_id) DO NOTHING
 		`);
 		// A follower of both keeps following the winner.
 		await tx.execute(sql`
@@ -167,12 +189,12 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 			FROM incoming JOIN stored USING (key)
 			ORDER BY stored.id, incoming.subject DESC
 		)
-		INSERT INTO entity_names AS known (key, entity_id, name, uses)
-		SELECT DISTINCT ON (written.key, stored.id) written.key, stored.id, written.name, 1
+		INSERT INTO entity_names (key, entity_id, name)
+		SELECT DISTINCT ON (written.key, stored.id) written.key, stored.id, written.name
 		FROM incoming JOIN stored USING (key)
 		CROSS JOIN jsonb_to_recordset(incoming.names) AS written(key text, name text)
 		ORDER BY written.key, stored.id
-		ON CONFLICT (key, entity_id) DO UPDATE SET uses = known.uses + 1
+		ON CONFLICT (key, entity_id) DO NOTHING
 	`);
 }
 

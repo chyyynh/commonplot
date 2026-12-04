@@ -15,6 +15,7 @@ import {
 	listFullNames,
 	listProductLines,
 	mergeEntities,
+	removeOrphanEntities,
 	deferEntityMatch,
 	finishEntityMatch,
 	type UnmatchedEntity,
@@ -447,7 +448,14 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 	const picked = candidates[Number(answer.choice.slice(1))];
 	if (!picked || (answer.probabilities[answer.choice] ?? 0) < MERGE_CONFIDENCE) return 0;
 	if (!(await mergeEntities(db, account.id, picked.id))) return 0;
-	console.info({ tag: 'AI', event: 'entity_merged', account: `${account.scheme}:${account.value}`, name: account.name, into: picked.key });
+	console.info({
+		tag: 'AI',
+		event: 'entity_merged',
+		by: 'account',
+		account: `${account.scheme}:${account.value}`,
+		name: account.name,
+		into: picked.key,
+	});
 	return 1;
 }
 
@@ -506,7 +514,7 @@ async function matchFullName(env: CoreEnv, db: NodePgDatabase, entity: Unmatched
 	const person = people[Number(answer.choice.slice(1))];
 	if (!person || (answer.probabilities[answer.choice] ?? 0) < MERGE_CONFIDENCE) return 0;
 	if (!(await mergeEntities(db, entity.id, person.id))) return 0;
-	console.info({ tag: 'AI', event: 'entity_merged', name: entity.name, into: person.key });
+	console.info({ tag: 'AI', event: 'entity_merged', by: 'full_name', name: entity.name, into: person.key });
 	return 1;
 }
 
@@ -567,14 +575,19 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
 	let merged = 0;
 	for (const loser of losers)
 		if (await mergeEntities(db, loser.id, winner.id)) {
-			console.info({ tag: 'AI', event: 'entity_merged', name: loser.key, into: winner.key });
+			console.info({ tag: 'AI', event: 'entity_merged', by: line ? 'product_line' : 'same_name', name: loser.key, into: winner.key });
 			merged++;
 		}
 	return merged;
 }
 
-/** Matches due entities against the others, a batch a sweep, most named first; a failed one waits a day. */
+/**
+ * Matches due entities against the others, a batch a sweep, most named first; a failed one waits a day. Each merge
+ * logs which way found it (`by`). The sweep first removes the entities nothing holds.
+ */
 export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
+	const removed = await removeOrphanEntities(db);
+	if (removed) console.info({ tag: 'AI', event: 'entities_orphaned', removed });
 	const entities = await claimUnmatchedEntities(db, MATCH_BATCH);
 	const limit = pLimit(MATCH_CONCURRENCY);
 	const named: LineNames = new Map();
