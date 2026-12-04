@@ -12,11 +12,9 @@ import {
 	listEntityCandidates,
 	listHandleEntities,
 	claimUnmatchedEntities,
-	listJudgedEntities,
 	listFullNames,
 	listProductLines,
 	mergeEntities,
-	recordDistinct,
 	deferEntityMatch,
 	finishEntityMatch,
 	type UnmatchedEntity,
@@ -53,7 +51,11 @@ const CANDIDATE_CONFIDENCE = 0.5;
  */
 const SAME_NAME_CONFIDENCE = 0.3;
 
-type NamedType = Exclude<EntityType, 'concept'>;
+/**
+ * What GLiNER sorts a name into. A place is asked for so that a city is not called an organization; no entity is a
+ * place, so such a name is kept only when it is a stored organization (Stanford, the White House).
+ */
+type NamedType = EntityType | 'place';
 
 const NAMED_TYPES: readonly { name: NamedType; description: string }[] = [
 	{ name: 'person', description: 'a named individual person' },
@@ -66,12 +68,12 @@ const NAMED_TYPES: readonly { name: NamedType; description: string }[] = [
 
 /** Stored types a name found as each type may be; GLiNER often calls a product its company and back. */
 const LINKABLE_TYPES: Record<NamedType, readonly EntityType[]> = {
-	person: ['person', 'concept'],
-	organization: ['organization', 'product', 'concept'],
-	product: ['product', 'organization', 'work', 'concept'],
-	work: ['work', 'product', 'concept'],
-	event: ['event', 'concept'],
-	place: ['place', 'organization', 'concept'],
+	person: ['person'],
+	organization: ['organization', 'product'],
+	product: ['product', 'organization', 'work'],
+	work: ['work', 'product'],
+	event: ['event'],
+	place: ['organization'],
 };
 
 /** One name as the text writes it, keyed by its lowercase form. */
@@ -302,7 +304,8 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 			const sure = which.probabilities[which.choice] ?? 0;
 			const needed = picked && entityKey(picked.name) === entityKey(span.text) ? SAME_NAME_CONFIDENCE : CANDIDATE_CONFIDENCE;
 			if (picked && sure >= needed) span.entity = { name: picked.name, type: picked.type, key: picked.key };
-		} else if (named && 'noul' in named && named.noul >= NEW_ENTITY_CONFIDENCE) span.entity = { name: span.text, type: span.type };
+		} else if (span.type !== 'place' && named && 'noul' in named && named.noul >= NEW_ENTITY_CONFIDENCE)
+			span.entity = { name: span.text, type: span.type };
 	}
 	for (const [index, span] of subjects.entries()) {
 		const answer = result.answers[`s${index}`];
@@ -407,27 +410,22 @@ function accountCriterion(candidate: EntityCandidate) {
 	return kind ? `${candidateCriterion(candidate)} (${kind.toLowerCase()})` : candidateCriterion(candidate);
 }
 
-/** Stored entities with a name like the entity's that were never judged against it. */
+/** Stored entities with a name like the entity's. */
 async function listMatchCandidates(db: NodePgDatabase, entity: UnmatchedEntity, names: readonly string[], types?: readonly EntityType[]) {
-	const [judged, found] = await Promise.all([
-		listJudgedEntities(db, entity.id),
-		listEntityCandidates(
-			db,
-			names.map(entityKey).filter(Boolean),
-			names.map((name) => name.toLowerCase()),
-		),
-	]);
+	const found = await listEntityCandidates(
+		db,
+		names.map(entityKey).filter(Boolean),
+		names.map((name) => name.toLowerCase()),
+	);
 	// A candidate few Resources name, with nothing to read about it, can be told apart only by its name.
 	return rankCandidates(found)
-		.filter(
-			({ id, type, uses, example }) => id !== entity.id && !judged.has(id) && (uses >= 2 || example) && (!types || types.includes(type)),
-		)
+		.filter(({ id, type, uses, example }) => id !== entity.id && (uses >= 2 || example) && (!types || types.includes(type)))
 		.slice(0, MAX_CANDIDATES);
 }
 
 /**
  * One account's entity against the stored entities with a name like the account's: Jev picks the one the account is,
- * which the account's entity merges into, or answers none, which is recorded so the pairs are never asked again.
+ * which the account's entity merges into, or answers none. An entity is matched once, so no pair is asked twice.
  */
 async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: UnmatchedAccount) {
 	const candidates = await listMatchCandidates(db, account, [account.name, account.handle ?? ''].filter(Boolean));
@@ -445,15 +443,7 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 		},
 	});
 	const answer = answers.account;
-	if (!answer || !('choice' in answer)) return 0;
-	if (answer.choice === 'none') {
-		await recordDistinct(
-			db,
-			account.id,
-			candidates.map(({ id }) => id),
-		);
-		return 0;
-	}
+	if (!answer || !('choice' in answer) || answer.choice === 'none') return 0;
 	const picked = candidates[Number(answer.choice.slice(1))];
 	if (!picked || (answer.probabilities[answer.choice] ?? 0) < MERGE_CONFIDENCE) return 0;
 	if (!(await mergeEntities(db, account.id, picked.id))) return 0;
@@ -522,7 +512,7 @@ async function matchFullName(env: CoreEnv, db: NodePgDatabase, entity: Unmatched
 
 /**
  * An entity Resources name against the stored entities named alike, one question each, since several may be it. Those
- * Jev is sure are the same merge into the most named of them, and the rest are recorded as different. A product that
+ * Jev is sure are the same merge into the most named of them. A product that
  * is a version of a product line its name starts with (Claude Opus 4.5 of Claude) merges into that line instead.
  */
 async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: UnmatchedEntity, named: LineNames) {
@@ -530,7 +520,7 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
 		const merged = await matchFullName(env, db, entity);
 		if (merged) return merged;
 	}
-	const types = entity.type in LINKABLE_TYPES ? LINKABLE_TYPES[entity.type as NamedType] : [entity.type];
+	const types = LINKABLE_TYPES[entity.type];
 	const [candidates, lines] = await Promise.all([
 		listMatchCandidates(db, entity, [entity.name, ...entity.names], types),
 		entity.type === 'product' ? listProductLines(db, entity.id, entity.name) : [],
@@ -571,11 +561,6 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
 		same: same.map(({ key }) => key),
 		different: candidates.filter((candidate) => !same.includes(candidate)).map(({ key }) => key),
 	});
-	await recordDistinct(
-		db,
-		entity.id,
-		candidates.filter((candidate) => !same.includes(candidate) && candidate.id !== line?.id).map(({ id }) => id),
-	);
 	// A version merges into its line alone: what it was judged the same as may be the wider line itself.
 	const self = { id: entity.id, key: entity.name, uses: entity.uses };
 	const [winner, ...losers] = line ? [line, self] : [self, ...same].sort((a, b) => b.uses - a.uses);

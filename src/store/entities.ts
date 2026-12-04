@@ -102,26 +102,6 @@ export async function deferEntityMatch(db: NodePgDatabase, id: string) {
 	await db.execute(sql`UPDATE entities SET match_due_at = NOW() + ${MATCH_RETRY} WHERE id = ${id}::uuid`);
 }
 
-/** Entities already judged the same as or different from this one. */
-export async function listJudgedEntities(db: NodePgDatabase, id: string) {
-	const { rows } = await db.execute<{ id: string }>(sql`
-		SELECT CASE WHEN entity_id = ${id}::uuid THEN other_id ELSE entity_id END::text AS id
-		FROM entity_judgements WHERE entity_id = ${id}::uuid OR other_id = ${id}::uuid
-	`);
-	return new Set(rows.map((row) => row.id));
-}
-
-/** Records that an entity is none of these. */
-export async function recordDistinct(db: NodePgDatabase, id: string, others: readonly string[]) {
-	if (!others.length) return;
-	await db.execute(sql`
-		INSERT INTO entity_judgements (entity_id, other_id, same, by)
-		SELECT LEAST(${id}::uuid, other), GREATEST(${id}::uuid, other), false, 'jev'
-		FROM unnest(${sql.param([...others])}::uuid[]) AS other
-		ON CONFLICT (entity_id, other_id) DO UPDATE SET same = false, by = 'jev', created_at = NOW()
-	`);
-}
-
 /**
  * Merges `loserId` into `winnerId`: its links (a subject of either stays one), accounts, names and followers move to the
  * winner, and it is deleted with what stayed on it. False when either is gone, merged by another sweep meanwhile.
