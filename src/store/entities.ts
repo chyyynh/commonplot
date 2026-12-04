@@ -97,6 +97,11 @@ export async function finishEntityMatch(db: NodePgDatabase, id: string) {
 	await db.execute(sql`UPDATE entities SET match_due_at = NULL WHERE id = ${id}::uuid`);
 }
 
+/** Records what an entity is, once more is known than when it was made. */
+export async function setEntityType(db: NodePgDatabase, id: string, type: EntityType) {
+	await db.execute(sql`UPDATE entities SET type = ${type} WHERE id = ${id}::uuid`);
+}
+
 /** Puts an entity back for a later sweep, after matching it failed. */
 export async function deferEntityMatch(db: NodePgDatabase, id: string) {
 	await db.execute(sql`UPDATE entities SET match_due_at = NOW() + ${MATCH_RETRY} WHERE id = ${id}::uuid`);
