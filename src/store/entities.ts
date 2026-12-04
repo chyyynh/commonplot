@@ -104,7 +104,8 @@ export async function deferEntityMatch(db: NodePgDatabase, id: string) {
 
 /**
  * Merges `loserId` into `winnerId`: its links (a subject of either stays one), accounts, names and followers move to the
- * winner, and it is deleted with what stayed on it. False when either is gone, merged by another sweep meanwhile.
+ * winner, its URL and those that led to it now lead to the winner, and it is deleted with what stayed on it. False
+ * when either is gone, merged by another sweep meanwhile.
  */
 export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerId: string) {
 	const loser = sql`${loserId}::uuid`;
@@ -130,6 +131,8 @@ export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerI
 				SELECT 1 FROM user_topics kept WHERE kept.user_id = topic.user_id AND kept.entity_id = ${winner} AND kept.removed_at IS NULL
 			))
 		`);
+		await tx.execute(sql`UPDATE entity_redirects SET entity_id = ${winner} WHERE entity_id = ${loser}`);
+		await tx.execute(sql`INSERT INTO entity_redirects (short_id, entity_id) SELECT short_id, ${winner} FROM entities WHERE id = ${loser}`);
 		await tx.execute(sql`DELETE FROM entities WHERE id = ${loser}`);
 		return true;
 	});
