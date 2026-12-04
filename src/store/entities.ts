@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { entityKey, type ResourceEntity } from '../contracts/resource';
+import { normalizeEntityName, type ResourceEntity } from '../contracts/resource';
 import type { EntityIdentitySource, EntityType } from '../contracts/resource-kinds';
 import { lockKeys } from './db';
 
@@ -163,9 +163,9 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 		name: entity.name,
 		type: entity.type,
 		subject: entity.subject,
-		normalized: entityKey(entity.name),
+		normalized: normalizeEntityName(entity.name),
 		rejected: entity.rejected ?? [],
-		names: names.map((name) => ({ key: entityKey(name), name: name.toLowerCase() })).filter(({ key }) => key),
+		names: names.map((name) => ({ key: normalizeEntityName(name), name: name.toLowerCase() })).filter(({ key }) => key),
 	}));
 	await lockKeys(
 		db,

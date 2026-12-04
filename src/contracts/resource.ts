@@ -36,7 +36,7 @@ export type ResourceIdentifier = Readonly<z.infer<typeof ResourceIdentifierSchem
  * the maker, does only for a single bare word ("Pi (Inflection AI)"); a longer or versioned name is
  * already specific, so "GPT-6 Astra (OpenAI)" is "GPT-6 Astra".
  */
-export function entityKey(name: string): string {
+export function normalizeEntityName(name: string): string {
 	const normalized = name.normalize('NFKC').toLowerCase().trim();
 	const bare = normalized.replace(/\s*\([^)]*\)\s*$/u, '');
 	const specific = bare !== normalized && (/\s/u.test(bare) || /\d/u.test(bare));

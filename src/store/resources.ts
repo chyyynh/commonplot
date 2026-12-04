@@ -9,7 +9,7 @@ import { type HostedPreview, normalizedResourceImageUrl, PAPER_PAGE_SIZE } from 
 import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import type { NormalizedResource } from '../contracts/normalize-resource';
-import { entityKey, ResourceIdentifiersSchema } from '../contracts/resource';
+import { normalizeEntityName, ResourceIdentifiersSchema } from '../contracts/resource';
 import {
 	creatorName,
 	type EntityIdentityProfile,
@@ -147,7 +147,7 @@ async function writeResourceCreators(db: NodePgDatabase, resourceId: string, cre
 			role: creator.role,
 			name: creatorName(creator),
 			names: [creatorName(creator), handle ?? '']
-				.map((name) => ({ key: entityKey(name), name: name.toLowerCase() }))
+				.map((name) => ({ key: normalizeEntityName(name), name: name.toLowerCase() }))
 				.filter(({ key }) => key),
 			scheme: creator.account?.platform ?? null,
 			value: creator.account?.id ?? null,

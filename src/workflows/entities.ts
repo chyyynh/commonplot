@@ -2,7 +2,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
 import { z } from 'zod';
 import { cleanText } from '../contracts/markdown';
-import { entityKey, type ResourceEntity } from '../contracts/resource';
+import { normalizeEntityName, type ResourceEntity } from '../contracts/resource';
 import { type EntityIdentitySource, type EntityType } from '../contracts/resource-kinds';
 import { askJev, type JevQuestion } from '../services/jev';
 import { withCoreDb } from '../store/db';
@@ -100,7 +100,7 @@ const KOREAN_PARTICLE = /(?<=\p{Script=Hangul})(?:은|는|이|가|을|를|의|�
 /** Keys a name may be stored under: as written, without a version or a Korean particle, singular or plural. */
 function lookupKeys(name: string) {
 	const names = [name, name.replace(/\s+v?\d+(?:\.\d+)*$/iu, ''), name.replace(KOREAN_PARTICLE, '')];
-	const keys = names.map(entityKey).filter(Boolean);
+	const keys = names.map(normalizeEntityName).filter(Boolean);
 	return [...new Set(keys.flatMap((key) => [key, key.endsWith('s') ? key.slice(0, -1) : `${key}s`]))];
 }
 
@@ -313,7 +313,8 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 		if (which && 'choice' in which && which.choice !== 'none') {
 			const picked = span.candidates[Number(which.choice.slice(1))];
 			const sure = which.probabilities[which.choice] ?? 0;
-			const needed = picked && entityKey(picked.name) === entityKey(span.text) ? SAME_NAME_CONFIDENCE : CANDIDATE_CONFIDENCE;
+			const needed =
+				picked && normalizeEntityName(picked.name) === normalizeEntityName(span.text) ? SAME_NAME_CONFIDENCE : CANDIDATE_CONFIDENCE;
 			if (picked && sure >= needed) span.entity = { name: picked.name, type: picked.type, id: picked.id };
 		} else if (
 			span.type !== 'place' &&
@@ -340,16 +341,16 @@ function collectEntities(spans: Iterable<Span>, credited: readonly string[]): Re
 	for (const span of spans) {
 		if (!span.entity) continue;
 		// A new name is one entity per type: the same name as another type is another thing.
-		const key = span.entity.id ?? `${span.entity.type}:${entityKey(span.entity.name)}`;
+		const key = span.entity.id ?? `${span.entity.type}:${normalizeEntityName(span.entity.name)}`;
 		const entity = entities.get(key) ?? { ...span.entity, subject: false, names: [], count: 0 };
 		entity.subject ||= span.subject >= SUBJECT_CONFIDENCE;
 		entity.count += span.count;
 		entity.names.push(span.text);
 		entities.set(key, entity);
 	}
-	const creditedKeys = new Set(credited.map(entityKey));
+	const creditedKeys = new Set(credited.map(normalizeEntityName));
 	return [...entities.values()]
-		.filter((entity) => entity.subject || !creditedKeys.has(entityKey(entity.name)))
+		.filter((entity) => entity.subject || !creditedKeys.has(normalizeEntityName(entity.name)))
 		.sort((a, b) => Number(b.subject) - Number(a.subject) || b.count - a.count)
 		.slice(0, MAX_ENTITIES)
 		.map(({ count: _, ...entity }) => entity);
@@ -428,7 +429,7 @@ function accountCriterion(candidate: EntityCandidate) {
 async function listMatchCandidates(db: NodePgDatabase, entity: UnmatchedEntity, names: readonly string[], types?: readonly EntityType[]) {
 	const found = await listEntityCandidates(
 		db,
-		names.map(entityKey).filter(Boolean),
+		names.map(normalizeEntityName).filter(Boolean),
 		names.map((name) => name.toLowerCase()),
 	);
 	// A candidate few Resources name, with nothing to read about it, can be told apart only by its name.
