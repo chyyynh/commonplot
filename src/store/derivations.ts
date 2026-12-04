@@ -172,16 +172,18 @@ const RUN_COLUMNS = sql`derivation.resource_id::text AS "resourceId", derivation
 
 /**
  * Gives a Resource's entities to a new run, to derive them again from the text it has; the entities it has stay until
- * that run replaces them. Null when a run holds them already or the Resource has none to derive.
+ * that run replaces them. One whose entities were never asked for (it came in before they were) is asked for them
+ * here. Null when a run holds them already, they wait for another text, or the Resource has no text.
  */
 export async function claimEntities(db: NodePgDatabase, resourceId: string): Promise<DerivationRun | null> {
 	const { rows } = await db.execute<DerivationRun>(sql`
-		UPDATE resource_derivations derivation SET
-			status = 'pending', run_id = ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), attempts = 1,
-			retry_at = NULL, error = NULL, updated_at = NOW()
+		INSERT INTO resource_derivations AS derivation (resource_id, kind, lang, input_hash, status, attempts, run_id, retry_at, error, updated_at)
+		SELECT resource.id, 'entities', '', resource.text_hash, 'pending', 1, ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), NULL, NULL, NOW()
 		FROM resources resource
-		WHERE derivation.resource_id = ${resourceId}::uuid AND derivation.kind = 'entities' AND derivation.run_id IS NULL
-		  AND resource.id = derivation.resource_id AND resource.text_hash = derivation.input_hash
+		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
+		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
+			(status, run_id, attempts, retry_at, error, updated_at) = ('pending', EXCLUDED.run_id, 1, NULL, NULL, NOW())
+		WHERE derivation.run_id IS NULL AND derivation.input_hash = EXCLUDED.input_hash
 		RETURNING ${RUN_COLUMNS}
 	`);
 	return rows[0] ?? null;

@@ -150,7 +150,7 @@ export const ENTITY_TYPES = ['person', 'organization', 'product', 'work', 'event
 export type EntityType = (typeof ENTITY_TYPES)[number];
 
 /** Where an entity has an identity of its own: a platform account, or a website by its registered domain. */
-export const ENTITY_KEY_SCHEMES = [...RESOURCE_PLATFORM_NAMES, 'web'] as const;
-export type EntityKeyScheme = ResourcePlatform | 'web';
+export const ENTITY_IDENTITY_SOURCES = [...RESOURCE_PLATFORM_NAMES, 'web'] as const;
+export type EntityIdentitySource = ResourcePlatform | 'web';
 /** What an account shows, as its latest Resource had it; its name is its entity's and each byline's. */
-export type EntityKeyProfile = Readonly<{ handle?: string; avatarUrl?: string; profileUrl?: string; verified?: boolean }>;
+export type EntityIdentityProfile = Readonly<{ handle?: string; avatarUrl?: string; profileUrl?: string; verified?: boolean }>;

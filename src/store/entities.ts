@@ -1,7 +1,7 @@
 import { type SQL, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { entityKey, type ResourceEntity } from '../contracts/resource';
-import type { EntityKeyScheme, EntityType } from '../contracts/resource-kinds';
+import type { EntityIdentitySource, EntityType } from '../contracts/resource-kinds';
 
 /** An entity waiting to be matched against the others: one an account became, or one Resources name. */
 export type UnmatchedEntity = Readonly<{
@@ -9,7 +9,7 @@ export type UnmatchedEntity = Readonly<{
 	name: string;
 	type: EntityType;
 	/** The account it is, if it is one. */
-	scheme: EntityKeyScheme | null;
+	scheme: EntityIdentitySource | null;
 	value: string | null;
 	handle: string | null;
 	/** Some of the names it has been written by. */
@@ -37,10 +37,10 @@ export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number):
 			)
 			RETURNING id, name, type
 		)
-		SELECT claimed.id::text, claimed.name, claimed.type, account.scheme, account.value, account.profile ->> 'handle' AS handle,
-		       ARRAY(SELECT known.name FROM entity_names known WHERE known.entity_id = claimed.id ORDER BY known.name LIMIT 5) AS names,
+		SELECT claimed.id::text, claimed.name, claimed.type, account.source AS scheme, account.external_id AS value, account.profile ->> 'handle' AS handle,
+		       ARRAY(SELECT known.written FROM entity_aliases known WHERE known.entity_id = claimed.id ORDER BY known.written LIMIT 5) AS names,
 		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = claimed.id) AS uses,
-		       CASE WHEN account.scheme IS NULL THEN ARRAY(
+		       CASE WHEN account.source IS NULL THEN ARRAY(
 		         SELECT r.title FROM resource_entities used JOIN resources r ON r.id = used.resource_id
 		         WHERE used.entity_id = claimed.id AND r.title IS NOT NULL
 		         ORDER BY used.subject DESC LIMIT 3
@@ -51,11 +51,11 @@ export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number):
 		         ORDER BY card.lang = 'en' DESC LIMIT 1))
 		         FROM resource_creators creator
 		         JOIN resources r ON r.id = creator.resource_id
-		         WHERE creator.account_scheme = account.scheme AND creator.account_value = account.value
+		         WHERE creator.account_scheme = account.source AND creator.account_value = account.external_id
 		         ORDER BY r.published_date DESC NULLS LAST LIMIT 3
 		       ), NULL) END AS titles
 		FROM claimed
-		LEFT JOIN LATERAL (SELECT * FROM entity_keys k WHERE k.entity_id = claimed.id ORDER BY k.scheme LIMIT 1) account ON true
+		LEFT JOIN LATERAL (SELECT * FROM entity_identities k WHERE k.entity_id = claimed.id ORDER BY k.source LIMIT 1) account ON true
 	`);
 	return rows;
 }
@@ -116,8 +116,8 @@ export async function removeOrphanEntities(db: NodePgDatabase) {
 			SELECT e.id FROM entities e
 			WHERE e.created_at < NOW() - interval '1 day'
 				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id)
-				AND NOT EXISTS (SELECT 1 FROM entity_keys account WHERE account.entity_id = e.id)
-				AND NOT EXISTS (SELECT 1 FROM user_topics topic WHERE topic.entity_id = e.id AND topic.removed_at IS NULL)
+				AND NOT EXISTS (SELECT 1 FROM entity_identities account WHERE account.entity_id = e.id)
+				AND NOT EXISTS (SELECT 1 FROM entity_follows follow WHERE follow.entity_id = e.id AND follow.removed_at IS NULL)
 			LIMIT ${ORPHAN_BATCH} FOR UPDATE SKIP LOCKED
 		)
 	`);
@@ -140,17 +140,17 @@ export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerI
 			SELECT resource_id, ${winner}, subject FROM resource_entities WHERE entity_id = ${loser}
 			ON CONFLICT (resource_id, entity_id) DO UPDATE SET subject = link.subject OR EXCLUDED.subject
 		`);
-		await tx.execute(sql`UPDATE entity_keys SET entity_id = ${winner} WHERE entity_id = ${loser}`);
+		await tx.execute(sql`UPDATE entity_identities SET entity_id = ${winner} WHERE entity_id = ${loser}`);
 		await tx.execute(sql`
-			INSERT INTO entity_names (key, entity_id, name)
-			SELECT key, ${winner}, name FROM entity_names WHERE entity_id = ${loser}
-			ON CONFLICT (key, entity_id) DO NOTHING
+			INSERT INTO entity_aliases (normalized, entity_id, written)
+			SELECT normalized, ${winner}, written FROM entity_aliases WHERE entity_id = ${loser}
+			ON CONFLICT (normalized, entity_id) DO NOTHING
 		`);
 		// A follower of both keeps following the winner.
 		await tx.execute(sql`
-			UPDATE user_topics topic SET entity_id = ${winner}
-			WHERE topic.entity_id = ${loser} AND (topic.removed_at IS NOT NULL OR NOT EXISTS (
-				SELECT 1 FROM user_topics kept WHERE kept.user_id = topic.user_id AND kept.entity_id = ${winner} AND kept.removed_at IS NULL
+			UPDATE entity_follows follow SET entity_id = ${winner}
+			WHERE follow.entity_id = ${loser} AND (follow.removed_at IS NOT NULL OR NOT EXISTS (
+				SELECT 1 FROM entity_follows kept WHERE kept.user_id = follow.user_id AND kept.entity_id = ${winner} AND kept.removed_at IS NULL
 			))
 		`);
 		await tx.execute(sql`UPDATE entity_redirects SET entity_id = ${winner} WHERE entity_id = ${loser}`);
@@ -189,12 +189,12 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 			FROM incoming JOIN stored USING (key)
 			ORDER BY stored.id, incoming.subject DESC
 		)
-		INSERT INTO entity_names (key, entity_id, name)
+		INSERT INTO entity_aliases (normalized, entity_id, written)
 		SELECT DISTINCT ON (written.key, stored.id) written.key, stored.id, written.name
 		FROM incoming JOIN stored USING (key)
 		CROSS JOIN jsonb_to_recordset(incoming.names) AS written(key text, name text)
 		ORDER BY written.key, stored.id
-		ON CONFLICT (key, entity_id) DO NOTHING
+		ON CONFLICT (normalized, entity_id) DO NOTHING
 	`);
 }
 
@@ -203,8 +203,8 @@ export async function listHandleEntities(db: NodePgDatabase, handles: readonly s
 	if (!handles.length) return [];
 	const result = await db.execute<{ handle: string; key: string; name: string; type: EntityType }>(sql`
 		SELECT lower(account.profile ->> 'handle') AS handle, entity.key, entity.name, entity.type
-		FROM entity_keys account JOIN entities entity ON entity.id = account.entity_id
-		WHERE account.scheme = 'twitter' AND lower(account.profile ->> 'handle') = ANY(${sql.param([...handles])}::text[])
+		FROM entity_identities account JOIN entities entity ON entity.id = account.entity_id
+		WHERE account.source = 'twitter' AND lower(account.profile ->> 'handle') = ANY(${sql.param([...handles])}::text[])
 	`);
 	return result.rows;
 }
@@ -239,13 +239,13 @@ export async function listEntityCandidates(
 	if (!keys.length && !names.length) return [];
 	const result = await db.execute<EntityCandidate>(sql`
 		WITH found AS (
-			SELECT key AS query, entity_id, 1::real AS score FROM entity_names WHERE key = ANY(${sql.param([...keys])}::text[])
+			SELECT normalized AS query, entity_id, 1::real AS score FROM entity_aliases WHERE normalized = ANY(${sql.param([...keys])}::text[])
 			UNION ALL
 			SELECT query.name, alike.entity_id, alike.score
 			FROM unnest(${sql.param([...names])}::text[]) AS query(name)
 			CROSS JOIN LATERAL (
-				SELECT entity_id, similarity(name, query.name) AS score FROM entity_names
-				WHERE name % query.name ORDER BY score DESC LIMIT ${SIMILAR_NAMES}
+				SELECT entity_id, similarity(written, query.name) AS score FROM entity_aliases
+				WHERE written % query.name ORDER BY score DESC LIMIT ${SIMILAR_NAMES}
 			) alike
 		)
 		SELECT DISTINCT ON (found.query, e.id) found.query, e.id::text, e.key, e.name, e.type, found.score,

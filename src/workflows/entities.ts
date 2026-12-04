@@ -3,7 +3,7 @@ import pLimit from 'p-limit';
 import { z } from 'zod';
 import { cleanText } from '../contracts/markdown';
 import { entityKey, type ResourceEntity } from '../contracts/resource';
-import { type EntityKeyScheme, type EntityType } from '../contracts/resource-kinds';
+import { type EntityIdentitySource, type EntityType } from '../contracts/resource-kinds';
 import { askJev, type JevQuestion } from '../services/jev';
 import { withCoreDb } from '../store/db';
 import type { DerivationSource } from '../store/derivations';
@@ -394,9 +394,9 @@ const MERGE_CONFIDENCE = 0.8;
 /** Asked from the name alone, Jev gives Claude 0.7 and GPT 0.55 as a product's name, and Pro, v4 or Studio under 0.4. */
 const PRODUCT_LINE_NAMED = 0.5;
 
-type UnmatchedAccount = UnmatchedEntity & { scheme: EntityKeyScheme; value: string };
+type UnmatchedAccount = UnmatchedEntity & { scheme: EntityIdentitySource; value: string };
 
-const ACCOUNT_KINDS: Record<EntityKeyScheme, string> = {
+const ACCOUNT_KINDS: Record<EntityIdentitySource, string> = {
 	twitter: 'An X account',
 	youtube: 'A YouTube channel',
 	hackernews: 'A Hacker News user',
@@ -419,7 +419,7 @@ function describeEntity({ name, type, names, titles }: UnmatchedEntity) {
 
 /** A candidate as Jev reads it, saying when it is itself an account rather than an entity Resources name. */
 function accountCriterion(candidate: EntityCandidate) {
-	const kind = ACCOUNT_KINDS[candidate.key.split(':')[0] as EntityKeyScheme];
+	const kind = ACCOUNT_KINDS[candidate.key.split(':')[0] as EntityIdentitySource];
 	return kind ? `${candidateCriterion(candidate)} (${kind.toLowerCase()})` : candidateCriterion(candidate);
 }
 
