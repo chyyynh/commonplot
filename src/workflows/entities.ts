@@ -16,6 +16,7 @@ import {
 	listProductLines,
 	mergeEntities,
 	removeOrphanEntities,
+	setEntityType,
 	deferEntityMatch,
 	finishEntityMatch,
 	type UnmatchedEntity,
@@ -436,30 +437,51 @@ async function listMatchCandidates(db: NodePgDatabase, entity: UnmatchedEntity, 
 		.slice(0, MAX_CANDIDATES);
 }
 
+/** What an account may be. An account's entity is made a person, before anything is known of it. */
+const ACCOUNT_TYPES = {
+	person: 'An individual person',
+	organization: 'A company, institution, publication, team, community or other group',
+	product: 'A product, app, AI model, show, podcast or project',
+} as const satisfies Partial<Record<EntityType, string>>;
+/** Whose accounts are not all people: a company posts on X, and a YouTube channel is often a show. */
+const TYPED_ACCOUNTS: readonly EntityIdentitySource[] = ['twitter', 'youtube'];
+/** Jev is this sure of what an account is before its entity stops being a person. */
+const ACCOUNT_TYPE_CONFIDENCE = 0.6;
+
 /**
  * One account's entity against the stored entities with a name like the account's: Jev picks the one the account is,
- * which the account's entity merges into, or answers none. An entity is matched once, so no pair is asked twice.
+ * which the account's entity merges into, or answers none. An entity is matched once, so no pair is asked twice. The
+ * same call asks what an X account or a YouTube channel is, which an entity that stays its own then is.
  */
 async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: UnmatchedAccount) {
 	const candidates = await listMatchCandidates(db, account, [account.name, account.handle ?? ''].filter(Boolean));
-	if (!candidates.length) return 0;
-	const criteria: Record<string, string> = Object.fromEntries(
-		candidates.map((candidate, index) => [`c${index}`, accountCriterion(candidate)]),
-	);
-	criteria.none = 'None of these, or not sure';
-	const { answers } = await askJev(env, { feature: 'entity-matching', processing_id: account.id }, describeAccount(account), {
-		account: {
+	const typed = TYPED_ACCOUNTS.includes(account.scheme);
+	if (!candidates.length && !typed) return 0;
+	const questions: Record<string, JevQuestion> = {};
+	if (candidates.length) {
+		const criteria: Record<string, string> = Object.fromEntries(
+			candidates.map((candidate, index) => [`c${index}`, accountCriterion(candidate)]),
+		);
+		criteria.none = 'None of these, or not sure';
+		questions.account = {
 			type: 'choice',
 			instructions:
 				'Which of these is the same real-world person, organization or thing as this account? Something related but different, such as a product of a company or a company of its founder, is not the same. A similar name alone is not enough. If both an account and an entity fit, pick the entity.',
 			criteria,
-		},
-	});
+		};
+	}
+	if (typed) questions.kind = { type: 'choice', instructions: 'What is this account?', criteria: ACCOUNT_TYPES };
+	const { answers } = await askJev(env, { feature: 'entity-matching', processing_id: account.id }, describeAccount(account), questions);
 	const answer = answers.account;
-	if (!answer || !('choice' in answer) || answer.choice === 'none') return 0;
-	const picked = candidates[Number(answer.choice.slice(1))];
-	if (!picked || (answer.probabilities[answer.choice] ?? 0) < MERGE_CONFIDENCE) return 0;
-	if (!(await mergeEntities(db, account.id, picked.id))) return 0;
+	const picked = answer && 'choice' in answer && answer.choice !== 'none' ? candidates[Number(answer.choice.slice(1))] : undefined;
+	const merges = picked && answer && 'probabilities' in answer && (answer.probabilities[answer.choice] ?? 0) >= MERGE_CONFIDENCE;
+	if (!merges || !(await mergeEntities(db, account.id, picked.id))) {
+		// It stays an entity of its own, and is what Jev says the account is.
+		const kind = answers.kind;
+		const type = kind && 'choice' in kind && (kind.probabilities[kind.choice] ?? 0) >= ACCOUNT_TYPE_CONFIDENCE ? kind.choice : undefined;
+		if (type && type in ACCOUNT_TYPES && type !== account.type) await setEntityType(db, account.id, type as keyof typeof ACCOUNT_TYPES);
+		return 0;
+	}
 	console.info({
 		tag: 'AI',
 		event: 'entity_merged',
