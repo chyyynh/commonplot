@@ -10,7 +10,13 @@ import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import type { NormalizedResource } from '../contracts/normalize-resource';
 import { entityKey, ResourceIdentifiersSchema } from '../contracts/resource';
-import { creatorName, type EntityKeyProfile, type ResourceKind, type ResourcePlatform, RESOURCE_KINDS } from '../contracts/resource-kinds';
+import {
+	creatorName,
+	type EntityIdentityProfile,
+	type ResourceKind,
+	type ResourcePlatform,
+	RESOURCE_KINDS,
+} from '../contracts/resource-kinds';
 import { linkedResourceUrls, resourceLinks } from '../contracts/resource-links';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
@@ -132,7 +138,7 @@ async function writeResourceCreators(db: NodePgDatabase, resourceId: string, cre
 	if (!creators.length) return;
 	const rows = creators.map((creator, position) => {
 		const { handle, avatarUrl, profileUrl, verified } = creator;
-		const profile: EntityKeyProfile = { handle, avatarUrl, profileUrl, verified };
+		const profile: EntityIdentityProfile = { handle, avatarUrl, profileUrl, verified };
 		return {
 			position,
 			role: creator.role,
@@ -158,24 +164,24 @@ async function writeResourceCreators(db: NodePgDatabase, resourceId: string, cre
 			INSERT INTO entities (key, name, type)
 			SELECT account.scheme || ':' || account.value, account.name, 'person'
 			FROM account
-			WHERE NOT EXISTS (SELECT 1 FROM entity_keys known WHERE known.scheme = account.scheme AND known.value = account.value)
+			WHERE NOT EXISTS (SELECT 1 FROM entity_identities known WHERE known.source = account.scheme AND known.external_id = account.value)
 			ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
 			RETURNING id, key
 		), named AS (
-			INSERT INTO entity_names (key, entity_id, name)
+			INSERT INTO entity_aliases (normalized, entity_id, written)
 			SELECT DISTINCT ON (written.key, created.id) written.key, created.id, written.name
 			FROM account JOIN created ON created.key = account.scheme || ':' || account.value
 			CROSS JOIN jsonb_to_recordset(account.names) AS written(key text, name text)
 			ORDER BY written.key, created.id
 			ON CONFLICT DO NOTHING
 		), stored AS (
-			INSERT INTO entity_keys AS stored (scheme, value, entity_id, profile)
+			INSERT INTO entity_identities AS stored (source, external_id, entity_id, profile)
 			SELECT account.scheme, account.value, COALESCE(known.entity_id, created.id), account.profile
 			FROM account
-			LEFT JOIN entity_keys known ON known.scheme = account.scheme AND known.value = account.value
+			LEFT JOIN entity_identities known ON known.source = account.scheme AND known.external_id = account.value
 			LEFT JOIN created ON created.key = account.scheme || ':' || account.value
-			ON CONFLICT (scheme, value) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
-			RETURNING scheme, value
+			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
+			RETURNING source AS scheme, external_id AS value
 		)
 		INSERT INTO resource_creators (resource_id, position, role, name, account_scheme, account_value)
 		SELECT ${resourceId}::uuid, incoming.position, incoming.role, incoming.name, stored.scheme, stored.value

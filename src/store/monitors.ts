@@ -35,8 +35,8 @@ export async function claimDueMonitors(db: NodePgDatabase, limit: number) {
 		          CASE monitor.kind
 		            WHEN 'feed' THEN monitor.locator
 		            WHEN 'youtube' THEN monitor.account_value
-		            ELSE (SELECT lower(account.profile ->> 'handle') FROM entity_keys account
-		                  WHERE account.scheme = monitor.account_scheme AND account.value = monitor.account_value)
+		            ELSE (SELECT lower(account.profile ->> 'handle') FROM entity_identities account
+		                  WHERE account.source = monitor.account_scheme AND account.external_id = monitor.account_value)
 		          END AS locator,
 		          monitor.name, monitor.state, monitor.created_at AS "createdAt"
 	`);

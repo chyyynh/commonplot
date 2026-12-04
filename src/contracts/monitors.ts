@@ -3,7 +3,7 @@
  * and `scripts/check-sql-schema.mjs` fails when the CHECK constraints accept anything else.
  */
 
-/** A feed (RSS, Atom or JSON Feed) by its URL, or a YouTube channel or an X account by its `entity_keys` account. */
+/** A feed (RSS, Atom or JSON Feed) by its URL, or a YouTube channel or an X account by its `entity_identities` account. */
 export const MONITOR_KINDS = ['feed', 'youtube', 'twitter'] as const;
 export type MonitorKind = (typeof MONITOR_KINDS)[number];
 /** Kinds whose check lists an entry once: a search window that only moves forward, where a feed lists its entries on every check. */
