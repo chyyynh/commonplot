@@ -146,7 +146,7 @@ export const PAPER_IDENTIFIER_SCHEMES = ['doi', 'arxiv', 'openalex'] as const;
 /** Every `resource_keys` scheme: the URLs a Resource was asked by, its paper identifiers, and its platform id. */
 export const RESOURCE_KEY_SCHEMES = ['url', ...PAPER_IDENTIFIER_SCHEMES, ...RESOURCE_PLATFORM_NAMES] as const;
 
-export const ENTITY_TYPES = ['person', 'organization', 'product', 'work', 'event', 'place', 'concept'] as const;
+export const ENTITY_TYPES = ['person', 'organization', 'product', 'work', 'event'] as const;
 export type EntityType = (typeof ENTITY_TYPES)[number];
 
 /** Where an entity has an identity of its own: a platform account, or a website by its registered domain. */
