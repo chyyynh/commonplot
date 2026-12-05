@@ -5,7 +5,7 @@ import { z } from 'zod';
  * the same lists in CHECK constraints, and `scripts/check-sql-schema.mjs` fails when the two differ.
  */
 
-export const RESOURCE_CREATOR_ROLES = ['author', 'editor', 'submitter', 'channel'] as const;
+export const RESOURCE_CREATOR_ROLES = ['author', 'submitter', 'channel'] as const;
 /** An http(s) URL without credentials. */
 export function httpUrlSchema(options: { normalize?: boolean } = {}) {
 	return z.url({ ...options, protocol: /^https?$/ }).refine((value) => {
