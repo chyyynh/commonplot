@@ -7,7 +7,7 @@ import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { MONITOR_QUALITY_MIN } from '../contracts/quality';
-import { creatorName, type ResourceKind } from '../contracts/resource-kinds';
+import type { ResourceKind } from '../contracts/resource-kinds';
 import { blobKey } from '../contracts/storage-keys';
 import { stageBoilerplate } from '../judge/boilerplate';
 import { stageLanguage } from '../judge/language';
@@ -313,7 +313,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					...hosted,
 					content: stringifyMarkdown(hosted.tree),
 					description: hosted.summary,
-					byline: hosted.creators.map(creatorName),
+					byline: hosted.creators.map((creator) => creator.literal),
 				},
 				derivation,
 				instanceId,

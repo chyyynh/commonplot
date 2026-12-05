@@ -78,8 +78,7 @@ export const coreWorker = defineWorker(() => ({
 		IMAGES: bindings.images({}),
 		/**
 		 * Shared resource blob storage. The app worker owns uploaded blob
-		 * lifecycle. Core reads uploaded PDFs for local extraction and, only
-		 * with a Web-issued grant after a hard defect, temporary provider upload.
+		 * lifecycle; Core reads uploaded PDFs to extract them.
 		 */
 		R2: bindings.r2({ name: 'newsence' }),
 		RESOURCE_SEARCH_SYNC_QUEUE: bindings.queue({ name: 'resource-search-sync' }),

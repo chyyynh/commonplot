@@ -10,13 +10,7 @@ import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import type { NormalizedResource } from '../contracts/normalize-resource';
 import { normalizeEntityName, ResourceIdentifiersSchema } from '../contracts/resource';
-import {
-	creatorName,
-	type EntityIdentityProfile,
-	type ResourceKind,
-	type ResourcePlatform,
-	RESOURCE_KINDS,
-} from '../contracts/resource-kinds';
+import { type EntityIdentityProfile, type ResourceKind, type ResourcePlatform, RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { linkedResourceUrls, resourceLinks } from '../contracts/resource-links';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
@@ -145,8 +139,8 @@ async function writeResourceCreators(db: NodePgDatabase, resourceId: string, cre
 		return {
 			position,
 			role: creator.role,
-			name: creatorName(creator),
-			names: [creatorName(creator), handle ?? '']
+			name: creator.literal,
+			names: [creator.literal, handle ?? '']
 				.map((name) => ({ key: normalizeEntityName(name), name: name.toLowerCase() }))
 				.filter(({ key }) => key),
 			scheme: creator.account?.platform ?? null,
@@ -340,7 +334,7 @@ export async function loadStoredBody(db: NodePgDatabase, resourceId: string) {
 	const { rows } = await db.execute<{ kind: ResourceKind; title: string | null; textHash: string; tree: Root }>(sql`
 		SELECT resource.kind, resource.title, resource.text_hash AS "textHash", body.tree
 		FROM resources resource JOIN resource_content body ON body.resource_id = resource.id
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL AND body.tree IS NOT NULL
+		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
 	`);
 	return rows[0] ?? null;
 }

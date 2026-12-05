@@ -4,7 +4,7 @@ import type { Root } from 'mdast';
 import { z } from 'zod';
 import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
-import { type ResourceKind, resourceKindsWhere } from '../contracts/resource-kinds';
+import { RESOURCE_KIND_NAMES, type ResourceKind } from '../contracts/resource-kinds';
 import { withCoreDb } from '../store/db';
 import { kindWhere } from '../store/kind-sql';
 import {
@@ -22,16 +22,15 @@ const ORIGINAL_CONTENT_MAX_CHARS = 30_000;
 /** The most results one search returns. */
 const RESULT_LIMIT_MAX = 50;
 const PASSAGES_PER_RESULT = 3;
-const SearchableResourceKindSchema = z.enum(resourceKindsWhere('searchable') as [ResourceKind, ...ResourceKind[]]);
+const ResourceKindSchema = z.enum(RESOURCE_KIND_NAMES as [ResourceKind, ...ResourceKind[]]);
 
 /** A Resource `r` that has a searchable document. */
 export const SEARCHABLE_RESOURCE_SQL = sql`(
-	${kindWhere(sql`r.kind`, 'searchable')}
-	AND (${kindWhere(sql`r.kind`, 'titled', false)} OR BTRIM(COALESCE(r.title, '')) <> '')
+	(${kindWhere(sql`r.kind`, 'titled', false)} OR BTRIM(COALESCE(r.title, '')) <> '')
 	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = r.id)
 )`;
 
-type SearchableResourceKind = z.infer<typeof SearchableResourceKindSchema>;
+type SearchableResourceKind = z.infer<typeof ResourceKindSchema>;
 
 const PublicResourceSearchInputSchema = z.strictObject({
 	query: z.string().trim(),
@@ -39,7 +38,7 @@ const PublicResourceSearchInputSchema = z.strictObject({
 	filters: z
 		.strictObject({
 			publishedAfter: z.date().optional(),
-			kinds: z.array(SearchableResourceKindSchema).optional(),
+			kinds: z.array(ResourceKindSchema).optional(),
 		})
 		.optional(),
 });
@@ -172,7 +171,7 @@ export async function searchPublicResources(
 	const kinds = filters?.kinds && [...new Set(filters.kinds)];
 	// An explicit empty selection matches nothing; missing kinds match everything.
 	if (!query || kinds?.length === 0) return [];
-	const kindFilter = kinds && kinds.length < SearchableResourceKindSchema.options.length ? kinds : undefined;
+	const kindFilter = kinds && kinds.length < ResourceKindSchema.options.length ? kinds : undefined;
 	const hits = await queryCorpusVectors(env, query, { kinds: kindFilter, publishedAfter: filters?.publishedAfter });
 	return (await collapseCarriers(env, hits, kindFilter)).slice(0, limit).map(({ id, passages }) => ({ id, passages }));
 }
@@ -181,7 +180,7 @@ export async function searchPublicResources(
 const NEAR_TOP_K = 50;
 
 /**
- * The corpus nearest a Resource in meaning, nearest first, each with its cosine similarity. A carrier (HN thread,
+ * The corpus nearest a Resource in meaning, nearest first, each with its cosine similarity. A carrier (link post,
  * repost) counts for the Resource it discusses, and neither the Resource nor its own subject is listed.
  */
 export async function nearCorpusResources(env: CoreEnv, resourceId: string): Promise<Array<{ id: string; similarity: number }>> {
@@ -200,7 +199,7 @@ export async function nearCorpusResources(env: CoreEnv, resourceId: string): Pro
 }
 
 /**
- * Document vector matches, best first, as Resources: a carrier (HN thread, repost) counts for the Resource it
+ * Document vector matches, best first, as Resources: a carrier (link post, repost) counts for the Resource it
  * discusses, each Resource once at its best similarity, and neither `excluded` nor their subjects are listed.
  */
 async function nearestSubjects(
