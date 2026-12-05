@@ -27,7 +27,7 @@ Resource：抓取並解析內容，認出它是什麼（論文的 DOI、影片�
 | 論文 | DOI、arXiv 或 OpenAlex 識別碼 → OpenAlex 書目與開放取用全文；參考文獻到 Crossref 查 |
 | X / Twitter | FxTwitter：貼文或長文、媒體，以及它分享的連結 |
 | YouTube | 影片資料、字幕與章節 |
-| Hacker News | 主文與排序後的留言；連到的文章另成一個 Resource |
+| Hacker News | 主文或留言本身的文字 |
 | LessWrong | 用 GraphQL 取得文章 Markdown |
 | RSS / Atom / JSON Feed | 每一則都當成一個連結進來 |
 
@@ -106,8 +106,8 @@ src/
 ### 新增一個平台
 
 1. 在 `src/adapters/` 寫一個 adapter，把平台的資料轉成共用的 acquired-resource 格式。
-2. 在 `src/contracts/resource.ts` 加上它的身分（URL 格式、`kind` 和 `platform`），
-   資料庫也加對應的 constraint。
+2. 加上它的身分：URL 格式在 `src/contracts/resource-url.ts`，`kind` 和 `platform` 在
+   `src/contracts/resource-kinds.ts`，資料庫也加對應的 constraint。
 3. 如果新內容不是透過 feed 取得，再到 `src/monitors/` 加一個 monitor，並在
    `src/contracts/monitors.ts` 加上它的 kind。
 

@@ -29,7 +29,7 @@ Claude and ChatGPT.
 | Paper | DOI, arXiv or OpenAlex identity → OpenAlex metadata and open-access full text; references searched on Crossref |
 | X / Twitter | FxTwitter: post or article, media, and the link it shares |
 | YouTube | Video metadata, transcript and chapters |
-| Hacker News | Story and ranked comments; the linked article becomes its own Resource |
+| Hacker News | A story's or comment's own text |
 | LessWrong | GraphQL post as Markdown |
 | RSS / Atom / JSON Feed | Each entry enters as a link |
 
@@ -111,8 +111,9 @@ src/
 
 1. An adapter in `src/adapters/` that turns the provider's data into the shared
    acquired-resource contract.
-2. Its identity (URL pattern, `kind` and `platform`) in
-   `src/contracts/resource.ts`, with a matching database constraint.
+2. Its identity: the URL pattern in `src/contracts/resource-url.ts`, its `kind`
+   and `platform` in `src/contracts/resource-kinds.ts`, with a matching
+   database constraint.
 3. Optionally a monitor in `src/monitors/` and its kind in
    `src/contracts/monitors.ts`, if new entries are not already in a feed.
 
