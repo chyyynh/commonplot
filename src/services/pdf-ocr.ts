@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { hash } from 'node:crypto';
-import type { Heading, Image, Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast';
+import type { BlockContent, Heading, Image, Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import { SKIP, visit } from 'unist-util-visit';
 import { z } from 'zod';
@@ -25,7 +25,7 @@ const PICTURE_MARGIN = 0.006;
 const CROP_RECIPE = 'ocr-v1';
 const MAX_REFERENCES = 1_000;
 const MAX_TITLE_CHARS = 500;
-const MAX_ALT_CHARS = 500;
+const MAX_CAPTION_CHARS = 2_000;
 const MAX_RANGE = 50;
 
 const OcrPage = z.object({
@@ -100,7 +100,11 @@ export type PdfPictureCrop = Readonly<{
 
 const IMAGE_MARKER = /!\[[^\]]*\]\(([^)\s]+)\)/g;
 const FIRST_IMAGE = /!\[[^\]]*\]\(([^)\s]+)\)/;
-const IMAGE_RUN = /!\[[^\]]*\]\([^)\s]+\)(?:\s*!\[[^\]]*\]\([^)\s]+\))*/g;
+const MARKER = String.raw`!\[[^\]]*\]\([^)\s]+\)`;
+/** A panel's letter alone on its line (`B`, `(c)`): it is printed inside the figure, whose box takes it in. */
+const PANEL = String.raw`(?:^|(?<=\n))[ \t]*\(?[A-Za-z]\)?[ \t]*\n\s*`;
+/** Pictures with nothing but whitespace and panel letters between them: one figure's panels. */
+const IMAGE_RUN = new RegExp(`(?:${PANEL})?${MARKER}(?:\\s+(?:${PANEL})?${MARKER})*`, 'g');
 
 /** The body's pictures, in reading order, at most `MAX_PDF_PICTURES`, each named by its page and box. */
 export function pdfPictureCrops(document: OcrDocument): PdfPictureCrop[] {
@@ -396,18 +400,46 @@ function linkCitations(tree: Root, references: readonly Reference[]): number {
 	return cites;
 }
 
-/** Each picture's size, so the reader holds its place, and its caption as its alt text. */
-function describePictures(tree: Root, pictures: ReadonlyMap<string, PictureLike>): void {
+/** A caption, which a page may print as a heading of its own. */
+const isCaption = (block: RootContent | undefined, kind: 'figure' | 'table'): block is Paragraph | Heading =>
+	(block?.type === 'paragraph' || block?.type === 'heading') &&
+	(kind === 'figure' ? FIGURE_CAPTION : TABLE_CAPTION).test(cleanText(toString(block))) &&
+	toString(block).length <= MAX_CAPTION_CHARS;
+const FIGURE_CAPTION = /^(?:(?:fig(?:ure)?\.?|chart|plate|scheme|extended data fig(?:ure)?\.?)\s*S?\d|\([a-z]\)\s)/iu;
+const TABLE_CAPTION = /^(?:table|extended data table)\s*S?[\dIVX]/iu;
+
+/**
+ * Each picture's size, so the reader holds its place, and a figure or a table with the caption the page printed below
+ * it (or a table's above it) as one captioned `container`, as a web page's `<figure>` is.
+ */
+function captionFigures(tree: Root, pictures: ReadonlyMap<string, PictureLike>): void {
 	const byUrl = new Map([...pictures.values()].map((picture) => [picture.url, picture]));
-	visit(tree, 'paragraph', (paragraph: Paragraph, position, parent) => {
-		const [image] = paragraph.children;
-		if (paragraph.children.length !== 1 || image?.type !== 'image') return;
-		const picture = byUrl.get(image.url);
-		if (picture?.width && picture.height) Object.assign(image, { width: picture.width, height: picture.height } satisfies Partial<Image>);
-		const next = parent && position !== undefined ? parent.children[position + 1] : undefined;
-		const caption = next?.type === 'paragraph' ? cleanText(toString(next)) : '';
-		if (/^(?:fig(?:ure)?\.?|table|chart|plate|scheme)\s*[\dA-Z]/iu.test(caption)) image.alt = caption.slice(0, MAX_ALT_CHARS);
-	});
+	const blocks: RootContent[] = [];
+	const children = tree.children;
+	for (let index = 0; index < children.length; index++) {
+		const block = children[index]!;
+		const [image] = block.type === 'paragraph' ? block.children : [];
+		const figure = block.type === 'paragraph' && block.children.length === 1 && image?.type === 'image';
+		if (figure) {
+			const picture = byUrl.get(image.url);
+			if (picture?.width && picture.height) Object.assign(image, { width: picture.width, height: picture.height } satisfies Partial<Image>);
+		}
+		const kind = figure ? 'figure' : block.type === 'table' ? 'table' : null;
+		const next = children[index + 1];
+		const previous = blocks.at(-1);
+		// A figure's caption is printed below it; a table's is above it as often.
+		const caption = kind && isCaption(next, kind) ? next : kind === 'table' && isCaption(previous, 'table') ? previous : undefined;
+		if (caption === next) index++;
+		else if (caption) blocks.pop();
+		if (!kind || !caption) blocks.push(block);
+		else
+			blocks.push({
+				type: 'container',
+				kind,
+				children: [block as BlockContent, { type: 'caption', children: [{ type: 'paragraph', children: caption.children }] }],
+			});
+	}
+	tree.children = blocks;
 }
 
 /** The first page's first heading that is not a section of its own. */
@@ -423,7 +455,7 @@ function firstPageTitle(document: OcrDocument): string | null {
 }
 
 /**
- * A PDF's OCR as a body: its pages joined, pictures at their hosted addresses, TeX as math, footnotes after their page's
+ * A PDF's OCR as a body: its pages joined, pictures at their hosted addresses with their captions, TeX as math, footnotes after their page's
  * text, and printed citations as `cite`s of its bibliography. The bibliography stays in the body too: the reader lists
  * only the entries the body cites.
  */
@@ -431,7 +463,7 @@ export function normalizeOcrPdf(document: OcrDocument, crops: readonly PdfPictur
 	const markdown = joinPages(document, crops, pictures);
 	const references = bibliography(markdown);
 	const tree = parseMarkdown(markdown);
-	describePictures(tree, pictures);
+	captionFigures(tree, pictures);
 	const cites = linkCitations(tree, references);
 	const first = document.pages[0];
 	const paperIdentifierText = [first?.header, first?.markdown, first?.footer].filter(Boolean).join('\n').slice(0, 20_000).trim() || null;
