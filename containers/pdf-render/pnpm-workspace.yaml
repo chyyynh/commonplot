@@ -1,0 +1,5 @@
+packages:
+  - .
+storeDir: ../../../../.pnpm-store
+virtualStoreType: project
+minimumReleaseAge: 0

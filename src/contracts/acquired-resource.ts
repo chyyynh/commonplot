@@ -16,7 +16,7 @@ export type YouTubeTranscript = Readonly<{
 }>;
 
 /** Where a paper's full text came from. */
-export type PaperContentSource = 'pdf' | 'arxiv_html' | 'openalex_pdf' | 'page';
+export type PaperContentSource = 'pdf' | 'arxiv_pdf' | 'openalex_pdf' | 'page';
 
 // Adapters share an output contract; each adapter owns its mapping and identity.
 export type AcquiredResource = {

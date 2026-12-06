@@ -15,9 +15,9 @@ import { embedOf } from '../contracts/resource-links';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { fetchPage } from '../services/page-fetcher';
+import { stagePdfDocument, storePublicPdfResponse } from '../services/pdf-service.ts';
 import { limitByteStream, responseError } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
-import { stagePdfDocument, storePublicPdfResponse } from '../services/zotero-sdt-service.ts';
 import { readDiscourseTopic } from './discourse';
 
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;

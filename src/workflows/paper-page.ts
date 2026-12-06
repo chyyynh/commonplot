@@ -2,17 +2,14 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import { PAPER_PAGE_SIZE } from '../contracts/image-mapping';
 import { blobKey } from '../contracts/storage-keys';
 import { hostedPaperPage } from '../services/image-rehosting';
+import { MAX_PDF_BYTES, renderPdfArea } from '../services/pdf-service';
 import { crawlerUserAgent, errorMessage, fetchOk, limitByteStream } from '../services/response';
-import { MAX_PDF_BYTES, renderPdfArea } from '../services/zotero-sdt-service';
 import { withCoreDb } from '../store/db';
 import { loadPaperPageSource, writePaperPage } from '../store/resources';
 
 const PDF_REQUEST_TIMEOUT_MS = 60_000;
-/**
- * More than any page: the renderer clips this to the page, whatever its paper size, and scales a requested area
- * to fit its pixel budget, so this area draws a Letter or A4 page about 860 px wide.
- */
-const WHOLE_FIRST_PAGE = { pageIndex: 0, rect: [0, 0, 2400, 3400] } as const;
+/** The whole first page, which the renderer draws at twice its printed size: a Letter or A4 page about 1,200 px wide. */
+const WHOLE_FIRST_PAGE = { page: 0, box: [0, 0, 1, 1] } as const;
 
 /** The stored PDF, else one fetched for this render only: a linked PDF is not kept. */
 async function paperPdf(env: CoreEnv, pdfHash: string | null, pdfUrl: string | null) {

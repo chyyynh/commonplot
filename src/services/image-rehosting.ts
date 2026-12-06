@@ -177,11 +177,6 @@ export async function hostOwnedImage(images: ImagesBinding, owner: ImageOwner, n
 	return hostedPicture(image);
 }
 
-/** An image Core made, named by its bytes. */
-export function hostImageBytes(images: ImagesBinding, owner: ImageOwner, bytes: Uint8Array, filename: string) {
-	return hostOwnedImage(images, owner, hash('sha256', bytes, 'hex'), bytes, filename);
-}
-
 /** Deletes every image kept for the owner `creator`, and says how many there were. */
 export async function deleteOwnedImages(images: ImagesBinding, creator: string): Promise<number> {
 	let deleted = 0;

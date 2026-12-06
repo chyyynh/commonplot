@@ -1,0 +1,445 @@
+import { Buffer } from 'node:buffer';
+import { hash } from 'node:crypto';
+import type { Heading, Image, Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast';
+import { toString } from 'mdast-util-to-string';
+import { SKIP, visit } from 'unist-util-visit';
+import { z } from 'zod';
+import type { AcquiredResource } from '../contracts/acquired-resource';
+import { citeOf, cleanText, parseMarkdown, resourceBody } from '../contracts/markdown';
+import { paperIdentityFromText } from '../contracts/paper-identity';
+import { parseReferenceCitation } from '../contracts/reference-citation';
+import { fetchOk } from './response';
+
+/** A named version, so a PDF reads the same until this changes; `mistral-ocr-latest` moves without notice. */
+const OCR_MODEL = 'mistral-ocr-4-1';
+/** What a cached OCR result was made by: a result made otherwise is made again. */
+export const OCR_ARTIFACT_VERSION = `${OCR_MODEL}-v1`;
+const OCR_URL = 'https://api.mistral.ai/v1/ocr';
+const OCR_TIMEOUT_MS = 240_000;
+export const MAX_OCR_RESPONSE_BYTES = 32 * 1024 * 1024;
+export const MAX_PDF_PICTURES = 64;
+/** Raster pixels: a box smaller than this on either side is a mark (a logo, an icon), not a figure. */
+const MIN_PICTURE_PIXELS = 24;
+/** Of a page's side: Mistral's boxes are tight, and a figure's outermost labels sit on their edge. */
+const PICTURE_MARGIN = 0.006;
+const CROP_RECIPE = 'ocr-v1';
+const MAX_REFERENCES = 1_000;
+const MAX_TITLE_CHARS = 500;
+const MAX_ALT_CHARS = 500;
+const MAX_RANGE = 50;
+
+const OcrPage = z.object({
+	index: z.number().int().nonnegative(),
+	markdown: z.string(),
+	images: z
+		.array(
+			z.object({
+				id: z.string(),
+				top_left_x: z.number(),
+				top_left_y: z.number(),
+				bottom_right_x: z.number(),
+				bottom_right_y: z.number(),
+			}),
+		)
+		.default([]),
+	/** The raster the page was read from, in pixels: its boxes are measured on it. */
+	dimensions: z.object({ width: z.number().positive(), height: z.number().positive() }),
+	header: z.string().nullish(),
+	footer: z.string().nullish(),
+});
+
+/** What Core keeps of Mistral's answer: each page's Markdown, picture boxes, running header and footer. */
+export const OcrDocumentSchema = z.object({ pages: z.array(OcrPage).max(5_000) });
+export type OcrDocument = z.infer<typeof OcrDocumentSchema>;
+
+/** The request's JSON around the PDF's base64, streamed so a large PDF is never held whole as text. */
+function ocrRequestBody(pdf: ReadableStream<Uint8Array>, byteLength: number) {
+	const prefix = `{"model":"${OCR_MODEL}","include_image_base64":false,"extract_header":true,"extract_footer":true,"document":{"type":"document_url","document_url":"data:application/pdf;base64,`;
+	const suffix = '"}}';
+	const encoder = new TextEncoder();
+	let carry = new Uint8Array(0);
+	const body = pdf.pipeThrough(
+		new TransformStream<Uint8Array, Uint8Array>({
+			start: (controller) => controller.enqueue(encoder.encode(prefix)),
+			transform(chunk, controller) {
+				const bytes = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+				// Base64 encodes three bytes at a time; the rest waits for the next chunk.
+				const whole = bytes.length - (bytes.length % 3);
+				controller.enqueue(encoder.encode(Buffer.from(bytes.buffer, bytes.byteOffset, whole).toString('base64')));
+				carry = bytes.slice(whole);
+			},
+			flush: (controller) => controller.enqueue(encoder.encode(`${Buffer.from(carry).toString('base64')}${suffix}`)),
+		}),
+	);
+	return body.pipeThrough(new FixedLengthStream(prefix.length + Math.ceil(byteLength / 3) * 4 + suffix.length));
+}
+
+/** Reads a PDF of exactly `byteLength` bytes with Mistral OCR. */
+export async function recognizePdf(apiKey: string, pdf: ReadableStream<Uint8Array>, byteLength: number): Promise<OcrDocument> {
+	const response = await fetchOk(OCR_URL, {
+		label: 'Mistral OCR request',
+		timeoutMs: OCR_TIMEOUT_MS,
+		// An unreadable, oversized or unsupported document stays so.
+		permanent: [400, 413, 415, 422],
+		method: 'POST',
+		headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+		body: ocrRequestBody(pdf, byteLength),
+	});
+	const declared = Number(response.headers.get('content-length'));
+	if (declared > MAX_OCR_RESPONSE_BYTES) throw new Error(`Mistral OCR response exceeded ${MAX_OCR_RESPONSE_BYTES} bytes`);
+	return OcrDocumentSchema.parse(await response.json());
+}
+
+/** One picture of the body: the boxes Markdown sets side by side (a figure's panels) drawn as one. */
+export type PdfPictureCrop = Readonly<{
+	id: string;
+	page: number;
+	box: readonly [number, number, number, number];
+	images: readonly string[];
+}>;
+
+const IMAGE_MARKER = /!\[[^\]]*\]\(([^)\s]+)\)/g;
+const FIRST_IMAGE = /!\[[^\]]*\]\(([^)\s]+)\)/;
+const IMAGE_RUN = /!\[[^\]]*\]\([^)\s]+\)(?:\s*!\[[^\]]*\]\([^)\s]+\))*/g;
+
+/** The body's pictures, in reading order, at most `MAX_PDF_PICTURES`, each named by its page and box. */
+export function pdfPictureCrops(document: OcrDocument): PdfPictureCrop[] {
+	const crops: PdfPictureCrop[] = [];
+	const ids = new Set<string>();
+	for (const page of document.pages) {
+		const boxes = new Map(page.images.map((image) => [image.id, image]));
+		const { width, height } = page.dimensions;
+		for (const [run] of page.markdown.matchAll(IMAGE_RUN)) {
+			const members = [...run.matchAll(IMAGE_MARKER)].flatMap(([, id]) => boxes.get(id!) ?? []);
+			if (!members.length || crops.length >= MAX_PDF_PICTURES) continue;
+			const left = Math.min(...members.map((image) => image.top_left_x));
+			const top = Math.min(...members.map((image) => image.top_left_y));
+			const right = Math.max(...members.map((image) => image.bottom_right_x));
+			const bottom = Math.max(...members.map((image) => image.bottom_right_y));
+			if (right - left < MIN_PICTURE_PIXELS || bottom - top < MIN_PICTURE_PIXELS) continue;
+			const side = (value: number, length: number, margin: number) =>
+				Math.round(Math.min(1, Math.max(0, value / length + margin)) * 1e4) / 1e4;
+			const box = [
+				side(left, width, -PICTURE_MARGIN),
+				side(top, height, -PICTURE_MARGIN),
+				side(right, width, PICTURE_MARGIN),
+				side(bottom, height, PICTURE_MARGIN),
+			] as const;
+			const id = `p${page.index}-${hash('sha256', `${CROP_RECIPE}:${page.index}:${box.join(',')}`).slice(0, 12)}`;
+			if (ids.has(id)) continue;
+			ids.add(id);
+			crops.push({ id, page: page.index, box, images: members.map((image) => image.id) });
+		}
+	}
+	return crops;
+}
+
+/** Mistral writes TeX as `\(…\)` and `\[…\]`; the body's Markdown reads `$…$` and fenced `$$`. */
+function texDelimiters(markdown: string): string {
+	return markdown
+		.replace(/(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\]/g, (_, tex: string) => `\n\n$$\n${tex.trim()}\n$$\n\n`)
+		.replace(/(?<!\\)\\\(([\s\S]+?)(?<!\\)\\\)/g, (_, tex: string) => `$${tex.replace(/\s+/g, ' ').trim()}$`)
+		.replace(/^[ \t]*\$\$([^\n$][^\n]*?)\$\$[ \t]*$/gm, (_, tex: string) => `$$\n${tex.trim()}\n$$`);
+}
+
+/** Lines a page's footer shares with another page's (its journal, its running title), digits aside, are the page's. */
+function runningLines(document: OcrDocument): Set<string> {
+	const seen = new Map<string, number>();
+	for (const page of document.pages)
+		for (const line of new Set((page.footer ?? '').split('\n').map(runningKey))) if (line) seen.set(line, (seen.get(line) ?? 0) + 1);
+	return new Set([...seen].filter(([, count]) => count > 1).map(([line]) => line));
+}
+
+const runningKey = (line: string) =>
+	line
+		.toLowerCase()
+		.replace(/[\d\s]+/g, ' ')
+		.trim();
+
+/** A footer's notes, its own lines apart from a page number or a running line; a line in lower case continues the one before. */
+function footnotes(footer: string | null | undefined, running: ReadonlySet<string>): string[] {
+	const notes: string[] = [];
+	for (const raw of (footer ?? '').split('\n')) {
+		const line = raw.trim();
+		if (line.length < 15 || running.has(runningKey(line))) continue;
+		if (notes.length && /^\p{Ll}/u.test(line)) notes[notes.length - 1] += ` ${line}`;
+		else notes.push(line);
+	}
+	return notes.map(texDelimiters);
+}
+
+/** A page that ends mid-sentence and a next one that starts in lower case are one paragraph. */
+function continues(before: string, after: string): boolean {
+	const last = before.slice(before.lastIndexOf('\n') + 1);
+	return /^\p{Ll}/u.test(after) && !/^\s*(?:#|\||!\[|\$\$|[-*+] |\d+\. )/u.test(last) && /[\p{L},;–-]$/u.test(last);
+}
+
+/** The pages as one Markdown document, pictures named by their hosted address, each page's notes after its text. */
+function joinPages(document: OcrDocument, crops: readonly PdfPictureCrop[], pictures: ReadonlyMap<string, PictureLike>): string {
+	const pictureOf = new Map(crops.map((crop) => [crop.images[0]!, pictures.get(crop.id)]));
+	const running = runningLines(document);
+	let markdown = '';
+	let pending: string[] = [];
+	for (const page of document.pages) {
+		const text = texDelimiters(
+			page.markdown.replace(IMAGE_RUN, (run) => {
+				const picture = pictureOf.get(FIRST_IMAGE.exec(run)?.[1] ?? '');
+				return picture ? `\n\n![](${picture.url})\n\n` : '';
+			}),
+		).trim();
+		const notes = pending.length ? `\n\n${pending.join('\n\n')}` : '';
+		if (markdown && text && continues(markdown, text)) {
+			// The notes of the page before wait until its last paragraph ends.
+			const end = text.indexOf('\n\n');
+			const first = end < 0 ? text : text.slice(0, end);
+			markdown = `${/\p{L}-$/u.test(markdown) ? markdown.slice(0, -1) : `${markdown} `}${first}${notes}${end < 0 ? '' : text.slice(end)}`;
+		} else markdown = [markdown, notes.trim(), text].filter(Boolean).join('\n\n');
+		pending = footnotes(page.footer, running);
+	}
+	return [markdown, ...pending].filter(Boolean).join('\n\n');
+}
+
+type PictureLike = Readonly<{ url: string; width: number | null; height: number | null }>;
+
+type Reference = NonNullable<AcquiredResource['references']>[number];
+
+const REFERENCES_HEADING =
+	/^(?:[\dIVX]+\.?\s*)?(?:references?|bibliography|literature cited|works cited|reference list|參考文獻|参考文献|引用文献)$/iu;
+const isReferencesHeading = (text: string) => REFERENCES_HEADING.test(cleanText(text.replace(/[*_#]/g, '')));
+const REFERENCE_LABEL = /^(?:\[([^\]]{1,64})\]|(\d{1,4})[.)]?)\s+/u;
+const LEGEND = /^(?:fig(?:ure)?\.?|table|supplementary (?:fig(?:ure)?|table))\s*S?\d/iu;
+/** Surnames that start in lower case (`van den Berg`), which begin an entry rather than continue one. */
+const NAME_PARTICLE = /^(?:van|von|de|der|den|del|della|da|das|di|do|dos|du|la|le|ten|ter)\s/u;
+const MIN_REFERENCE_CHARS = 20;
+/** A year as a bibliography prints it, not the start of an arXiv id or a page range. */
+const YEAR = /(?<![\d.:/\p{L}])((?:19|20)\d{2})(\p{Ll})?(?!\d|\.\d)/u;
+
+/** A bibliography line as plain text: no list marker, emphasis or escapes. */
+function referenceLine(line: string): string {
+	return cleanText(
+		line
+			.replace(/^\s*[-*+]\s+/, '')
+			.replace(/\*\*|__/g, '')
+			.replace(/(?<![\p{L}\d])[*_](\S[^*_]*?)[*_](?![\p{L}\d])/gu, '$1')
+			.replace(/\\([[\]_*()])/g, '$1'),
+	);
+}
+
+/**
+ * The entries under the document's bibliography heading, up to the next heading. Most are one line each; a line without
+ * a label among labelled ones, a line in lower case, and the line after an unlabelled one that names only its authors
+ * (no year, ending in a full stop) continue the entry before.
+ */
+function bibliography(markdown: string): Reference[] {
+	const lines = markdown.split('\n');
+	const start = lines.findIndex((line) => /^#{1,6}\s/.test(line) && isReferencesHeading(line));
+	if (start < 0) return [];
+	const rest = lines.slice(start + 1);
+	// A bibliography at the end of a paper may run on into its figures' legends.
+	const end = rest.findIndex((line) => /^#{1,6}\s/.test(line) || LEGEND.test(referenceLine(line)));
+	const entries = (end < 0 ? rest : rest.slice(0, end)).map(referenceLine).filter(Boolean);
+	const labelled = entries.filter((line) => REFERENCE_LABEL.test(line)).length * 2 >= entries.length;
+	const merged: string[] = [];
+	for (const line of entries) {
+		const previous = merged.at(-1);
+		const continuation =
+			previous !== undefined &&
+			((labelled && !REFERENCE_LABEL.test(line)) ||
+				(/^\p{Ll}/u.test(line) && !NAME_PARTICLE.test(line)) ||
+				(!labelled && !YEAR.test(previous) && previous.endsWith('.')));
+		if (continuation) merged[merged.length - 1] = `${previous} ${line}`;
+		else merged.push(line);
+	}
+	return merged
+		.flatMap((entry) => {
+			const match = REFERENCE_LABEL.exec(entry);
+			const label = cleanText(match?.[1] ?? match?.[2] ?? '') || null;
+			const text = (match && entry.slice(match[0].length).trim()) || entry;
+			// A panel letter or a stray line is not an entry: one names its year, or at least its label and a title.
+			if (text.length < MIN_REFERENCE_CHARS || (!label && !YEAR.test(text))) return [];
+			const { doi = null, arxivId = null } = paperIdentityFromText(text) ?? {};
+			return [{ label, text, doi, arxivId, ...parseReferenceCitation(text) }];
+		})
+		.slice(0, MAX_REFERENCES);
+}
+
+const fold = (value: string) => value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+
+/** How the body's citations find their entries: by printed label, and by an author's surname and year. */
+function citationIndex(references: readonly Reference[]) {
+	const byLabel = new Map<string, number>();
+	const byYear = new Map<string, { ordinal: number; suffix: string; authors: string }[]>();
+	references.forEach((reference, index) => {
+		const ordinal = index + 1;
+		if (reference.label && !byLabel.has(reference.label)) byLabel.set(reference.label, ordinal);
+		const year = YEAR.exec(reference.text);
+		if (!year) return;
+		const entries = byYear.get(year[1]!) ?? [];
+		entries.push({ ordinal, suffix: year[2] ?? '', authors: fold(reference.text.slice(0, year.index)) });
+		byYear.set(year[1]!, entries);
+	});
+	/** The entry a surname and year name: the one whose author list puts that surname first, if only one does. */
+	const authorYear = (surname: string, year: string, suffix: string): number | null => {
+		const name = new RegExp(`(?<!\\p{L})${fold(surname).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\p{L})`, 'u');
+		let best: { ordinal: number; suffix: string }[] = [];
+		let first = Infinity;
+		for (const entry of byYear.get(year) ?? []) {
+			const at = entry.authors.search(name);
+			if (at < 0 || at > first) continue;
+			if (at < first) best = [];
+			first = at;
+			best.push(entry);
+		}
+		if (best.length > 1 && suffix) best = best.filter((entry) => entry.suffix === suffix);
+		return best.length === 1 ? best[0]!.ordinal : null;
+	};
+	/** The entries a printed marker names (`12`, `3–5, 9`, `Aba16`), or null unless every part names one. */
+	const labels = (marker: string): number[] | null => {
+		const ordinals: number[] = [];
+		for (const part of marker.split(/\s*[,;]\s*/u)) {
+			const range = /^(\d{1,4})\s*[–—−-]\s*(\d{1,4})$/u.exec(part);
+			const [from, to] = range ? [Number(range[1]), Number(range[2])] : [];
+			if (from !== undefined && to !== undefined && to > from && to - from <= MAX_RANGE) {
+				for (let number = from; number <= to; number++) {
+					const ordinal = byLabel.get(String(number));
+					if (!ordinal) return null;
+					ordinals.push(ordinal);
+				}
+				continue;
+			}
+			const ordinal = byLabel.get(part.trim());
+			if (!ordinal) return null;
+			ordinals.push(ordinal);
+		}
+		return ordinals.length ? ordinals : null;
+	};
+	return { authorYear, labels };
+}
+
+type CitationIndex = ReturnType<typeof citationIndex>;
+
+const BRACKET_MARKER = /\[([^[\]\n]{1,80})\]/g;
+const AUTHOR_YEAR =
+	/(?<![\p{L}])(\p{Lu}[\p{L}'’-]+)(?:\s+et\s+al\.?|\s+(?:and|&)\s+\p{Lu}[\p{L}'’-]+)?,?\s*\(?((?:19|20)\d{2})(\p{Ll})?(?!\d)/gu;
+const SUPERSCRIPT_MARKER = /^\s*\^\s*\{?\s*(\d[\d\s,–—−-]*?)\s*\}?\s*$/u;
+
+/** A text's printed citations as `cite`s: a bracketed marker is replaced by them, an author and year are followed by one. */
+function citeText(value: string, index: CitationIndex): PhrasingContent[] | null {
+	const out: PhrasingContent[] = [];
+	let changed = false;
+	let rest = '';
+	const flush = () => {
+		let last = 0;
+		for (const match of rest.matchAll(AUTHOR_YEAR)) {
+			const ordinal = index.authorYear(match[1]!, match[2]!, match[3] ?? '');
+			if (!ordinal) continue;
+			const end = match.index + match[0].length;
+			out.push({ type: 'text', value: rest.slice(last, end) }, citeOf(ordinal));
+			last = end;
+			changed = true;
+		}
+		if (last < rest.length) out.push({ type: 'text', value: rest.slice(last) });
+		rest = '';
+	};
+	let last = 0;
+	for (const match of value.matchAll(BRACKET_MARKER)) {
+		const ordinals = index.labels(match[1]!);
+		if (!ordinals) continue;
+		rest += value.slice(last, match.index);
+		flush();
+		out.push(...ordinals.map(citeOf));
+		last = match.index + match[0].length;
+		changed = true;
+	}
+	rest += value.slice(last);
+	flush();
+	return changed ? out : null;
+}
+
+/** A superscript in TeX alone (`$^{12}$`) is a citation; one opening a paragraph marks a note or an affiliation. */
+const superscriptOf = (node: Nodes) => (node.type === 'inlineMath' ? (SUPERSCRIPT_MARKER.exec(node.value)?.[1] ?? null) : null);
+
+/** Names with an affiliation's superscript every word or two are an author list, not prose citing its sources. */
+function isAuthorList(block: RootContent): boolean {
+	if (block.type !== 'paragraph') return false;
+	if (block.children[0] && superscriptOf(block.children[0])) return true;
+	const marks = block.children.filter((child) => superscriptOf(child)).length;
+	return marks >= 3 && toString(block).split(/\s+/).length / marks < 6;
+}
+
+/** The body's printed citations, outside its headings, author lists and bibliography, become `cite`s of their entries. */
+function linkCitations(tree: Root, references: readonly Reference[]): number {
+	if (!references.length) return 0;
+	const index = citationIndex(references);
+	let cites = 0;
+	let inBibliography = false;
+	for (const block of tree.children) {
+		if (block.type === 'heading') {
+			inBibliography = isReferencesHeading(toString(block));
+			continue;
+		}
+		if (inBibliography || isAuthorList(block)) continue;
+		visit(block, (node, position, parent) => {
+			if (!parent || position === undefined || node.type === 'link' || node.type === 'inlineCode')
+				return node.type === 'link' ? SKIP : undefined;
+			// A superscript set against a capital (`$^{13}$C`) is an isotope or a unit, not a citation.
+			const next = parent.children[position + 1];
+			const marker = next?.type === 'text' && /^\p{Lu}/u.test(next.value) ? null : superscriptOf(node);
+			const replacement =
+				node.type === 'text' ? citeText(node.value, index) : marker !== null ? (index.labels(marker)?.map(citeOf) ?? null) : null;
+			if (!replacement) return undefined;
+			cites += replacement.filter((child) => child.type === 'cite').length;
+			(parent.children as PhrasingContent[]).splice(position, 1, ...replacement);
+			return [SKIP, position + replacement.length];
+		});
+	}
+	return cites;
+}
+
+/** Each picture's size, so the reader holds its place, and its caption as its alt text. */
+function describePictures(tree: Root, pictures: ReadonlyMap<string, PictureLike>): void {
+	const byUrl = new Map([...pictures.values()].map((picture) => [picture.url, picture]));
+	visit(tree, 'paragraph', (paragraph: Paragraph, position, parent) => {
+		const [image] = paragraph.children;
+		if (paragraph.children.length !== 1 || image?.type !== 'image') return;
+		const picture = byUrl.get(image.url);
+		if (picture?.width && picture.height) Object.assign(image, { width: picture.width, height: picture.height } satisfies Partial<Image>);
+		const next = parent && position !== undefined ? parent.children[position + 1] : undefined;
+		const caption = next?.type === 'paragraph' ? cleanText(toString(next)) : '';
+		if (/^(?:fig(?:ure)?\.?|table|chart|plate|scheme)\s*[\dA-Z]/iu.test(caption)) image.alt = caption.slice(0, MAX_ALT_CHARS);
+	});
+}
+
+/** The first page's first heading that is not a section of its own. */
+function firstPageTitle(document: OcrDocument): string | null {
+	for (const line of document.pages[0]?.markdown.split('\n') ?? []) {
+		if (!/^#{1,6}\s/.test(line)) continue;
+		const heading = parseMarkdown(texDelimiters(line)).children[0] as Heading | undefined;
+		const text = cleanText(heading ? toString(heading) : '');
+		if (text && !/^(?:abstract|summary|introduction|contents|open access|article|research article|\d)/iu.test(text))
+			return text.slice(0, MAX_TITLE_CHARS);
+	}
+	return null;
+}
+
+/**
+ * A PDF's OCR as a body: its pages joined, pictures at their hosted addresses, TeX as math, footnotes after their page's
+ * text, and printed citations as `cite`s of its bibliography. The bibliography stays in the body too: the reader lists
+ * only the entries the body cites.
+ */
+export function normalizeOcrPdf(document: OcrDocument, crops: readonly PdfPictureCrop[], pictures: ReadonlyMap<string, PictureLike>) {
+	const markdown = joinPages(document, crops, pictures);
+	const references = bibliography(markdown);
+	const tree = parseMarkdown(markdown);
+	describePictures(tree, pictures);
+	const cites = linkCitations(tree, references);
+	const first = document.pages[0];
+	const paperIdentifierText = [first?.header, first?.markdown, first?.footer].filter(Boolean).join('\n').slice(0, 20_000).trim() || null;
+	return {
+		tree: resourceBody(tree),
+		references,
+		title: firstPageTitle(document),
+		paperIdentifierText,
+		parse: { pages: document.pages.length, pictures: crops.length, references: references.length, cites },
+	};
+}

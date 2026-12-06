@@ -1,0 +1,410 @@
+import { Buffer } from 'node:buffer';
+import { hash } from 'node:crypto';
+import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
+import { NonRetryableError } from 'cloudflare:workflows';
+import type { ReadDocument } from '../contracts/acquired-resource.ts';
+import { keyImageOwner } from '../contracts/image-mapping.ts';
+import { paperIdentityFromText } from '../contracts/paper-identity.ts';
+import { blobKey, structuredPdfDocumentKey, PDF_MIME } from '../contracts/storage-keys.ts';
+import { coreExports } from '../exports.ts';
+import { deleteOwnedImages, type HostedPicture, hostOwnedImage, ownedImage } from './image-rehosting.ts';
+import {
+	MAX_OCR_RESPONSE_BYTES,
+	normalizeOcrPdf,
+	OCR_ARTIFACT_VERSION,
+	OcrDocumentSchema,
+	type OcrDocument,
+	type PdfPictureCrop,
+	pdfPictureCrops,
+	recognizePdf,
+} from './pdf-ocr.ts';
+import { errorMessage, limitByteStream, readBoundedResponseText, statusError } from './response.ts';
+import { stepJson } from './workflow-step.ts';
+
+export const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 4_096;
+const PDF_RENDER_NAME = 'pdf-render-v1';
+const RENDER_BATCH_SIZE = 8;
+const MAX_PNG_BYTES = 8 * 1024 * 1024;
+const MAX_ROW_BYTES = Math.ceil(MAX_PNG_BYTES / 3) * 4 + 4_096;
+const PDF_PARSE_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
+
+/** An area of a page, `[left, top, right, bottom]` as fractions of it. */
+type PdfArea = Readonly<{ page: number; box: readonly number[] }>;
+
+function renderFailure(error: unknown) {
+	return {
+		reason: errorMessage(error).slice(0, MAX_ERROR_BODY_BYTES),
+		retryable: !(error instanceof NonRetryableError),
+	};
+}
+
+/** A source deleted during reading must not leave newly written orphan derivatives. */
+async function putPdfDerivative(
+	env: CoreEnv,
+	pdfStorageKey: string,
+	key: string,
+	value: string | Buffer,
+	options: R2PutOptions,
+): Promise<void> {
+	await env.R2.put(key, value, options);
+	// Check after the write: if deletion races before it, remove our late object;
+	// if deletion starts after this check, its family scan sees our existing object.
+	if (!(await env.R2.head(pdfStorageKey))) {
+		await env.R2.delete(key);
+		throw new NonRetryableError('PDF source was removed during processing');
+	}
+}
+
+/** Keep only one bounded PNG row in memory while the renderer streams a batch. */
+async function* renderedRows(response: Response): AsyncGenerator<Record<string, unknown>> {
+	if (!response.body) throw new Error('PDF render response is empty');
+	const stream = limitByteStream(response.body, RENDER_BATCH_SIZE * MAX_ROW_BYTES, () => new Error('PDF render batch is too large'));
+	const reader = stream.getReader();
+	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+	let pending = '';
+	let finished = false;
+	try {
+		while (!finished) {
+			const { done, value } = await reader.read();
+			finished = done;
+			pending += decoder.decode(value, { stream: !done });
+			for (let newline = pending.indexOf('\n'); newline >= 0; newline = pending.indexOf('\n')) {
+				if (newline > MAX_ROW_BYTES) throw new Error('PDF render row is too large');
+				const row = pending.slice(0, newline);
+				pending = pending.slice(newline + 1);
+				if (row.trim()) yield JSON.parse(row) as Record<string, unknown>;
+			}
+			if (pending.length > MAX_ROW_BYTES) throw new Error('PDF render row is too large');
+		}
+		if (pending.trim()) yield JSON.parse(pending) as Record<string, unknown>;
+	} finally {
+		if (!finished) await reader.cancel('Render batch consumer stopped').catch(() => undefined);
+		reader.releaseLock();
+	}
+}
+
+/** A row's PNG, or the error the renderer gave for its area. */
+function rowPng(row: Record<string, unknown>): Buffer {
+	if (typeof row.error === 'string') {
+		const ErrorType = row.retryable === false ? NonRetryableError : Error;
+		throw new ErrorType(row.error.slice(0, MAX_ERROR_BODY_BYTES));
+	}
+	if (typeof row.pngBase64 !== 'string' || !row.pngBase64.length || row.pngBase64.length > MAX_ROW_BYTES) {
+		throw new Error('Rendered PNG is missing or too large');
+	}
+	const png = Buffer.from(row.pngBase64, 'base64');
+	if (png.length > MAX_PNG_BYTES || png.length < 8 || !png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+		throw new Error('Rendered area is not a bounded PNG');
+	}
+	return png;
+}
+
+/** Streams one row per area from the renderer; a row carries the area's PNG or why it failed. */
+async function renderAreas(input: ReadableStream<Uint8Array>, byteLength: number, areas: readonly (PdfArea & { id: string })[]) {
+	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME).render(input, byteLength, areas);
+	if (!response.ok) {
+		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'PDF render error');
+		throw statusError(response.status, [400, 413, 415, 422], `PDF render failed with ${response.status}: ${body}`);
+	}
+	return renderedRows(response);
+}
+
+/** One area of a PDF's page as a PNG, from a stream of exactly `byteLength` bytes. */
+export async function renderPdfArea(input: ReadableStream<Uint8Array>, byteLength: number, area: PdfArea): Promise<Buffer> {
+	for await (const row of await renderAreas(input, byteLength, [{ id: 'area', ...area }])) return rowPng(row);
+	throw new Error('PDF render returned nothing');
+}
+
+/**
+ * Every picture of a stored PDF's body as a hosted image, by its crop's id. They are kept for the PDF, whose bytes
+ * decide them, and go when it does. Those hosted already are the checkpoints a retried step resumes from.
+ */
+async function hostPdfPictures(
+	env: CoreEnv,
+	input: Readonly<{ crops: readonly PdfPictureCrop[]; inputContentHash: string; pdfStorageKey: string; sourceLabel: string }>,
+): Promise<Map<string, HostedPicture>> {
+	const owner = keyImageOwner('pdf', input.inputContentHash);
+	const hosted = new Map<string, HostedPicture>();
+	const failed = new Map<string, ReturnType<typeof renderFailure>>();
+	for (let offset = 0; offset < input.crops.length; offset += RENDER_BATCH_SIZE) {
+		await Promise.all(
+			input.crops.slice(offset, offset + RENDER_BATCH_SIZE).map(async ({ id }) => {
+				const picture = await ownedImage(env.IMAGES, owner, id);
+				if (picture) hosted.set(id, picture);
+			}),
+		);
+	}
+	const missing = input.crops.filter(({ id }) => !hosted.has(id));
+	for (let offset = 0; offset < missing.length; offset += RENDER_BATCH_SIZE) {
+		const batch = missing.slice(offset, offset + RENDER_BATCH_SIZE);
+		try {
+			const pdf = await env.R2.get(input.pdfStorageKey);
+			if (!pdf) throw new NonRetryableError('PDF source object is missing');
+			const rows = await renderAreas(
+				pdf.body,
+				pdf.size,
+				batch.map(({ id, page, box }) => ({ id, page, box })),
+			);
+			const expected = new Set(batch.map(({ id }) => id));
+			for await (const row of rows) {
+				const id = row.id;
+				if (typeof id !== 'string' || !expected.delete(id)) throw new Error('PDF render returned an unexpected or duplicate ID');
+				try {
+					hosted.set(id, await hostOwnedImage(env.IMAGES, owner, id, rowPng(row), `${id}.png`));
+				} catch (error) {
+					failed.set(id, renderFailure(error));
+				}
+			}
+			for (const id of expected) failed.set(id, { reason: 'PDF render ended before this area was returned', retryable: true });
+		} catch (error) {
+			for (const { id } of batch) if (!hosted.has(id)) failed.set(id, renderFailure(error));
+		}
+	}
+	console.info({
+		tag: 'PDF_PARSE',
+		event: 'pdf_pictures_hosted',
+		crop_count: input.crops.length,
+		ready_count: hosted.size,
+		source: input.sourceLabel,
+	});
+	if (hosted.size !== input.crops.length) {
+		// A partial set must never become a successful acquisition checkpoint.
+		const retryable = [...failed.values()].some(({ retryable }) => retryable);
+		const ErrorType = retryable ? Error : NonRetryableError;
+		const [firstId, first] = [...failed][0] ?? [];
+		throw new ErrorType(`PDF pictures incomplete: ${hosted.size}/${input.crops.length}${first ? `; ${firstId}: ${first.reason}` : ''}`);
+	}
+	// A PDF removed meanwhile was swept before these were stored: nothing would remove them later.
+	if (missing.length && !(await env.R2.head(input.pdfStorageKey))) {
+		await deleteOwnedImages(env.IMAGES, owner.creator);
+		throw new NonRetryableError('PDF source was removed during processing');
+	}
+	return hosted;
+}
+
+/** The OCR kept beside the PDF, if this model read these bytes. */
+async function readOcrArtifact(env: CoreEnv, pdfStorageKey: string, inputContentHash: string): Promise<OcrDocument | null> {
+	const object = await env.R2.get(structuredPdfDocumentKey(pdfStorageKey));
+	if (!object) return null;
+	const { artifactVersion, inputSha256 } = object.customMetadata ?? {};
+	if (
+		artifactVersion !== OCR_ARTIFACT_VERSION ||
+		inputSha256 !== inputContentHash ||
+		object.size < 1 ||
+		object.size > MAX_OCR_RESPONSE_BYTES
+	) {
+		await object.body.cancel('PDF OCR artifact is stale');
+		return null;
+	}
+	const parsed = OcrDocumentSchema.safeParse(await object.json());
+	if (!parsed.success) console.warn({ tag: 'PDF_PARSE', event: 'pdf_ocr_artifact_invalid', error: parsed.error.message.slice(0, 500) });
+	return parsed.success ? parsed.data : null;
+}
+
+/** A stored PDF to read, kept under `blobKey(inputContentHash)`: an owned upload has no URL, a fetched one keeps where it was fetched from. */
+type PdfSource = Readonly<{ url: string | null; fileName: string | null; inputContentHash: string; sourceLabel: string }>;
+
+/** One path for owned uploads and fetched public PDFs: OCR once per PDF and model, then its pictures, then its body. */
+async function readStoredPdf(env: CoreEnv, { inputContentHash, sourceLabel }: PdfSource) {
+	const pdfStorageKey = blobKey(inputContentHash);
+	let document = await readOcrArtifact(env, pdfStorageKey, inputContentHash);
+	if (!document) {
+		const object = await env.R2.get(pdfStorageKey);
+		if (!object) throw new NonRetryableError('PDF source object is missing');
+		if (object.size < 1 || object.size > MAX_PDF_BYTES) {
+			await object.body.cancel('PDF source size is invalid');
+			throw new NonRetryableError(`PDF source object must contain 1-${MAX_PDF_BYTES} bytes`);
+		}
+		const startedAt = Date.now();
+		try {
+			document = await recognizePdf(env.MISTRAL_API_KEY, object.body, object.size);
+		} catch (error) {
+			console.error({ tag: 'PDF_PARSE', event: 'pdf_ocr_failed', source: sourceLabel, error: errorMessage(error) });
+			throw error;
+		}
+		console.info({
+			tag: 'PDF_PARSE',
+			event: 'pdf_ocr_completed',
+			source: sourceLabel,
+			pages: document.pages.length,
+			ms: Date.now() - startedAt,
+		});
+		await putPdfDerivative(env, pdfStorageKey, structuredPdfDocumentKey(pdfStorageKey), JSON.stringify(document), {
+			customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION, inputSha256: inputContentHash },
+		});
+	}
+	// The body is written only once every picture is hosted: its images name where they are.
+	const crops = pdfPictureCrops(document);
+	const normalized = normalizeOcrPdf(document, crops, await hostPdfPictures(env, { crops, inputContentHash, pdfStorageKey, sourceLabel }));
+	console.info({ tag: 'PDF_PARSE', event: 'pdf_body_completed', source: sourceLabel, ...normalized.parse });
+	return normalized;
+}
+
+/**
+ * Mistral reads the body of every PDF. Its first page is where it prints its DOI or arXiv id and its title; without a
+ * printed title it is titled by its file name.
+ */
+export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: PdfSource): Promise<ReadDocument> {
+	const body = await stepJson(step, `parse-pdf-body-v7-${pdf.url ? blobKey(pdf.inputContentHash) : 'stored'}`, PDF_PARSE_STEP, async () => {
+		const { tree, references, paperIdentifierText, title } = await readStoredPdf(env, pdf);
+		return { tree, references, paperIdentifierText, title };
+	});
+	if (!body.tree.children.length) throw new NonRetryableError(`${pdf.sourceLabel} has no readable text`);
+	const name = pdf.fileName?.trim() || 'PDF';
+	return {
+		url: pdf.url,
+		title: body.title ?? (name.replace(/\.[a-z0-9]{1,8}$/i, '') || name),
+		source: pdf.url ? new URL(pdf.url).hostname.replace(/^www\./, '') : 'File',
+		printed: { ...paperIdentityFromText(body.paperIdentifierText), title: body.title },
+		fileType: PDF_MIME,
+		pdfHash: pdf.inputContentHash,
+		tree: body.tree,
+		references: body.references,
+		subjectUrl: null,
+		previewImageUrl: null,
+		publishedDate: null,
+		summary: null,
+		creators: [],
+		kindMetadata: null,
+	};
+}
+
+function decodedPathSegment(segment: string): string {
+	try {
+		return decodeURIComponent(segment);
+	} catch {
+		// Keep a malformed path segment in its encoded form.
+		return segment;
+	}
+}
+
+/** A fetched public PDF is stored by its bytes, like any upload. */
+export async function storePublicPdfResponse(env: CoreEnv, response: Response, sourceUrl: string): Promise<PdfSource> {
+	const source = new URL(sourceUrl);
+	if (!response.body) throw new Error(`Public PDF response has no body (${response.status})`);
+	const declaredLength = Number(response.headers.get('content-length'));
+	if (Number.isFinite(declaredLength) && declaredLength > MAX_PDF_BYTES) {
+		await response.body.cancel('Public PDF is too large');
+		throw new NonRetryableError(`PDF exceeded ${MAX_PDF_BYTES} bytes`);
+	}
+	// Checkpoint the bounded source before parsing; retries must not download it again.
+	const bytes = await new Response(
+		limitByteStream(response.body, MAX_PDF_BYTES, () => new NonRetryableError(`PDF exceeded ${MAX_PDF_BYTES} bytes`)),
+	).arrayBuffer();
+	if (!bytes.byteLength) throw new NonRetryableError('Fetched PDF response body is empty');
+	// Reject HTML/error payloads before storing them as PDFs or reading them.
+	if (!Buffer.from(bytes, 0, Math.min(bytes.byteLength, 1024)).includes('%PDF-')) {
+		throw new NonRetryableError('Fetched PDF response has no PDF header');
+	}
+	const inputContentHash = hash('sha256', new Uint8Array(bytes), 'hex');
+	await env.R2.put(blobKey(inputContentHash), bytes, { httpMetadata: { contentType: 'application/pdf' } });
+	const fileName = source.pathname.split('/').filter(Boolean).at(-1) ?? null;
+	return {
+		url: source.toString(),
+		fileName: fileName && decodedPathSegment(fileName),
+		inputContentHash,
+		sourceLabel: `Public PDF ${inputContentHash}`,
+	};
+}
+
+const PORT = 8080;
+/** The renderer starts in seconds, so it need not idle long between a PDF's batches. */
+const INACTIVITY_TIMEOUT_MS = 30 * 1000;
+const READY_TIMEOUT_MS = 60_000;
+const READY_POLL_MS = 250;
+const PING_TIMEOUT_MS = 5_000;
+
+/** Durable Object-scheduled PDF renderer (pdf.js and canvas). Each call streams one R2 PDF into the container. */
+export class PdfRender extends DurableObject<CoreEnv> {
+	constructor(ctx: DurableObjectState, env: CoreEnv) {
+		super(ctx, env);
+		// Inactivity timeouts do not survive a Durable Object restart.
+		const container = ctx.container;
+		if (container?.running) void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS));
+	}
+
+	/** Streams one PNG row per area. */
+	async render(input: ReadableStream<Uint8Array>, byteLength: number, areas: readonly (PdfArea & { id: string })[]) {
+		const port = await this.ensureReady(input, byteLength);
+		const startedAt = Date.now();
+		const response = await port.fetch('http://pdf-render/render', {
+			body: input.pipeThrough(new FixedLengthStream(byteLength)),
+			headers: { 'content-type': 'application/pdf', 'x-pdf-areas': JSON.stringify(areas) },
+			method: 'POST',
+		});
+		console.info({
+			tag: 'PDF_PARSE',
+			event: 'pdf_render_request_completed',
+			areas: areas.length,
+			status: response.status,
+			duration_ms: Date.now() - startedAt,
+			byte_length: byteLength,
+		});
+		return response;
+	}
+
+	private async ensureReady(input: ReadableStream<Uint8Array>, byteLength: number): Promise<Fetcher> {
+		const startedAt = Date.now();
+		const coldStart = !this.ctx.container?.running;
+		try {
+			const container = this.ctx.container;
+			if (!container) throw new Error('PdfRender has no attached container');
+			if (coldStart) {
+				// pdf.js holds a whole PDF and its decoded images: a large scanned one peaks near 700 MiB, past `lite`'s
+				// 256 MiB, and the Durable Object scheduling policy offers nothing between that and `standard-1`.
+				container.start({ enableInternet: false, image: container.images['pdf-render'], instance: 'standard-1' });
+				this.ctx.waitUntil(
+					container.monitor().then(
+						() => console.info({ tag: 'PDF_PARSE', event: 'pdf_render_container_exited' }),
+						(error: unknown) =>
+							console.error({
+								tag: 'PDF_PARSE',
+								event: 'pdf_render_container_crashed',
+								error: errorMessage(error),
+								exit_code: (error as { exitCode?: number } | null)?.exitCode ?? null,
+							}),
+					),
+				);
+				await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+			}
+			const port = container.getTcpPort(PORT);
+			await waitForPort(container, port);
+			console.info({
+				tag: 'PDF_PARSE',
+				event: 'pdf_render_container_ready',
+				cold_start: coldStart,
+				ready_ms: Date.now() - startedAt,
+				byte_length: byteLength,
+			});
+			return port;
+		} catch (error) {
+			console.error({
+				tag: 'PDF_PARSE',
+				event: 'pdf_render_container_not_ready',
+				cold_start: coldStart,
+				waited_ms: Date.now() - startedAt,
+				error: errorMessage(error),
+			});
+			await input.cancel('PDF container failed to become ready');
+			throw error;
+		}
+	}
+}
+
+/** `start()` returns before the server listens; any HTTP response (the server 404s pings) means it is ready. */
+async function waitForPort(container: Container, port: Fetcher): Promise<void> {
+	const deadline = Date.now() + READY_TIMEOUT_MS;
+	for (;;) {
+		try {
+			const response = await port.fetch('http://pdf-render/ping', { signal: AbortSignal.timeout(PING_TIMEOUT_MS) });
+			await response.body?.cancel();
+			return;
+		} catch (error) {
+			const reason = errorMessage(error);
+			if (!container.running) throw new Error(`PDF container exited before it became ready: ${reason}`);
+			if (Date.now() >= deadline) throw new Error(`PDF container did not become ready: ${reason}`);
+			await scheduler.wait(READY_POLL_MS);
+		}
+	}
+}
