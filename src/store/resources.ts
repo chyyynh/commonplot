@@ -674,13 +674,12 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
  * a document at its own address. `hasPage` says its image is already a first page.
  */
 export async function loadPaperPageSource(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ pdfHash: string | null; pdfUrl: string | null; hasPage: boolean }>(sql`
+	const { rows } = await db.execute<{ pdfHash: string | null; hasPage: boolean }>(sql`
 		SELECT
 			COALESCE(resource.pdf_hash, (
 				SELECT stored.content_hash FROM stored_objects stored
 				WHERE stored.id = resource.stored_object_id AND stored.status = 'ready' AND stored.media_type = ${PDF_MIME}
 			)) AS "pdfHash",
-			COALESCE(resource.kind_metadata->>'pdfUrl', CASE WHEN resource.kind = 'document' AND resource.file_type = ${PDF_MIME} THEN resource.url END) AS "pdfUrl",
 			COALESCE(resource.og_image_url IS NOT NULL AND resource.og_image_width = ${PAPER_PAGE_SIZE.width}
 				AND resource.og_image_height = ${PAPER_PAGE_SIZE.height}, false) AS "hasPage"
 		FROM resources resource WHERE resource.id = ${resourceId}::uuid AND resource.kind IN ('paper', 'document')

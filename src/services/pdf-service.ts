@@ -21,7 +21,7 @@ import {
 import { errorMessage, limitByteStream, readBoundedResponseText, statusError } from './response.ts';
 import { stepJson } from './workflow-step.ts';
 
-export const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4_096;
 const PDF_RENDER_NAME = 'pdf-render-v1';
 const RENDER_BATCH_SIZE = 8;
