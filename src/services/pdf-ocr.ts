@@ -438,8 +438,10 @@ function captionFigures(tree: Root, pictures: ReadonlyMap<string, PictureLike>):
 		const kind = figure ? 'figure' : block.type === 'table' ? 'table' : null;
 		const next = children[index + 1];
 		const previous = blocks.at(-1);
-		// A figure's caption is printed below it; a table's is above it as often.
-		const caption = kind && isCaption(next, kind) ? next : kind === 'table' && isCaption(previous, 'table') ? previous : undefined;
+		// A figure's caption is printed below it. A table's is above it as often, and one above is its own where one
+		// below may be the next table's.
+		const above = kind === 'table' && isCaption(previous, 'table') ? previous : undefined;
+		const caption = above ?? (kind && isCaption(next, kind) ? next : undefined);
 		if (caption === next) index++;
 		else if (caption) blocks.pop();
 		if (!kind || !caption) blocks.push(block);
