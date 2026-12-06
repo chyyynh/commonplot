@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { hash } from 'node:crypto';
+import { NonRetryableError } from 'cloudflare:workflows';
 import type { BlockContent, Heading, Image, Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import { SKIP, visit } from 'unist-util-visit';
@@ -8,7 +9,7 @@ import type { AcquiredResource } from '../contracts/acquired-resource';
 import { citeOf, cleanText, parseMarkdown, resourceBody } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
-import { fetchOk } from './response';
+import { fetchOk, limitByteStream } from './response';
 
 /** A named version, so a PDF reads the same until this changes; `mistral-ocr-latest` moves without notice. */
 const OCR_MODEL = 'mistral-ocr-4-1';
@@ -85,9 +86,14 @@ export async function recognizePdf(apiKey: string, pdf: ReadableStream<Uint8Arra
 		headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
 		body: ocrRequestBody(pdf, byteLength),
 	});
-	const declared = Number(response.headers.get('content-length'));
-	if (declared > MAX_OCR_RESPONSE_BYTES) throw new Error(`Mistral OCR response exceeded ${MAX_OCR_RESPONSE_BYTES} bytes`);
-	return OcrDocumentSchema.parse(await response.json());
+	// The same PDF answers the same size again: one too large is no reason to retry, and would not be kept.
+	const tooLarge = () => new NonRetryableError(`Mistral OCR response exceeded ${MAX_OCR_RESPONSE_BYTES} bytes`);
+	if (Number(response.headers.get('content-length')) > MAX_OCR_RESPONSE_BYTES) {
+		await response.body?.cancel();
+		throw tooLarge();
+	}
+	if (!response.body) throw new Error('Mistral OCR response is empty');
+	return OcrDocumentSchema.parse(await new Response(limitByteStream(response.body, MAX_OCR_RESPONSE_BYTES, tooLarge)).json());
 }
 
 /** One picture of the body: the boxes Markdown sets side by side (a figure's panels) drawn as one. */
@@ -95,46 +101,53 @@ export type PdfPictureCrop = Readonly<{
 	id: string;
 	page: number;
 	box: readonly [number, number, number, number];
-	images: readonly string[];
 }>;
 
 const IMAGE_MARKER = /!\[[^\]]*\]\(([^)\s]+)\)/g;
-const FIRST_IMAGE = /!\[[^\]]*\]\(([^)\s]+)\)/;
 const MARKER = String.raw`!\[[^\]]*\]\([^)\s]+\)`;
 /** A panel's letter alone on its line (`B`, `(c)`): it is printed inside the figure, whose box takes it in. */
 const PANEL = String.raw`(?:^|(?<=\n))[ \t]*\(?[A-Za-z]\)?[ \t]*\n\s*`;
 /** Pictures with nothing but whitespace and panel letters between them: one figure's panels. */
 const IMAGE_RUN = new RegExp(`(?:${PANEL})?${MARKER}(?:\\s+(?:${PANEL})?${MARKER})*`, 'g');
 
-/** The body's pictures, in reading order, at most `MAX_PDF_PICTURES`, each named by its page and box. */
-export function pdfPictureCrops(document: OcrDocument): PdfPictureCrop[] {
-	const crops: PdfPictureCrop[] = [];
+/**
+ * Each page's Markdown with every run of pictures put as `place` writes its crop, or taken out when it is not drawn
+ * (nothing boxed, too small, past `MAX_PDF_PICTURES`). The crops are named by their page and box, in reading order:
+ * planning them and writing the body read the runs this one way.
+ */
+function placePictures(document: OcrDocument, place: (crop: PdfPictureCrop) => string): string[] {
 	const ids = new Set<string>();
-	for (const page of document.pages) {
+	return document.pages.map((page) => {
 		const boxes = new Map(page.images.map((image) => [image.id, image]));
 		const { width, height } = page.dimensions;
-		for (const [run] of page.markdown.matchAll(IMAGE_RUN)) {
+		const side = (value: number, length: number, margin: number) =>
+			Math.round(Math.min(1, Math.max(0, value / length + margin)) * 1e4) / 1e4;
+		return page.markdown.replace(IMAGE_RUN, (run) => {
 			const members = [...run.matchAll(IMAGE_MARKER)].flatMap(([, id]) => boxes.get(id!) ?? []);
-			if (!members.length || crops.length >= MAX_PDF_PICTURES) continue;
-			const left = Math.min(...members.map((image) => image.top_left_x));
-			const top = Math.min(...members.map((image) => image.top_left_y));
-			const right = Math.max(...members.map((image) => image.bottom_right_x));
-			const bottom = Math.max(...members.map((image) => image.bottom_right_y));
-			if (right - left < MIN_PICTURE_PIXELS || bottom - top < MIN_PICTURE_PIXELS) continue;
-			const side = (value: number, length: number, margin: number) =>
-				Math.round(Math.min(1, Math.max(0, value / length + margin)) * 1e4) / 1e4;
+			if (!members.length || ids.size >= MAX_PDF_PICTURES) return '';
 			const box = [
-				side(left, width, -PICTURE_MARGIN),
-				side(top, height, -PICTURE_MARGIN),
-				side(right, width, PICTURE_MARGIN),
-				side(bottom, height, PICTURE_MARGIN),
+				side(Math.min(...members.map((image) => image.top_left_x)), width, -PICTURE_MARGIN),
+				side(Math.min(...members.map((image) => image.top_left_y)), height, -PICTURE_MARGIN),
+				side(Math.max(...members.map((image) => image.bottom_right_x)), width, PICTURE_MARGIN),
+				side(Math.max(...members.map((image) => image.bottom_right_y)), height, PICTURE_MARGIN),
 			] as const;
+			// Measured on the page, as a box past its edge is cut to it.
+			if ((box[2] - box[0]) * width < MIN_PICTURE_PIXELS || (box[3] - box[1]) * height < MIN_PICTURE_PIXELS) return '';
 			const id = `p${page.index}-${hash('sha256', `${CROP_RECIPE}:${page.index}:${box.join(',')}`).slice(0, 12)}`;
-			if (ids.has(id)) continue;
+			if (ids.has(id)) return '';
 			ids.add(id);
-			crops.push({ id, page: page.index, box, images: members.map((image) => image.id) });
-		}
-	}
+			return place({ id, page: page.index, box });
+		});
+	});
+}
+
+/** The body's pictures to draw, in reading order. */
+export function pdfPictureCrops(document: OcrDocument): PdfPictureCrop[] {
+	const crops: PdfPictureCrop[] = [];
+	placePictures(document, (crop) => {
+		crops.push(crop);
+		return '';
+	});
 	return crops;
 }
 
@@ -179,18 +192,16 @@ function continues(before: string, after: string): boolean {
 }
 
 /** The pages as one Markdown document, pictures named by their hosted address, each page's notes after its text. */
-function joinPages(document: OcrDocument, crops: readonly PdfPictureCrop[], pictures: ReadonlyMap<string, PictureLike>): string {
-	const pictureOf = new Map(crops.map((crop) => [crop.images[0]!, pictures.get(crop.id)]));
+function joinPages(document: OcrDocument, pictures: ReadonlyMap<string, PictureLike>): string {
+	const pages = placePictures(document, ({ id }) => {
+		const picture = pictures.get(id);
+		return picture ? `\n\n![](${picture.url})\n\n` : '';
+	});
 	const running = runningLines(document);
 	let markdown = '';
 	let pending: string[] = [];
-	for (const page of document.pages) {
-		const text = texDelimiters(
-			page.markdown.replace(IMAGE_RUN, (run) => {
-				const picture = pictureOf.get(FIRST_IMAGE.exec(run)?.[1] ?? '');
-				return picture ? `\n\n![](${picture.url})\n\n` : '';
-			}),
-		).trim();
+	for (const [index, page] of document.pages.entries()) {
+		const text = texDelimiters(pages[index]!).trim();
 		const notes = pending.length ? `\n\n${pending.join('\n\n')}` : '';
 		if (markdown && text && continues(markdown, text)) {
 			// The notes of the page before wait until its last paragraph ends.
@@ -459,8 +470,8 @@ function firstPageTitle(document: OcrDocument): string | null {
  * text, and printed citations as `cite`s of its bibliography. The bibliography stays in the body too: the reader lists
  * only the entries the body cites.
  */
-export function normalizeOcrPdf(document: OcrDocument, crops: readonly PdfPictureCrop[], pictures: ReadonlyMap<string, PictureLike>) {
-	const markdown = joinPages(document, crops, pictures);
+export function normalizeOcrPdf(document: OcrDocument, pictures: ReadonlyMap<string, PictureLike>) {
+	const markdown = joinPages(document, pictures);
 	const references = bibliography(markdown);
 	const tree = parseMarkdown(markdown);
 	captionFigures(tree, pictures);
@@ -472,6 +483,6 @@ export function normalizeOcrPdf(document: OcrDocument, crops: readonly PdfPictur
 		references,
 		title: firstPageTitle(document),
 		paperIdentifierText,
-		parse: { pages: document.pages.length, pictures: crops.length, references: references.length, cites },
+		parse: { pages: document.pages.length, pictures: pictures.size, references: references.length, cites },
 	};
 }

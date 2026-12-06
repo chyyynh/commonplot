@@ -28,6 +28,8 @@ const RENDER_BATCH_SIZE = 8;
 const MAX_PNG_BYTES = 8 * 1024 * 1024;
 const MAX_ROW_BYTES = Math.ceil(MAX_PNG_BYTES / 3) * 4 + 4_096;
 const PDF_PARSE_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
+/** Drawing waits its turn at the renderer: a busy one is asked again for some minutes before the body goes on without. */
+const PDF_PICTURES_STEP = { retries: { limit: 4, delay: '15 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
 
 /** An area of a page, `[left, top, right, bottom]` as fractions of it. */
 type PdfArea = Readonly<{ page: number; box: readonly number[] }>;
@@ -116,70 +118,66 @@ export async function renderPdfArea(input: ReadableStream<Uint8Array>, byteLengt
 	throw new Error('PDF render returned nothing');
 }
 
-/**
- * Every picture of a stored PDF's body as a hosted image, by its crop's id. They are kept for the PDF, whose bytes
- * decide them, and go when it does. Those hosted already are the checkpoints a retried step resumes from.
- */
-async function hostPdfPictures(
-	env: CoreEnv,
-	input: Readonly<{ crops: readonly PdfPictureCrop[]; inputContentHash: string; pdfStorageKey: string; sourceLabel: string }>,
-): Promise<Map<string, HostedPicture>> {
-	const owner = keyImageOwner('pdf', input.inputContentHash);
-	const hosted = new Map<string, HostedPicture>();
-	const failed = new Map<string, ReturnType<typeof renderFailure>>();
-	for (let offset = 0; offset < input.crops.length; offset += RENDER_BATCH_SIZE) {
+/** A crop's hosted picture, by its id: what the body's image nodes name. */
+type PdfPictures = Record<string, HostedPicture>;
+
+/** The pictures of a stored PDF already hosted, which a retried step resumes from. */
+async function hostedPdfPictures(env: CoreEnv, inputContentHash: string, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
+	const owner = keyImageOwner('pdf', inputContentHash);
+	const hosted: PdfPictures = {};
+	for (let offset = 0; offset < crops.length; offset += RENDER_BATCH_SIZE) {
 		await Promise.all(
-			input.crops.slice(offset, offset + RENDER_BATCH_SIZE).map(async ({ id }) => {
+			crops.slice(offset, offset + RENDER_BATCH_SIZE).map(async ({ id }) => {
 				const picture = await ownedImage(env.IMAGES, owner, id);
-				if (picture) hosted.set(id, picture);
+				if (picture) hosted[id] = picture;
 			}),
 		);
 	}
-	const missing = input.crops.filter(({ id }) => !hosted.has(id));
+	return hosted;
+}
+
+/**
+ * Draws and hosts a stored PDF's pictures, kept for the PDF, whose bytes decide them, until it goes. A picture is
+ * optional, as any body's is: one that cannot be drawn or hosted is left out, and one that may yet be (the renderer
+ * busy, Images unreachable) fails the step after the rest are hosted, so that it is tried again from them.
+ */
+async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
+	const owner = keyImageOwner('pdf', inputContentHash);
+	const pdfStorageKey = blobKey(inputContentHash);
+	const hosted = await hostedPdfPictures(env, inputContentHash, crops);
+	const failed = new Map<string, ReturnType<typeof renderFailure>>();
+	const missing = crops.filter(({ id }) => !hosted[id]);
 	for (let offset = 0; offset < missing.length; offset += RENDER_BATCH_SIZE) {
 		const batch = missing.slice(offset, offset + RENDER_BATCH_SIZE);
 		try {
-			const pdf = await env.R2.get(input.pdfStorageKey);
+			const pdf = await env.R2.get(pdfStorageKey);
 			if (!pdf) throw new NonRetryableError('PDF source object is missing');
-			const rows = await renderAreas(
-				pdf.body,
-				pdf.size,
-				batch.map(({ id, page, box }) => ({ id, page, box })),
-			);
+			const rows = await renderAreas(pdf.body, pdf.size, batch);
 			const expected = new Set(batch.map(({ id }) => id));
 			for await (const row of rows) {
 				const id = row.id;
 				if (typeof id !== 'string' || !expected.delete(id)) throw new Error('PDF render returned an unexpected or duplicate ID');
 				try {
-					hosted.set(id, await hostOwnedImage(env.IMAGES, owner, id, rowPng(row), `${id}.png`));
+					hosted[id] = await hostOwnedImage(env.IMAGES, owner, id, rowPng(row), `${id}.png`);
 				} catch (error) {
 					failed.set(id, renderFailure(error));
 				}
 			}
 			for (const id of expected) failed.set(id, { reason: 'PDF render ended before this area was returned', retryable: true });
 		} catch (error) {
-			for (const { id } of batch) if (!hosted.has(id)) failed.set(id, renderFailure(error));
+			for (const { id } of batch) if (!hosted[id]) failed.set(id, renderFailure(error));
 		}
 	}
+	const [firstId, first] = [...failed][0] ?? [];
 	console.info({
 		tag: 'PDF_PARSE',
 		event: 'pdf_pictures_hosted',
-		crop_count: input.crops.length,
-		ready_count: hosted.size,
-		source: input.sourceLabel,
+		crop_count: crops.length,
+		ready_count: Object.keys(hosted).length,
+		...(first ? { first_failure: `${firstId}: ${first.reason}` } : {}),
 	});
-	if (hosted.size !== input.crops.length) {
-		// A partial set must never become a successful acquisition checkpoint.
-		const retryable = [...failed.values()].some(({ retryable }) => retryable);
-		const ErrorType = retryable ? Error : NonRetryableError;
-		const [firstId, first] = [...failed][0] ?? [];
-		throw new ErrorType(`PDF pictures incomplete: ${hosted.size}/${input.crops.length}${first ? `; ${firstId}: ${first.reason}` : ''}`);
-	}
-	// A PDF removed meanwhile was swept before these were stored: nothing would remove them later.
-	if (missing.length && !(await env.R2.head(input.pdfStorageKey))) {
-		await deleteOwnedImages(env.IMAGES, owner.creator);
-		throw new NonRetryableError('PDF source was removed during processing');
-	}
+	if ([...failed.values()].some(({ retryable }) => retryable))
+		throw new Error(`PDF pictures incomplete: ${Object.keys(hosted).length}/${crops.length}; ${firstId}: ${first?.reason}`);
 	return hosted;
 }
 
@@ -205,40 +203,52 @@ async function readOcrArtifact(env: CoreEnv, pdfStorageKey: string, inputContent
 /** A stored PDF to read, kept under `blobKey(inputContentHash)`: an owned upload has no URL, a fetched one keeps where it was fetched from. */
 type PdfSource = Readonly<{ url: string | null; fileName: string | null; inputContentHash: string; sourceLabel: string }>;
 
-/** One path for owned uploads and fetched public PDFs: OCR once per PDF and model, then its pictures, then its body. */
-async function readStoredPdf(env: CoreEnv, { inputContentHash, sourceLabel }: PdfSource) {
+/** The PDF's OCR, read by Mistral once per PDF and model and kept beside it. */
+async function pdfOcr(env: CoreEnv, { inputContentHash, sourceLabel }: PdfSource): Promise<OcrDocument> {
 	const pdfStorageKey = blobKey(inputContentHash);
-	let document = await readOcrArtifact(env, pdfStorageKey, inputContentHash);
-	if (!document) {
-		const object = await env.R2.get(pdfStorageKey);
-		if (!object) throw new NonRetryableError('PDF source object is missing');
-		if (object.size < 1 || object.size > MAX_PDF_BYTES) {
-			await object.body.cancel('PDF source size is invalid');
-			throw new NonRetryableError(`PDF source object must contain 1-${MAX_PDF_BYTES} bytes`);
-		}
-		const startedAt = Date.now();
-		try {
-			document = await recognizePdf(env.MISTRAL_API_KEY, object.body, object.size);
-		} catch (error) {
-			console.error({ tag: 'PDF_PARSE', event: 'pdf_ocr_failed', source: sourceLabel, error: errorMessage(error) });
-			throw error;
-		}
-		console.info({
-			tag: 'PDF_PARSE',
-			event: 'pdf_ocr_completed',
-			source: sourceLabel,
-			pages: document.pages.length,
-			ms: Date.now() - startedAt,
-		});
-		await putPdfDerivative(env, pdfStorageKey, structuredPdfDocumentKey(pdfStorageKey), JSON.stringify(document), {
-			customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION, inputSha256: inputContentHash },
-		});
+	const kept = await readOcrArtifact(env, pdfStorageKey, inputContentHash);
+	if (kept) return kept;
+	const object = await env.R2.get(pdfStorageKey);
+	if (!object) throw new NonRetryableError('PDF source object is missing');
+	if (object.size < 1 || object.size > MAX_PDF_BYTES) {
+		await object.body.cancel('PDF source size is invalid');
+		throw new NonRetryableError(`PDF source object must contain 1-${MAX_PDF_BYTES} bytes`);
 	}
-	// The body is written only once every picture is hosted: its images name where they are.
-	const crops = pdfPictureCrops(document);
-	const normalized = normalizeOcrPdf(document, crops, await hostPdfPictures(env, { crops, inputContentHash, pdfStorageKey, sourceLabel }));
-	console.info({ tag: 'PDF_PARSE', event: 'pdf_body_completed', source: sourceLabel, ...normalized.parse });
-	return normalized;
+	const startedAt = Date.now();
+	let document: OcrDocument;
+	try {
+		document = await recognizePdf(env.MISTRAL_API_KEY, object.body, object.size);
+	} catch (error) {
+		console.error({ tag: 'PDF_PARSE', event: 'pdf_ocr_failed', source: sourceLabel, error: errorMessage(error) });
+		throw error;
+	}
+	console.info({
+		tag: 'PDF_PARSE',
+		event: 'pdf_ocr_completed',
+		source: sourceLabel,
+		pages: document.pages.length,
+		ms: Date.now() - startedAt,
+	});
+	await putPdfDerivative(env, pdfStorageKey, structuredPdfDocumentKey(pdfStorageKey), JSON.stringify(document), {
+		customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION, inputSha256: inputContentHash },
+	});
+	return document;
+}
+
+/**
+ * The PDF's pictures hosted: drawn in a step of their own, which the body waits for but never fails by. When its tries
+ * are spent, the body has the pictures hosted by then.
+ */
+async function stagePdfPictures(env: CoreEnv, step: WorkflowStep, pdf: PdfSource, scope: string, crops: readonly PdfPictureCrop[]) {
+	if (!crops.length) return {};
+	try {
+		return await stepJson(step, `host-pdf-pictures-v1-${scope}`, PDF_PICTURES_STEP, () =>
+			hostPdfPictures(env, pdf.inputContentHash, crops),
+		);
+	} catch (error) {
+		console.warn({ tag: 'PDF_PARSE', event: 'pdf_pictures_incomplete', source: pdf.sourceLabel, error: errorMessage(error) });
+		return stepJson(step, `find-pdf-pictures-v1-${scope}`, PDF_PARSE_STEP, () => hostedPdfPictures(env, pdf.inputContentHash, crops));
+	}
 }
 
 /**
@@ -246,8 +256,22 @@ async function readStoredPdf(env: CoreEnv, { inputContentHash, sourceLabel }: Pd
  * printed title it is titled by its file name.
  */
 export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: PdfSource): Promise<ReadDocument> {
-	const body = await stepJson(step, `parse-pdf-body-v7-${pdf.url ? blobKey(pdf.inputContentHash) : 'stored'}`, PDF_PARSE_STEP, async () => {
-		const { tree, references, paperIdentifierText, title } = await readStoredPdf(env, pdf);
+	// A fetched PDF is one of several a run may read; an owned upload is the run's only one.
+	const scope = pdf.url ? blobKey(pdf.inputContentHash) : 'stored';
+	const crops = await stepJson(step, `read-pdf-ocr-v1-${scope}`, PDF_PARSE_STEP, async () => pdfPictureCrops(await pdfOcr(env, pdf)));
+	const pictures = await stagePdfPictures(env, step, pdf, scope, crops);
+	const body = await stepJson(step, `parse-pdf-body-v8-${scope}`, PDF_PARSE_STEP, async () => {
+		const pdfStorageKey = blobKey(pdf.inputContentHash);
+		// A PDF removed meanwhile was swept before its pictures were stored: nothing would remove them later.
+		if (!(await env.R2.head(pdfStorageKey))) {
+			await deleteOwnedImages(env.IMAGES, keyImageOwner('pdf', pdf.inputContentHash).creator);
+			throw new NonRetryableError('PDF source was removed during processing');
+		}
+		const { tree, references, paperIdentifierText, title, parse } = normalizeOcrPdf(
+			await pdfOcr(env, pdf),
+			new Map(Object.entries(pictures)),
+		);
+		console.info({ tag: 'PDF_PARSE', event: 'pdf_body_completed', source: pdf.sourceLabel, crops: crops.length, ...parse });
 		return { tree, references, paperIdentifierText, title };
 	});
 	if (!body.tree.children.length) throw new NonRetryableError(`${pdf.sourceLabel} has no readable text`);
