@@ -8,8 +8,8 @@ import type { NormalizedResource } from '../acquire/normalize';
 import type { AcquisitionInput } from '../acquire/types';
 import { numberBlocks } from '../contracts/block-ids';
 import { type HostedPreview, normalizedResourceImageUrl, PAPER_PAGE_SIZE } from '../contracts/image-mapping';
-import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang, SUMMARY_LANGS } from '../contracts/languages';
-import { stringifyMarkdown } from '../contracts/markdown';
+import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
+import { clipExcerpt, excerptOf, stringifyMarkdown } from '../contracts/markdown';
 import { canonicalPaperUrl, paperIdentifiersFromIdentity } from '../contracts/paper-identity';
 import { ResourceIdentifiersSchema } from '../contracts/resource';
 import {
@@ -172,10 +172,10 @@ async function writeCanonicalResource(
 	backfillLinks: boolean,
 ): Promise<{ stored: StoredResource; derivations: Derivation[] }> {
 	const existing = root !== null;
-	const derivations = originalDerivations(resource.kind);
+	const derivations: Derivation[] = [{ kind: 'entities', lang: '' }];
 	const translatableLangs = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(resource, lang));
 	const columns = sql`
-		kind, resource_platform, source_name, title, description, url, file_type, pdf_hash, original_lang, published_date,
+		kind, resource_platform, source_name, title, description, excerpt, url, file_type, pdf_hash, original_lang, published_date,
 		og_image_url, og_image_width, og_image_height, kind_metadata, byline, subject_resource_id, revision, quality_score,
 		scraped_date, updated_at
 	`;
@@ -225,9 +225,14 @@ async function writeCanonicalResource(
 	const preview = previewForWrite(resource);
 	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
 	const keepsImage = resource.kind === 'paper' || resource.kind === 'document';
+	const body = numberBlocks(resource.tree, previousBody);
+	const tree = JSON.stringify(body.tree);
+	const excerpt = RESOURCE_KINDS[resource.kind].titled
+		? (resource.kind === 'paper' && clipExcerpt(resource.summary)) || excerptOf(body.tree)
+		: null;
 	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal }) => ({ role, name: literal }));
 	const values = sql`
-		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${resource.url},
+		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${excerpt}, ${resource.url},
 		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
 		${
 			existing
@@ -240,8 +245,6 @@ async function writeCanonicalResource(
 		${revision},
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
 	`;
-	const body = numberBlocks(resource.tree, previousBody);
-	const tree = JSON.stringify(body.tree);
 	const bibliography: StoredReferenceEntry[] | null = resource.references?.length
 		? resource.references.map((reference, index) => ({ ordinal: index + 1, ...reference }))
 		: null;
@@ -389,14 +392,6 @@ async function writeCanonicalResource(
 	return { stored: written, derivations };
 }
 
-/** What an original needs derived besides translations: every titled Resource is summarized in each reader language, whatever its source said about itself. */
-function originalDerivations(kind: ResourceKind): Derivation[] {
-	return [
-		...(RESOURCE_KINDS[kind].titled ? SUMMARY_LANGS.map((lang) => ({ kind: 'summary' as const, lang })) : []),
-		{ kind: 'entities' as const, lang: '' as const },
-	];
-}
-
 /** A stored article's title and body, with the revision they are, for cleaning it where it is. */
 export async function loadStoredBody(db: NodePgDatabase, resourceId: string) {
 	const { rows } = await db.execute<{ kind: ResourceKind; title: string | null; revision: number; tree: Root }>(sql`
@@ -424,7 +419,9 @@ export async function replaceStoredBody(
 	const blocksBefore = tree.children.length + removed.length;
 	const { rows } = await db.execute<{ id: string }>(sql`
 		WITH updated_resource AS (
-			UPDATE resources SET updated_at = NOW()
+			UPDATE resources SET
+				excerpt = CASE WHEN kind = 'paper' AND NULLIF(BTRIM(description), '') IS NOT NULL THEN excerpt ELSE ${excerptOf(tree)} END,
+				updated_at = NOW()
 			WHERE id = ${resourceId}::uuid AND revision = ${revision}
 			RETURNING id
 		), updated_content AS (

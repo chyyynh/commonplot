@@ -340,7 +340,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				instanceId,
 			),
 		}));
-		const summary = () => Promise.all(derivations.flatMap(({ derivation, done }) => (derivation.kind === 'summary' ? [done] : [])));
 		const subjectUrl = hosted.subjectUrl;
 		const followUps: Array<{ name: string; when: boolean; run: () => Promise<unknown> }> = [
 			{
@@ -353,26 +352,21 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					}),
 			},
 			{
-				// Search documents lead with the summaries. Attaching a subject rewrote its carrier's search document, and a
-				// replaced upload file's goes, so those sync too.
+				// Attaching a subject rewrote its carrier's search document, and a replaced upload file's goes, so those sync too.
 				name: 'search-sync',
 				when: true,
-				run: async () => {
-					await summary();
-					await step.do('enqueue-resolved-ai-search-sync-v3', STORAGE_STEP, async () => {
+				run: () =>
+					step.do('enqueue-resolved-ai-search-sync-v3', STORAGE_STEP, async () => {
 						await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch([resourceId, ...carriers].map((id) => ({ body: { resourceId: id } })));
-					});
-				},
+					}),
 			},
-			// Content translates here where it does automatically, or to renew one a reader has; readers request the rest.
-			// Waits for the cards so each translation reads its language's title and summary for names to keep.
+			// Content (with its title) translates here where it does automatically, or to renew one a reader has.
 			{
 				name: 'translations',
 				when: !written || persistence.pendingTranslations.length > 0,
-				run: async () => {
-					await summary();
+				run: () => {
 					const automaticLangs = AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(hosted, lang));
-					await step.do('start-resource-translations-v1', STORAGE_STEP, () =>
+					return step.do('start-resource-translations-v1', STORAGE_STEP, () =>
 						withCoreDb(this.env, (db) => admitPendingTranslations(db, resourceId, automaticLangs)),
 					);
 				},

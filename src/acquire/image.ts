@@ -2,7 +2,7 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { BlockContent, PhrasingContent, Root } from 'mdast';
 import { z } from 'zod';
-import { LANGUAGES, type SummaryLang } from '../contracts/languages';
+import { type ContentTranslationLang, LANGUAGES } from '../contracts/languages';
 import { blobKey } from '../contracts/storage-keys';
 import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../lib/ai-model';
 import type { AcquiredResource, StoredImage } from './types';
@@ -80,7 +80,7 @@ export async function stageStoredImage(
 	image: StoredImage,
 	processingId: string,
 ): Promise<AcquiredResource> {
-	const lang = (image.lang && image.lang in LANGUAGES ? image.lang : 'en') as SummaryLang;
+	const lang = (image.lang && image.lang in LANGUAGES ? image.lang : 'en') as ContentTranslationLang;
 	const reading = await step.do('read-image-v1', AI_STEP, async () => {
 		const picture = await readableImage(env, image.contentHash);
 		const { output } = await generateObject(
