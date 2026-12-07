@@ -94,8 +94,6 @@ export const coreWorker = defineWorker(() => ({
 	exports: {
 		/** Code reaches these Durable Objects and Workflows through `exports` from `cloudflare:workers`. */
 		PdfRender: exports.durableObject({ storage: 'sqlite', container: pdfRender }),
-		/** The Zotero parser's, replaced by `PdfRender`; remove once a deploy reports it safe to remove. */
-		ZoteroSdt: exports.durableObject({ state: 'deleted' }),
 		YouTubeCaptionFetcher: exports.durableObject({ storage: 'sqlite' }),
 		PageFetcher: exports.durableObject({ storage: 'sqlite' }),
 		ResourceProcessingV2Workflow: exports.workflow({
