@@ -61,8 +61,9 @@ type FetchOptions = RequestInit & {
 };
 
 /**
- * A provider request that resolves to an ok response. A `missing` status (the provider has no such record) resolves to
- * null; any other failure throws, permanent only for a `permanent` status, and names a `Retry-After` the provider sent.
+ * A provider request that resolves to an ok response. A `missing` status is the provider's answer that there is nothing
+ * to read (no such record, nothing changed, nothing new) and resolves to null, whatever its class: 404, 304 and 204 all
+ * say it. Any other failure throws, permanent only for a `permanent` status, and names a `Retry-After` the provider sent.
  */
 export async function fetchOk(url: string | URL, options: FetchOptions & { missing: readonly number[] }): Promise<Response | null>;
 export async function fetchOk(url: string | URL, options: FetchOptions): Promise<Response>;
@@ -71,11 +72,11 @@ export async function fetchOk(
 	{ label, timeoutMs, permanent = [], missing = [], errorBody = false, ...init }: FetchOptions,
 ) {
 	const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-	if (response.ok) return response;
 	if (missing.includes(response.status)) {
 		await response.body?.cancel();
 		return null;
 	}
+	if (response.ok) return response;
 	const retryAfter = response.headers.get('retry-after')?.slice(0, 100);
 	const detail = errorBody ? (await readBoundedResponseText(response, 4_096, label).catch(() => '')).slice(0, 300) : '';
 	if (!errorBody) await response.body?.cancel();
