@@ -1,6 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { z } from 'zod';
-import { keyImageOwner, resourceImageOwner } from './contracts/image-mapping';
+import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { IMPORT_WORKFLOW_PREFIX, ResourceImportDispatchSchema } from './contracts/processing-target';
 import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
@@ -132,17 +132,15 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	}
 
 	/**
-	 * Removes a Resource and what is kept for it alone: its rows, the images it owns and the figures cut for its arXiv
-	 * id, and, once the queue is read, its vectors. Its stored PDF goes when the storage reconciler finds nothing reads
+	 * Removes a Resource and what is kept for it alone: its rows, the images it owns and, once the queue is read, its
+	 * vectors. Its stored PDF goes when the storage reconciler finds nothing reads
 	 * it. Called again for one already gone, it finishes what an earlier call left. Nothing remembers the removal, so a
 	 * monitor or a reader may bring the same page in again.
 	 */
 	async removeResource(resourceId: string) {
 		const id = z.uuid().parse(resourceId);
-		const { deleted, arxivIds, carriers } = await withCoreDb(this.env, (db) => deleteResource(db, id));
-		const owners = [resourceImageOwner(id), ...arxivIds.map((arxivId) => keyImageOwner('arxiv', arxivId))];
-		let images = 0;
-		for (const owner of owners) images += await deleteOwnedImages(this.env.IMAGES, owner.creator);
+		const { deleted, carriers } = await withCoreDb(this.env, (db) => deleteResource(db, id));
+		const images = await deleteOwnedImages(this.env.IMAGES, resourceImageOwner(id).creator);
 		// The Resource's vectors are deleted, and its carriers' written again without it as their subject.
 		await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch([id, ...carriers].map((each) => ({ body: { resourceId: each } })));
 		console.info({ tag: 'CORE', msg: 'Resource removed', resource_id: id, deleted, images, carriers: carriers.length });

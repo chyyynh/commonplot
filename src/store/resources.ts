@@ -640,12 +640,7 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 		SELECT resource.url, resource.pdf_hash AS "pdfHash", resource.kind, resource.file_type AS "fileType",
 			(SELECT stored.content_hash FROM stored_objects stored WHERE stored.id = resource.stored_object_id AND stored.status = 'ready')
 				AS "imageHash",
-			-- An upload from before Resources recorded their adder is still its file's owner's.
-			COALESCE(
-				(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id),
-				(SELECT owner.locale FROM stored_objects stored JOIN "user" owner ON owner.id = stored.user_id
-				 WHERE stored.id = resource.stored_object_id)
-			) AS "addedLang",
+			(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id) AS "addedLang",
 			COALESCE((
 				SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
 					ORDER BY scheme, preferred DESC, value)
@@ -808,22 +803,16 @@ async function writeResourceKeys(
 
 /**
  * Deletes the Resource, whose rows in every table that names it go with it, and says what it leaves outside the
- * database: the arXiv ids that own figures cut for it, and the carriers that discussed it, whose vectors name it.
+ * database: the carriers that discussed it, whose vectors name it.
  */
-export async function deleteResource(
-	db: NodePgDatabase,
-	resourceId: string,
-): Promise<{ deleted: boolean; arxivIds: string[]; carriers: string[] }> {
+export async function deleteResource(db: NodePgDatabase, resourceId: string): Promise<{ deleted: boolean; carriers: string[] }> {
 	return db.transaction(async (tx) => {
-		const { rows: keys } = await tx.execute<{ value: string }>(
-			sql`SELECT value FROM resource_keys WHERE resource_id = ${resourceId}::uuid AND scheme = 'arxiv'`,
-		);
 		const { rows: carriers } = await tx.execute<{ id: string }>(
 			sql`SELECT id::text FROM resources WHERE subject_resource_id = ${resourceId}::uuid`,
 		);
 		const { rows: deleted } = await tx.execute<{ id: string }>(
 			sql`DELETE FROM resources WHERE id = ${resourceId}::uuid RETURNING id::text`,
 		);
-		return { deleted: deleted.length > 0, arxivIds: keys.map((key) => key.value), carriers: carriers.map((carrier) => carrier.id) };
+		return { deleted: deleted.length > 0, carriers: carriers.map((carrier) => carrier.id) };
 	});
 }
