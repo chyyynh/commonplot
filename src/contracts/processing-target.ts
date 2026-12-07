@@ -41,12 +41,9 @@ export const ResourceProcessingTargetSchema = z.discriminatedUnion('kind', [
 
 export type ResourceProcessingTarget = z.infer<typeof ResourceProcessingTargetSchema>;
 
-/** Web's handle for one import; its UUID is the import's request id. */
-export const IMPORT_WORKFLOW_PREFIX = 'app-ingest-v1-';
-const ImportWorkflowIdSchema = z.string().pipe(z.templateLiteral([IMPORT_WORKFLOW_PREFIX, z.uuidv4()]));
-
 export const ResourceImportDispatchSchema = z.strictObject({
-	workflowId: ImportWorkflowIdSchema,
+	/** The import's request UUID, which Web also uses to track its progress. */
+	requestId: z.uuid(),
 	/** Who asked, whom a new Resource credits; where it is filed is Web's own record. */
 	userId: z.string().min(1).max(128),
 	payload: z.discriminatedUnion('kind', [ResourceDraftTargetSchema.pick({ kind: true, url: true }), StoredBlobTargetSchema]),

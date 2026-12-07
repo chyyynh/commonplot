@@ -110,11 +110,13 @@ async function readPaperPage(env: CoreEnv, step: WorkflowStep, url: string, proc
 	}
 }
 
+type AcquiredPayload = Readonly<{ resource: AcquiredResource; unidentified: boolean }>;
+
 async function stageUrlAcquisition(
 	env: CoreEnv,
 	step: WorkflowStep,
 	input: { processingId: string; url: string; identifiers?: ResourceIdentifier[]; storedPdfHash?: string },
-): Promise<AcquiredResource> {
+): Promise<AcquiredPayload> {
 	let current = input.url;
 	let identifiers = input.identifiers ?? [];
 	let storedPdfHash = input.storedPdfHash;
@@ -144,29 +146,52 @@ async function stageUrlAcquisition(
 			storedPdfHash = undefined;
 			continue;
 		}
-		const resource = result.outcome === 'resource' ? result.resource : await stageDocument(env, step, result.document, input.processingId);
-		return extraKeys.length ? { ...resource, extraKeys: [...(resource.extraKeys ?? []), ...extraKeys] } : resource;
+		let resource: AcquiredResource;
+		let unidentified = false;
+		if (result.outcome === 'resource') {
+			resource = result.resource;
+		} else {
+			const { printed, ...read } = result.document;
+			// A plain HTML page without printed paper metadata can only resolve to `blog` or `page`, so let the
+			// workflow's unified Jev pass judge its kind alongside language, boilerplate and quality in one call.
+			if (!printed && read.fileType !== PDF_MIME) {
+				resource = { ...read, kind: 'blog' };
+				unidentified = true;
+			} else {
+				resource = await stageDocument(env, step, result.document, input.processingId);
+			}
+		}
+		return {
+			resource: extraKeys.length ? { ...resource, extraKeys: [...(resource.extraKeys ?? []), ...extraKeys] } : resource,
+			unidentified,
+		};
 	}
 	throw new NonRetryableError(`Resource ${input.url} redirects more than ${MAX_REDIRECTS} times`);
 }
 
-/** The acquired Resource, normalized; its language is identified apart, so its images can be hosted meanwhile. */
+/** The acquired Resource, normalized, and whether its `blog`/`page` kind is deferred to the unified Jev judge step. */
 export async function stageResourceAcquisition(env: CoreEnv, step: WorkflowStep, input: AcquisitionInput, processingId: string) {
-	const resource =
+	const acquired: AcquiredPayload =
 		input.kind === 'url'
 			? await stageUrlAcquisition(env, step, { ...input, processingId })
 			: input.kind === 'storedImage'
-				? await stageStoredImage(env, step, input.image, processingId)
-				: await stageDocument(
-						env,
-						step,
-						await stagePdfDocument(env, step, {
-							url: null,
-							fileName: input.pdf.fileName,
-							inputContentHash: input.pdf.contentHash,
-							sourceLabel: `Stored PDF ${input.objectId}`,
-						}),
-						processingId,
-					);
-	return normalizeAcquiredResource(resource, input.kind === 'url' ? input.sourceHints : undefined);
+				? { resource: await stageStoredImage(env, step, input.image, processingId), unidentified: false }
+				: {
+						resource: await stageDocument(
+							env,
+							step,
+							await stagePdfDocument(env, step, {
+								url: null,
+								fileName: input.pdf.fileName,
+								inputContentHash: input.pdf.contentHash,
+								sourceLabel: `Stored PDF ${input.objectId}`,
+							}),
+							processingId,
+						),
+						unidentified: false,
+					};
+	return {
+		resource: normalizeAcquiredResource(acquired.resource, input.kind === 'url' ? input.sourceHints : undefined),
+		unidentified: acquired.unidentified,
+	};
 }

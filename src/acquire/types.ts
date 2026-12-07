@@ -9,12 +9,6 @@ export type YouTubeTranscriptLine = Readonly<{ speakerTurn: boolean; startTime: 
 
 export type YouTubeChapter = { title: string; startTime: number; endTime?: number };
 
-export type YouTubeTranscript = Readonly<{
-	/** Null when YouTube's bot check withheld the captions: whether the video has any is unknown, so a later run may fetch them. */
-	lines: YouTubeTranscriptLine[] | null;
-	chapters: YouTubeChapter[];
-}>;
-
 /** Where a paper's full text came from. */
 export type PaperContentSource = 'pdf' | 'arxiv_pdf' | 'openalex_pdf' | 'page';
 
@@ -49,8 +43,6 @@ export type AcquiredResource = {
 	subjectUrl?: string | null;
 	/** Non-preferred alias keys carried across redirects (e.g. a Hacker News thread pointing at a linked article). */
 	extraKeys?: readonly ExtraResourceKey[];
-	/** Only YouTube videos carry a transcript. */
-	youtube?: YouTubeTranscript;
 };
 
 /** An alias key attached to a Resource without claiming its primary platform identity. */

@@ -4,7 +4,7 @@
  */
 
 /** Jev reads at most 32k tokens, and Chinese is about one token a character; past this, the opening is enough to judge. */
-const QUALITY_TEXT_CHARS = 28_000;
+export const QUALITY_TEXT_CHARS = 28_000;
 
 /**
  * A monitor's entry scoring below this is not kept. On the labeled set no entry a reader would save scored below 0.31,

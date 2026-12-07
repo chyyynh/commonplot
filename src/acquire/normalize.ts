@@ -72,9 +72,6 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	) {
 		throw new NonRetryableError('Resource identifiers do not match its identity');
 	}
-	if (resourcePlatform === 'youtube' ? !resource.youtube : resource.youtube !== undefined) {
-		throw new NonRetryableError('YouTube data requires a YouTube video Resource');
-	}
 	const url = resource.url ?? null;
 	const resolvedUrl = resolveResourceUrl(url);
 	if (url !== null && !resolvedUrl) throw new NonRetryableError('Resource URL must be HTTP(S) without credentials');

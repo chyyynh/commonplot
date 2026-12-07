@@ -6,6 +6,23 @@ import { z } from 'zod';
  */
 
 export const RESOURCE_CREATOR_ROLES = ['author', 'submitter', 'channel'] as const;
+export type ResourceCreatorRole = (typeof RESOURCE_CREATOR_ROLES)[number];
+/** A stored display entry in `resources.byline`; canonical account links live in `resource_entities`. */
+export type ResourceBylineEntry = Readonly<{ role: ResourceCreatorRole; name: string }>;
+export const RESOURCE_LINK_KINDS = ['links_to', 'cites'] as const;
+export type ResourceLinkKind = (typeof RESOURCE_LINK_KINDS)[number];
+/** One printed bibliography entry stored in `resource_content.bibliography`. */
+export type StoredReferenceEntry = Readonly<{
+	ordinal: number;
+	label: string | null;
+	text: string;
+	title: string | null;
+	year: number | null;
+	authors: string | null;
+	venue: string | null;
+	doi: string | null;
+	arxivId: string | null;
+}>;
 /** An http(s) URL without credentials. */
 export function httpUrlSchema(options: { normalize?: boolean } = {}) {
 	return z.url({ ...options, protocol: /^https?$/ }).refine((value) => {
@@ -58,7 +75,10 @@ export const RESOURCE_KINDS = {
 		sitePreview: false,
 	},
 	video: {
-		metadata: z.strictObject({ durationSeconds: z.int().positive().optional() }),
+		metadata: z.strictObject({
+			durationSeconds: z.int().positive().optional(),
+			hasTranscript: z.boolean().optional(),
+		}),
 		medium: 'video',
 		titled: true,
 		sitePreview: false,

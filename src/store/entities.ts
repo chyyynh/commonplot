@@ -50,6 +50,12 @@ const MATCH_LEASE = sql`interval '10 minutes'`;
 /** A failed match waits this long, so an entity that keeps failing is not matched at every sweep. */
 const MATCH_RETRY = sql`interval '1 day'`;
 
+/** First 120 chars of plain text from an untitled Resource's body, used as its example when `r.title` is null. */
+const UNTITLED_EXCERPT_SQL = sql`(
+	SELECT NULLIF(BTRIM(left(array_to_string(ARRAY(SELECT jsonb_path_query(body.tree, 'strict $.**.value') #>> '{}'), ' '), 120)), '')
+	FROM resource_content body WHERE body.resource_id = r.id
+)`;
+
 /** Takes the most named entities due to be matched, leased so overlapping sweeps take each once. */
 export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number): Promise<UnmatchedEntity[]> {
 	const { rows } = await db.execute<UnmatchedEntity>(sql`
@@ -57,26 +63,24 @@ export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number):
 			UPDATE entities SET match_due_at = NOW() + ${MATCH_LEASE}
 			WHERE id IN (
 				SELECT id FROM entities e WHERE match_due_at <= NOW()
-				ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = e.id) DESC, created_at
+				ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = e.id AND used.mentioned) DESC, created_at
 				LIMIT ${limit} FOR UPDATE SKIP LOCKED
 			)
 			RETURNING id, name, type
 		)
 		SELECT claimed.id::text, claimed.name, claimed.type, account.source AS scheme, account.external_id AS value, account.profile ->> 'handle' AS handle,
 		       ARRAY(SELECT known.written FROM entity_aliases known WHERE known.entity_id = claimed.id ORDER BY known.written LIMIT 5) AS names,
-		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = claimed.id) AS uses,
+		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = claimed.id AND used.mentioned) AS uses,
 		       CASE WHEN account.source IS NULL THEN ARRAY(
 		         SELECT r.title FROM resource_entities used JOIN resources r ON r.id = used.resource_id
-		         WHERE used.entity_id = claimed.id AND r.title IS NOT NULL
+		         WHERE used.entity_id = claimed.id AND used.mentioned AND r.title IS NOT NULL
 		         ORDER BY used.subject DESC LIMIT 3
 		       ) ELSE array_remove(ARRAY(
-		         -- An untitled Resource, such as a post, shows its summary instead.
-		         SELECT COALESCE(r.title, (SELECT left(card.summary, 120) FROM resource_derivations card
-		         WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'
-		         ORDER BY card.lang = 'en' DESC LIMIT 1))
-		         FROM resource_creators creator
-		         JOIN resources r ON r.id = creator.resource_id
-		         WHERE creator.account_scheme = account.source AND creator.account_value = account.external_id
+		         -- An untitled Resource, such as a post, shows the opening of its text instead.
+		         SELECT COALESCE(r.title, ${UNTITLED_EXCERPT_SQL})
+		         FROM resource_entities used
+		         JOIN resources r ON r.id = used.resource_id
+		         WHERE used.entity_id = claimed.id AND used.authored
 		         ORDER BY r.published_date DESC NULLS LAST LIMIT 3
 		       ), NULL) END AS titles
 		FROM claimed
@@ -93,7 +97,7 @@ export async function listFullNames(db: NodePgDatabase, id: string, name: string
 	const { rows } = await db.execute<{ id: string; name: string; uses: number }>(sql`
 		SELECT * FROM (
 			SELECT person.id::text, person.name,
-			       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = person.id) AS uses
+			       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = person.id AND used.mentioned) AS uses
 			FROM entities person
 			WHERE person.type = 'person' AND person.id <> ${id}::uuid AND person.name ~ ' '
 				AND (lower(split_part(person.name, ' ', 1)) = lower(${name}) OR lower(regexp_replace(person.name, '^.* ', '')) = lower(${name}))
@@ -133,7 +137,7 @@ export async function removeOrphanEntities(db: NodePgDatabase) {
 		DELETE FROM entities WHERE id IN (
 			SELECT e.id FROM entities e
 			WHERE e.created_at < NOW() - interval '1 day'
-				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id AND used.subject)
+				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id AND (used.subject OR used.authored))
 				AND NOT EXISTS (SELECT 1 FROM entity_identities account WHERE account.entity_id = e.id)
 			LIMIT ${ORPHAN_BATCH} FOR UPDATE SKIP LOCKED
 		)
@@ -152,19 +156,29 @@ export async function mergeEntities(db: NodePgDatabase, loserId: string, winnerI
 	return db.transaction(async (tx) => {
 		const { rows } = await tx.execute(sql`SELECT id FROM entities WHERE id IN (${loser}, ${winner}) ORDER BY id FOR UPDATE`);
 		if (rows.length < 2) return false;
+		// Move every child reference in one CTE before deleting `loser` in its own statement so `ON DELETE CASCADE` sees
+		// only the remaining unmoved duplicates on `loser`.
 		await tx.execute(sql`
-			INSERT INTO resource_entities AS link (resource_id, entity_id, subject)
-			SELECT resource_id, ${winner}, subject FROM resource_entities WHERE entity_id = ${loser}
-			ON CONFLICT (resource_id, entity_id) DO UPDATE SET subject = link.subject OR EXCLUDED.subject
+			WITH moved_links AS (
+				INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned, authored, author_position)
+				SELECT resource_id, ${winner}, subject, mentioned, authored, author_position FROM resource_entities WHERE entity_id = ${loser}
+				ON CONFLICT (resource_id, entity_id) DO UPDATE SET
+					subject = link.subject OR EXCLUDED.subject,
+					mentioned = link.mentioned OR EXCLUDED.mentioned,
+					authored = link.authored OR EXCLUDED.authored,
+					author_position = COALESCE(link.author_position, EXCLUDED.author_position)
+			), moved_identities AS (
+				UPDATE entity_identities SET entity_id = ${winner} WHERE entity_id = ${loser}
+			), moved_aliases AS (
+				INSERT INTO entity_aliases (normalized, entity_id, written)
+				SELECT normalized, ${winner}, written FROM entity_aliases WHERE entity_id = ${loser}
+				ON CONFLICT (normalized, entity_id) DO NOTHING
+			), moved_redirects AS (
+				UPDATE entity_redirects SET entity_id = ${winner} WHERE entity_id = ${loser}
+			)
+			INSERT INTO entity_redirects (short_id, entity_id)
+			SELECT short_id, ${winner} FROM entities WHERE id = ${loser}
 		`);
-		await tx.execute(sql`UPDATE entity_identities SET entity_id = ${winner} WHERE entity_id = ${loser}`);
-		await tx.execute(sql`
-			INSERT INTO entity_aliases (normalized, entity_id, written)
-			SELECT normalized, ${winner}, written FROM entity_aliases WHERE entity_id = ${loser}
-			ON CONFLICT (normalized, entity_id) DO NOTHING
-		`);
-		await tx.execute(sql`UPDATE entity_redirects SET entity_id = ${winner} WHERE entity_id = ${loser}`);
-		await tx.execute(sql`INSERT INTO entity_redirects (short_id, entity_id) SELECT short_id, ${winner} FROM entities WHERE id = ${loser}`);
 		await tx.execute(sql`DELETE FROM entities WHERE id = ${loser}`);
 		return true;
 	});
@@ -204,7 +218,7 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 				(SELECT settled.id FROM entities settled WHERE settled.id = incoming.id),
 				(SELECT alike.id FROM entity_aliases written JOIN entities alike ON alike.id = written.entity_id
 				 WHERE written.normalized = incoming.normalized AND alike.type = incoming.type AND NOT (incoming.rejected ? alike.id::text)
-				 ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = alike.id) DESC, alike.created_at
+				 ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = alike.id AND used.mentioned) DESC, alike.created_at
 				 LIMIT 1),
 				incoming.fresh
 			) AS entity_id
@@ -213,10 +227,13 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 			INSERT INTO entities (id, name, type)
 			SELECT entity_id, name, type FROM resolved WHERE entity_id = fresh
 		), linked AS (
-			INSERT INTO resource_entities (resource_id, entity_id, subject)
-			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, subject
+			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned)
+			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, subject, true
 			FROM resolved
 			ORDER BY entity_id, subject DESC
+			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
+				subject = EXCLUDED.subject,
+				mentioned = true
 		)
 		INSERT INTO entity_aliases (normalized, entity_id, written)
 		SELECT DISTINCT ON (written.key, resolved.entity_id) written.key, resolved.entity_id, written.name
@@ -279,14 +296,12 @@ export async function listEntityCandidates(
 		)
 		SELECT DISTINCT ON (found.query, e.id) found.query, e.id::text, e.name, e.type, found.score,
 		       (SELECT account.source FROM entity_identities account WHERE account.entity_id = e.id ORDER BY account.source LIMIT 1) AS account,
-		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = e.id) AS uses,
-		       -- An untitled Resource, such as a post, shows its summary instead.
-		       (SELECT left(COALESCE(r.title, (SELECT card.summary FROM resource_derivations card
-		         WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'
-		         ORDER BY card.lang = 'en' DESC LIMIT 1)), 120)
+		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = e.id AND used.mentioned) AS uses,
+		       -- An untitled Resource, such as a post, shows the opening of its text instead.
+		       (SELECT left(COALESCE(r.title, ${UNTITLED_EXCERPT_SQL}), 120)
 		        FROM resources r
 		        -- One link is picked before its Resource is read: ordering by the Resources read every one an entity has.
-		        WHERE r.id = (SELECT top.resource_id FROM resource_entities top WHERE top.entity_id = e.id ORDER BY top.subject DESC LIMIT 1)) AS example
+		        WHERE r.id = (SELECT top.resource_id FROM resource_entities top WHERE top.entity_id = e.id ORDER BY top.subject DESC, top.mentioned DESC LIMIT 1)) AS example
 		FROM found JOIN entities e ON e.id = found.entity_id
 		ORDER BY found.query, e.id, found.score DESC
 	`);

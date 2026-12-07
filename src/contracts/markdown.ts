@@ -33,11 +33,13 @@ import { type Handler as ToHastHandler, type Options as ToHastOptions, toHast } 
 import { toMarkdown } from 'mdast-util-to-markdown';
 import { cjkFriendlyToMarkdown } from 'mdast-util-to-markdown-cjk-friendly';
 import { cjkFriendlyGfmStrikethroughToMarkdown } from 'mdast-util-to-markdown-cjk-friendly-gfm-strikethrough';
+import { toString } from 'mdast-util-to-string';
 import { cjkFriendlyExtension } from 'micromark-extension-cjk-friendly';
 import { gfmStrikethroughCjkFriendly } from 'micromark-extension-cjk-friendly-gfm-strikethrough';
 import { gfm } from 'micromark-extension-gfm';
 import { math } from 'micromark-extension-math';
 import { visit } from 'unist-util-visit';
+import { storedBlockId } from './block-ids';
 import { isHostedImageUrl } from './image-mapping';
 
 /*
@@ -651,6 +653,61 @@ export function resourceBody(tree: Root): Root {
 /** Plain text as a body: one paragraph per blank-line-separated block, its single line breaks kept as written. */
 export function plainTextTree(text: string): Root {
 	return paragraphsTree(text.split(/\n\s*\n/).map((block) => block.trim()));
+}
+
+/**
+ * A transcript as a body holds it: a paragraph per line and a heading per chapter, each also saying when it starts
+ * (`start`, in seconds), and a line whether a new speaker begins it (`turn`). Like a block's ID, neither is part of
+ * its text.
+ */
+type Timed = { start: number; turn?: true };
+
+/** One of a transcript's blocks, in the body's order, with its block's ID. */
+export type TranscriptBlock = Readonly<{ block: string | null; startTime: number; text: string }> &
+	(Readonly<{ kind: 'chapter' }> | Readonly<{ kind: 'line'; speakerTurn: boolean }>);
+
+/**
+ * A transcript as a body: one paragraph per line, so a highlight, a reference or a translation names one line, and each
+ * chapter's title as a heading before the first line at or after its start (a chapter no line reaches closes the body).
+ */
+export function transcriptTree(
+	lines: readonly Readonly<{ text: string; startTime: number; speakerTurn: boolean }>[],
+	chapters: readonly Readonly<{ title: string; startTime: number }>[],
+): Root {
+	const blocks: ((Paragraph | Heading) & Timed)[] = [];
+	const titled = chapters.filter(({ title }) => title);
+	let next = 0;
+	const headingsUpTo = (time: number) => {
+		for (; next < titled.length && titled[next]!.startTime <= time; next++) {
+			const { title, startTime } = titled[next]!;
+			blocks.push({ type: 'heading', depth: 2, start: startTime, children: [{ type: 'text', value: title }] });
+		}
+	};
+	for (const { text, startTime, speakerTurn } of lines) {
+		if (!text) continue;
+		headingsUpTo(startTime);
+		blocks.push({
+			type: 'paragraph',
+			start: startTime,
+			...(speakerTurn ? { turn: true as const } : {}),
+			children: [{ type: 'text', value: text }],
+		});
+	}
+	headingsUpTo(Infinity);
+	return { type: 'root', children: blocks };
+}
+
+/** A body's transcript, in order; none for a body that is no transcript. */
+export function transcriptOf(tree: Root): TranscriptBlock[] {
+	return tree.children.flatMap((node): TranscriptBlock[] => {
+		const { start, turn } = node as Partial<Timed>;
+		if ((node.type !== 'paragraph' && node.type !== 'heading') || typeof start !== 'number') return [];
+		const id = storedBlockId(node);
+		const block = id === undefined ? null : String(id);
+		return node.type === 'heading'
+			? [{ kind: 'chapter', block, startTime: start, text: toString(node) }]
+			: [{ kind: 'line', block, startTime: start, speakerTurn: turn === true, text: toString(node) }];
+	});
 }
 
 /** One paragraph per text, never split, so a list of lines keeps one block per line. */

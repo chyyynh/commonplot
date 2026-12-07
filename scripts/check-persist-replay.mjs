@@ -112,7 +112,7 @@ check(
 check('resync: replay answers the same', same(resynced, resyncedAgain), { resynced: view(resynced), resyncedAgain: view(resyncedAgain) });
 
 // 3b. A resync that finds the same text keeps the revision and leaves settled derivations alone.
-await db.execute(sql`UPDATE resource_derivations SET status = 'done', run_id = NULL WHERE resource_id = ${first.id}::uuid`);
+await db.execute(sql`UPDATE resource_derivations SET status = 'done', retry_at = NULL WHERE resource_id = ${first.id}::uuid`);
 const [leadMinor] = await recordRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: first.id } }]);
 const minorFence = await claimAcquisitionFence(db, first.id);
 const minorTarget = { kind: 'existing', resourceId: first.id, fence: minorFence };

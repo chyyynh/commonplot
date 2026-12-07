@@ -1,10 +1,10 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
-import { paragraphsTree, plainTextTree } from '../contracts/markdown';
+import { plainTextTree, transcriptTree } from '../contracts/markdown';
 import { errorMessage, fetchJson } from '../lib/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
-import type { PlatformResource, YouTubeChapter, YouTubeTranscript } from './types';
+import type { PlatformResource, YouTubeChapter } from './types';
 import { buildTranscriptLines, fetchYouTubeCaptions } from './youtube-captions';
 
 const YOUTUBE_API_TIMEOUT_MS = 15_000;
@@ -201,8 +201,7 @@ export async function stageYouTubeAcquisition(env: CoreEnv, step: WorkflowStep, 
 	const lines = captions && buildTranscriptLines(captions.cues);
 	return {
 		...video,
-		// One paragraph per line, so the translation alignment path `[i]` pairs line `i` with its translation.
-		tree: lines?.length ? paragraphsTree(lines.map((line) => line.text)) : plainTextTree(video.summary),
-		youtube: { lines, chapters },
-	} satisfies PlatformResource & { youtube: YouTubeTranscript };
+		kindMetadata: { ...video.kindMetadata, hasTranscript: Boolean(lines?.length) },
+		tree: lines?.length ? transcriptTree(lines, chapters) : plainTextTree(video.summary),
+	} satisfies PlatformResource;
 }

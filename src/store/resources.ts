@@ -10,13 +10,21 @@ import { numberBlocks } from '../contracts/block-ids';
 import { type HostedPreview, normalizedResourceImageUrl, PAPER_PAGE_SIZE } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang, SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
+import { canonicalPaperUrl, paperIdentifiersFromIdentity } from '../contracts/paper-identity';
 import { ResourceIdentifiersSchema } from '../contracts/resource';
-import { type EntityIdentityProfile, type ResourceKind, type ResourcePlatform, RESOURCE_KINDS } from '../contracts/resource-kinds';
+import {
+	type EntityIdentityProfile,
+	type ResourceBylineEntry,
+	type ResourceKind,
+	type ResourcePlatform,
+	RESOURCE_KINDS,
+	type StoredReferenceEntry,
+} from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
-import { kindWhere, lockKeys, READABLE_ORIGINAL_SQL } from './db';
-import { type Derivation, heldDerivations, syncDerivations } from './derivations';
+import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
+import { type Derivation, pendingDerivations, syncDerivations } from './derivations';
 import { normalizeEntityName } from './entities';
 import { fulfillRequests } from './requests';
 
@@ -53,16 +61,16 @@ type StoredResource = Readonly<{
 	url: string | null;
 }>;
 
+/** Locked root row with its stored body metadata, loaded in one query to avoid a second `resource_content` read. */
+type LockedRoot = StoredResource &
+	Readonly<{
+		previousTree: Root | null;
+		previousNextBlockId: number | null;
+		hasTranscript: boolean;
+	}>;
+
 /** A write replaced the original, a degraded reacquisition kept the stored one, or a newer attempt had already committed. */
 type PersistOutcome = 'written' | 'kept' | 'superseded';
-
-/** Resource IDs matching a JSON object `{ normalizedUrl, identifiers }` by URL or identifier key. */
-const MATCHING_KEY_IDS_SQL = (entry: SQL) => sql`
-	SELECT resource_id AS id FROM resource_keys WHERE scheme = 'url' AND value = ${entry}->>'normalizedUrl'
-	UNION SELECT stored.resource_id AS id
-	FROM jsonb_to_recordset(${entry}->'identifiers') AS incoming(scheme text, value text)
-	JOIN resource_keys stored USING (scheme, value)
-`;
 
 /** Use the same candidates for admission, canonical persistence, and subject attachment. */
 async function findResourceCandidates(
@@ -99,22 +107,30 @@ export async function findResourcesByUrls(db: NodePgDatabase, urls: readonly Res
 }
 
 async function lockResource(db: NodePgDatabase, resourceId: string): Promise<StoredResource> {
-	const resource = await lockResourceIfAny(db, resourceId);
+	const resource = await lockResourceIfAny(db, resourceId, false);
 	if (!resource) throw new Error(`Resource ${resourceId} was not found`);
 	return resource;
 }
 
-async function lockResourceIfAny(db: NodePgDatabase, resourceId: string): Promise<StoredResource | null> {
-	const result = await db.execute<StoredResource>(sql`
+async function lockResourceIfAny(db: NodePgDatabase, resourceId: string, includeBody: true): Promise<LockedRoot | null>;
+async function lockResourceIfAny(db: NodePgDatabase, resourceId: string, includeBody?: false): Promise<StoredResource | null>;
+async function lockResourceIfAny(db: NodePgDatabase, resourceId: string, includeBody = false): Promise<LockedRoot | StoredResource | null> {
+	const result = await db.execute<LockedRoot>(sql`
 		SELECT resource.id::text, resource.kind, resource.url,
 		       resource.original_lang AS "originalLang", resource.file_type AS "fileType", resource.resource_platform AS "resourcePlatform",
 		       resource.subject_resource_id::text AS "subjectResourceId",
-		       ${READABLE_ORIGINAL_SQL} AS "hasOriginal",
-		       COALESCE((SELECT body.characters FROM resource_content body WHERE body.resource_id = resource.id), 0)
-		         AS "originalChars",
+		       COALESCE((${kindWhere(sql`resource.kind`, 'titled', false)} OR BTRIM(resource.title) <> '') AND body.resource_id IS NOT NULL, false)
+		         AS "hasOriginal",
+		       COALESCE(body.characters, 0) AS "originalChars",
 		       resource.committed_seq AS "committedSeq",
 		       resource.revision
+		       ${
+							includeBody
+								? sql`, body.tree AS "previousTree", body.next_block_id AS "previousNextBlockId", COALESCE((resource.kind_metadata ->> 'hasTranscript')::boolean, false) AS "hasTranscript"`
+								: sql``
+						}
 		FROM resources resource
+		LEFT JOIN resource_content body ON body.resource_id = resource.id
 		WHERE resource.id = ${resourceId}::uuid
 		FOR UPDATE OF resource
 	`);
@@ -123,70 +139,6 @@ async function lockResourceIfAny(db: NodePgDatabase, resourceId: string): Promis
 
 /** The lock namespace an account's entity is made under: `<platform>:<id>`. */
 const ACCOUNT_LOCK = 'entity-account:';
-
-/**
- * Writes a Resource's byline. An account seen for the first time becomes an entity of its own, named by its name and
- * handle, and taken for a person until the account matching merges it into the entity it is; it is made under a lock
- * on the account, so writers that meet it at once make one. A known one keeps its entity and takes the newest profile.
- */
-async function writeResourceCreators(db: NodePgDatabase, resourceId: string, creators: NormalizedResource['creators']) {
-	if (!creators.length) return;
-	const rows = creators.map((creator, position) => {
-		const { handle, avatarUrl, profileUrl, verified } = creator;
-		const profile: EntityIdentityProfile = { handle, avatarUrl, profileUrl, verified };
-		return {
-			position,
-			role: creator.role,
-			name: creator.literal,
-			names: [creator.literal, handle ?? '']
-				.map((name) => ({ key: normalizeEntityName(name), name: name.toLowerCase() }))
-				.filter(({ key }) => key),
-			scheme: creator.account?.platform ?? null,
-			value: creator.account?.id ?? null,
-			profile,
-		};
-	});
-	await lockKeys(
-		db,
-		ACCOUNT_LOCK,
-		rows.flatMap(({ scheme, value }) => (scheme && value ? [`${scheme}:${value}`] : [])),
-	);
-	await db.execute(sql`
-		WITH incoming AS (
-			SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS creator(
-				position integer, role text, name text, names jsonb, scheme text, value text, profile jsonb
-			)
-		), account AS MATERIALIZED (
-			SELECT DISTINCT ON (scheme, value) scheme, value, name, names, profile, gen_random_uuid() AS fresh
-			FROM incoming WHERE scheme IS NOT NULL
-			ORDER BY scheme, value, position
-		), created AS (
-			INSERT INTO entities (id, name, type)
-			SELECT account.fresh, account.name, 'person'
-			FROM account
-			WHERE NOT EXISTS (SELECT 1 FROM entity_identities known WHERE known.source = account.scheme AND known.external_id = account.value)
-			RETURNING id
-		), named AS (
-			INSERT INTO entity_aliases (normalized, entity_id, written)
-			SELECT DISTINCT ON (written.key, created.id) written.key, created.id, written.name
-			FROM account JOIN created ON created.id = account.fresh
-			CROSS JOIN jsonb_to_recordset(account.names) AS written(key text, name text)
-			ORDER BY written.key, created.id
-			ON CONFLICT DO NOTHING
-		), stored AS (
-			INSERT INTO entity_identities AS stored (source, external_id, entity_id, profile)
-			SELECT account.scheme, account.value, COALESCE(known.entity_id, created.id), account.profile
-			FROM account
-			LEFT JOIN entity_identities known ON known.source = account.scheme AND known.external_id = account.value
-			LEFT JOIN created ON created.id = account.fresh
-			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
-			RETURNING source AS scheme, external_id AS value
-		)
-		INSERT INTO resource_creators (resource_id, position, role, name, account_scheme, account_value)
-		SELECT ${resourceId}::uuid, incoming.position, incoming.role, incoming.name, stored.scheme, stored.value
-		FROM incoming LEFT JOIN stored ON stored.scheme = incoming.scheme AND stored.value = incoming.value
-	`);
-}
 
 /** The account a monitor's entries are credited to. */
 const CURATOR_USERNAME = 'curator';
@@ -211,7 +163,7 @@ async function writeCanonicalResource(
 	resourceId: string,
 	resource: HostedResource,
 	content: string,
-	existing: boolean,
+	root: LockedRoot | null,
 	rederive: boolean,
 	subjectResourceId: string | null,
 	fence: number | null,
@@ -219,35 +171,46 @@ async function writeCanonicalResource(
 	storedObjectId: string | null,
 	backfillLinks: boolean,
 ): Promise<{ stored: StoredResource; derivations: Derivation[] }> {
+	const existing = root !== null;
+	const derivations = originalDerivations(resource.kind);
+	const translatableLangs = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(resource, lang));
 	const columns = sql`
 		kind, resource_platform, source_name, title, description, url, file_type, pdf_hash, original_lang, published_date,
-		og_image_url, og_image_width, og_image_height, kind_metadata, subject_resource_id, revision, quality_score,
+		og_image_url, og_image_width, og_image_height, kind_metadata, byline, subject_resource_id, revision, quality_score,
 		scraped_date, updated_at
 	`;
 	// A block the stored body already holds keeps its ID; the row is locked, so no other write numbers it meanwhile.
-	let previousBody: { tree: Root; next: number } | null = null;
+	const previousBody =
+		root?.previousTree && root.previousNextBlockId !== null ? { tree: root.previousTree, next: root.previousNextBlockId } : null;
 	if (existing) {
-		const { rows: bodies } = await db.execute<{ tree: Root; next: number; hasTranscript: boolean }>(sql`
-			SELECT tree, next_block_id AS next, transcript <> '[]'::jsonb AS "hasTranscript"
-			FROM resource_content WHERE resource_id = ${resourceId}::uuid
-		`);
-		previousBody = bodies[0] ?? null;
-		if (resource.youtube && bodies[0]?.hasTranscript && !resource.youtube.lines?.length)
+		const hasTranscript = Boolean(resource.kindMetadata && 'hasTranscript' in resource.kindMetadata && resource.kindMetadata.hasTranscript);
+		if (resource.resourcePlatform === 'youtube' && root.hasTranscript && !hasTranscript)
 			throw new NonRetryableError('YouTube reacquisition returned no captions for an existing transcript');
-		// Clear what the write CTE replaces in a statement of its own: the CTE's inserts share one snapshot with any delete
-		// beside them, so they would collide with the rows it removes.
+		const baseKinds = derivations.map(({ kind }) => kind);
+		const baseLangs = derivations.map(({ lang }) => lang);
+		// Clear what the write CTE replaces (plus obsolete derivations) in one statement: the CTE's inserts share one
+		// snapshot with any delete beside them, so they would collide with the rows it removes.
 		await db.execute(sql`
 			WITH cleared_keys AS (
 				DELETE FROM resource_keys WHERE resource_id = ${resourceId}::uuid AND scheme NOT IN ('url', 'hackernews')
 			), cleared_preferred AS (
 				UPDATE resource_keys SET preferred = false
 				WHERE resource_id = ${resourceId}::uuid AND scheme = 'url' AND preferred AND value IS DISTINCT FROM ${resource.normalizedUrl}
-			), cleared_references AS (
-				DELETE FROM resource_references WHERE resource_id = ${resourceId}::uuid
 			), cleared_links AS (
 				DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid
+			), keep_derivations AS (
+				SELECT kind, lang FROM unnest(${sql.param(baseKinds)}::text[], ${sql.param(baseLangs)}::text[]) AS base(kind, lang)
+				UNION
+				SELECT 'translation', lang FROM unnest(${sql.param(translatableLangs)}::text[]) AS lang
+			), cleared_derivations AS (
+				DELETE FROM resource_derivations
+				WHERE resource_id = ${resourceId}::uuid AND (kind, lang) NOT IN (SELECT kind, lang FROM keep_derivations)
+			), cleared_authored_only AS (
+				DELETE FROM resource_entities
+				WHERE resource_id = ${resourceId}::uuid AND authored AND NOT mentioned
 			)
-			DELETE FROM resource_creators WHERE resource_id = ${resourceId}::uuid
+			UPDATE resource_entities SET authored = false, author_position = NULL
+			WHERE resource_id = ${resourceId}::uuid AND authored AND mentioned
 		`);
 	}
 	// A new revision of the original when its language, title or text changed, or a rederive asks for one: what was
@@ -258,9 +221,11 @@ async function writeCanonicalResource(
 		          OR original_lang IS DISTINCT FROM ${resource.originalLang}::text OR title IS DISTINCT FROM ${resource.title}::text
 		      THEN revision + 1 ELSE revision END`
 		: sql`1`;
-	const preview = await articlePreview(db, resourceId, resource);
+	// Icons and small avatars are dropped here; host-wide default cards are detected and cleared after commit.
+	const preview = previewForWrite(resource);
 	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
 	const keepsImage = resource.kind === 'paper' || resource.kind === 'document';
+	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal }) => ({ role, name: literal }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${resource.url},
 		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
@@ -271,27 +236,58 @@ async function writeCanonicalResource(
 				      CASE WHEN ${keepsImage}::boolean THEN og_image_height ELSE ${preview.height}::integer END`
 				: sql`${preview.url}, ${preview.width}, ${preview.height}`
 		},
-		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${subjectResourceId}::uuid,
+		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${JSON.stringify(byline)}::jsonb, ${subjectResourceId}::uuid,
 		${revision},
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
 	`;
 	const body = numberBlocks(resource.tree, previousBody);
-	const tree = content ? JSON.stringify(body.tree) : null;
-	const transcript = resource.youtube?.lines ? JSON.stringify(resource.youtube.lines) : null;
-	const chapters = resource.youtube ? JSON.stringify(resource.youtube.chapters) : null;
+	const tree = JSON.stringify(body.tree);
+	const bibliography: StoredReferenceEntry[] | null = resource.references?.length
+		? resource.references.map((reference, index) => ({ ordinal: index + 1, ...reference }))
+		: null;
 	const keys = [
 		...(resource.normalizedUrl ? [{ scheme: 'url', value: resource.normalizedUrl, preferred: true }] : []),
 		...resource.resourceIdentifiers,
 		...resource.extraKeys,
 	];
-	const hasAccountCreators = resource.creators.some((creator) => creator.account != null);
-	const plainCreators = hasAccountCreators
-		? []
-		: resource.creators.map((creator, position) => ({ position, role: creator.role, name: creator.literal }));
-	const links = resourceLinks(resource.tree, [resource.normalizedUrl, resource.subject?.normalizedUrl ?? null]);
+	const accountCreators = resource.creators.flatMap(({ account, literal, handle, avatarUrl, profileUrl, verified }, position) =>
+		account
+			? [
+					{
+						position,
+						name: literal,
+						names: [literal, handle ?? '']
+							.map((name) => ({ key: normalizeEntityName(name), name: name.toLowerCase() }))
+							.filter(({ key }) => key),
+						scheme: account.platform,
+						value: account.id,
+						profile: { handle, avatarUrl, profileUrl, verified } satisfies EntityIdentityProfile,
+					},
+				]
+			: [],
+	);
+	const outboundLinks = [
+		...resourceLinks(resource.tree, [resource.normalizedUrl, resource.subject?.normalizedUrl ?? null]).map(
+			({ normalizedUrl, identifiers }, index) => ({ kind: 'links_to' as const, ordinal: index + 1, normalizedUrl, identifiers }),
+		),
+		...(bibliography ?? []).flatMap(({ ordinal, doi, arxivId }) => {
+			const identity = { ...(doi ? { doi } : {}), ...(arxivId ? { arxivId } : {}) };
+			return doi || arxivId
+				? [
+						{
+							kind: 'cites' as const,
+							ordinal,
+							normalizedUrl: canonicalPaperUrl(identity),
+							identifiers: paperIdentifiersFromIdentity(identity),
+						},
+					]
+				: [];
+		}),
+	];
 	const backfillUrls = backfillLinks ? linkedResourceUrls(resource.normalizedUrl, resource.resourceIdentifiers) : [];
 
-	// One data-modifying CTE writes the Resource, its content, keys, plain creators, references and links in a single round trip.
+	// One data-modifying CTE writes the Resource, its content (and bibliography), keys, authored entities/identities
+	// (under the locks already taken in `claimRow`), and outbound links + citations in a single round trip.
 	const { rows } = await db.execute<StoredResource & { heldKeys: { scheme: string; value: string; holder: string }[] }>(sql`
 		WITH incoming AS (
 			SELECT ${content}::text AS content
@@ -305,47 +301,68 @@ async function writeCanonicalResource(
 			}
 			RETURNING id, kind, url, original_lang, file_type, resource_platform, subject_resource_id, committed_seq, revision
 		), written_content AS (
-			INSERT INTO resource_content (resource_id, tree, characters, next_block_id, transcript, chapters)
+			INSERT INTO resource_content (resource_id, tree, characters, next_block_id, bibliography)
 			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content), ${body.next}::integer,
-			       ${transcript}::jsonb, ${chapters}::jsonb
-			FROM written_resource CROSS JOIN incoming WHERE incoming.content <> ''
+			       ${bibliography === null ? null : JSON.stringify(bibliography)}::jsonb
+			FROM written_resource CROSS JOIN incoming
 			ON CONFLICT (resource_id) DO UPDATE SET
-				(tree, characters, next_block_id) = (EXCLUDED.tree, EXCLUDED.characters, EXCLUDED.next_block_id),
-				transcript = CASE WHEN ${resource.youtube !== undefined}::boolean THEN EXCLUDED.transcript ELSE resource_content.transcript END,
-				chapters = CASE WHEN ${resource.youtube !== undefined}::boolean THEN EXCLUDED.chapters ELSE resource_content.chapters END
-		), cleared_content AS (
-			DELETE FROM resource_content WHERE resource_id = ${resourceId}::uuid AND ${existing}::boolean AND (SELECT content FROM incoming) = ''
+				(tree, characters, next_block_id, bibliography) = (EXCLUDED.tree, EXCLUDED.characters, EXCLUDED.next_block_id, EXCLUDED.bibliography)
 		), written_keys AS (
 			INSERT INTO resource_keys AS stored (resource_id, scheme, value, preferred)
 			SELECT written_resource.id, k.scheme, k.value, k.preferred
 			FROM written_resource
 			CROSS JOIN jsonb_to_recordset(${JSON.stringify(keys)}::jsonb) AS k(scheme text, value text, preferred boolean)
 			ON CONFLICT (scheme, value) DO UPDATE SET preferred = EXCLUDED.preferred WHERE stored.resource_id = EXCLUDED.resource_id
-		), written_plain_creators AS (
-			INSERT INTO resource_creators (resource_id, position, role, name)
-			SELECT written_resource.id, c.position, c.role, c.name
+		), incoming_creators AS (
+			SELECT * FROM jsonb_to_recordset(${JSON.stringify(accountCreators)}::jsonb) AS creator(
+				position smallint, name text, names jsonb, scheme text, value text, profile jsonb
+			)
+		), creator_accounts AS MATERIALIZED (
+			SELECT DISTINCT ON (scheme, value) scheme, value, name, names, profile, gen_random_uuid() AS fresh
+			FROM incoming_creators
+			ORDER BY scheme, value, position
+		), created_entities AS (
+			INSERT INTO entities (id, name, type)
+			SELECT account.fresh, account.name, 'person'
+			FROM creator_accounts account
+			WHERE NOT EXISTS (SELECT 1 FROM entity_identities known WHERE known.source = account.scheme AND known.external_id = account.value)
+			RETURNING id
+		), named_entities AS (
+			INSERT INTO entity_aliases (normalized, entity_id, written)
+			SELECT DISTINCT ON (written.key, created.id) written.key, created.id, written.name
+			FROM creator_accounts account JOIN created_entities created ON created.id = account.fresh
+			CROSS JOIN jsonb_to_recordset(account.names) AS written(key text, name text)
+			ORDER BY written.key, created.id
+			ON CONFLICT DO NOTHING
+		), stored_identities AS (
+			INSERT INTO entity_identities AS stored (source, external_id, entity_id, profile)
+			SELECT account.scheme, account.value, COALESCE(known.entity_id, created.id), account.profile
+			FROM creator_accounts account
+			LEFT JOIN entity_identities known ON known.source = account.scheme AND known.external_id = account.value
+			LEFT JOIN created_entities created ON created.id = account.fresh
+			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
+			RETURNING source AS scheme, external_id AS value, entity_id
+		), written_authors AS (
+			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned, authored, author_position)
+			SELECT DISTINCT ON (stored.entity_id) written_resource.id, stored.entity_id, false, false, true, c.position
 			FROM written_resource
-			CROSS JOIN jsonb_to_recordset(${JSON.stringify(plainCreators)}::jsonb) AS c(position integer, role text, name text)
-		), written_references AS (
-			INSERT INTO resource_references
-				(resource_id, ordinal, label, text, doi, arxiv_id, title, year, authors, venue)
-			SELECT written_resource.id, r.ordinal::integer, r.value->>'label', r.value->>'text',
-			       r.value->>'doi', r.value->>'arxivId', r.value->>'title', (r.value->>'year')::integer,
-			       r.value->>'authors', r.value->>'venue'
-			FROM written_resource
-			CROSS JOIN jsonb_array_elements(${JSON.stringify(resource.references ?? [])}::jsonb) WITH ORDINALITY AS r(value, ordinal)
+			CROSS JOIN incoming_creators c
+			JOIN stored_identities stored ON stored.scheme = c.scheme AND stored.value = c.value
+			ORDER BY stored.entity_id, c.position
+			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
+				authored = true,
+				author_position = EXCLUDED.author_position
 		), written_links AS (
-			INSERT INTO resource_links (source_resource_id, ordinal, url, normalized_url, target_resource_id)
-			SELECT written_resource.id, resolved.ordinal::integer, resolved.url, resolved.normalized_url,
+			INSERT INTO resource_links (source_resource_id, kind, ordinal, normalized_url, target_resource_id)
+			SELECT written_resource.id, resolved.kind, resolved.ordinal, resolved.normalized_url,
 			       CASE WHEN resolved.cnt = 1 AND resolved.target_id <> written_resource.id THEN resolved.target_id END
 			FROM written_resource
 			CROSS JOIN (
-				SELECT l.ordinal, l.value->>'url' AS url, l.value->>'normalizedUrl' AS normalized_url,
+				SELECT l.value->>'kind' AS kind, (l.value->>'ordinal')::integer AS ordinal, l.value->>'normalizedUrl' AS normalized_url,
 				       count(DISTINCT candidate.id) AS cnt, (array_agg(DISTINCT candidate.id))[1] AS target_id
-				FROM jsonb_array_elements(${JSON.stringify(links.map(({ url, normalizedUrl, identifiers }) => ({ url, normalizedUrl, identifiers })))}::jsonb)
-					WITH ORDINALITY AS l(value, ordinal)
+				FROM jsonb_array_elements(${JSON.stringify(outboundLinks)}::jsonb) AS l(value)
 				LEFT JOIN LATERAL (${MATCHING_KEY_IDS_SQL(sql`l.value`)}) candidate ON true
-				GROUP BY l.ordinal, l.value
+				GROUP BY l.value->>'kind', (l.value->>'ordinal')::integer, l.value->>'normalizedUrl'
 			) resolved
 		), backfilled_links AS (
 			UPDATE resource_links SET target_resource_id = ${resourceId}::uuid
@@ -369,9 +386,7 @@ async function writeCanonicalResource(
 	if (!written) throw new Error(`Resource ${resourceId} was not written`);
 	for (const { scheme, value, holder } of written.heldKeys)
 		console.warn({ tag: 'PERSIST', event: 'resource_duplicate', resource_id: resourceId, holder, scheme, value });
-	// Platform-account creators lock their account entities before upserting, so they run in their own step.
-	if (hasAccountCreators) await writeResourceCreators(db, resourceId, resource.creators);
-	return { stored: written, derivations: originalDerivations(resource.kind) };
+	return { stored: written, derivations };
 }
 
 /** What an original needs derived besides translations: every titled Resource is summarized in each reader language, whatever its source said about itself. */
@@ -417,7 +432,9 @@ export async function replaceStoredBody(
 			WHERE resource_id = (SELECT id FROM updated_resource)
 		), pruned_links AS (
 			DELETE FROM resource_links
-			WHERE source_resource_id = (SELECT id FROM updated_resource) AND normalized_url <> ALL(${sql.param(remaining)}::text[])
+			WHERE source_resource_id = (SELECT id FROM updated_resource)
+			  AND kind = 'links_to'
+			  AND normalized_url <> ALL(${sql.param(remaining)}::text[])
 		), updated_translations AS (
 			UPDATE resource_derivations derivation SET
 				tree = jsonb_set(derivation.tree, '{children}', COALESCE((
@@ -452,7 +469,7 @@ export async function persistResolvedResource(
 	blobExists: (contentHash: string) => Promise<boolean>,
 ) {
 	const content = stringifyMarkdown(resource.tree);
-	return db.transaction(async (tx) => {
+	const result = await db.transaction(async (tx) => {
 		// A retried step whose commit already landed answers what that commit did, instead of writing again.
 		const replayed = await committedPersistence(tx, target, requestId, runId);
 		if (replayed) return replayed;
@@ -483,13 +500,12 @@ export async function persistResolvedResource(
 			);
 			fulfilled.carriers.push(...rows.map(({ id }) => id));
 		}
-		const stored = written?.stored ?? claim.root ?? (await lockResource(tx, claim.resourceId));
+		const stored = written?.stored ?? claim.root!;
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
 		const synced = written
 			? await syncDerivations(
 					tx,
 					claim.resourceId,
-					runId,
 					written.derivations,
 					AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
 					CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
@@ -502,6 +518,13 @@ export async function persistResolvedResource(
 			...fulfilled,
 		};
 	});
+	// Detecting a host's default OG image updates unrelated rows of the same host, so it runs after the write commits.
+	if (result.outcome === 'written') {
+		await trackSiteDefaultPreview(db, result.id, resource).catch((error: unknown) => {
+			console.warn({ tag: 'PERSIST', msg: 'Site default preview check failed', resource_id: result.id, error: String(error) });
+		});
+	}
+	return result;
 }
 
 /**
@@ -532,7 +555,10 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 		JOIN resource_requests settled ON settled.target_key = lead.target_key AND settled.updated_at = lead.updated_at
 		WHERE lead.id = ${requestId}::uuid AND settled.status = 'fulfilled'
 	`);
-	const open = await heldDerivations(tx, stored.id, runId);
+	const open =
+		outcome === 'written'
+			? await pendingDerivations(tx, stored.id, stored.revision)
+			: { derivations: [], pendingTranslations: [] as ContentTranslationLang[] };
 	console.info({ tag: 'PERSIST', msg: 'Replayed a committed write', resource_id: stored.id, run_id: runId, outcome });
 	return {
 		...committed(stored, outcome),
@@ -548,14 +574,14 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 
 type RowClaim = Readonly<{
 	resourceId: string;
-	root: StoredResource | null;
+	root: LockedRoot | null;
 	outcome: PersistOutcome;
 	subjectCandidates: Awaited<ReturnType<typeof findResourceCandidates>>[number];
 	/** Set when a newer attempt already committed, so nothing is written. */
 	settled?: ReturnType<typeof committed>;
 }>;
 
-/** Locks every identity the Resource and its subject are known by, then decides which row it is and whether its original is replaced. */
+/** Locks every identity the Resource, its subject, and its account creators are known by, then decides which row it is and whether its original is replaced. */
 async function claimRow(
 	tx: NodePgDatabase,
 	resource: HostedResource,
@@ -567,14 +593,13 @@ async function claimRow(
 		{ normalizedUrl: resource.normalizedUrl, identifiers: resource.resourceIdentifiers },
 		...(resource.subject ? [resource.subject] : []),
 	];
-	await lockKeys(
-		tx,
-		'commonplot:resource:',
-		identities.flatMap(({ normalizedUrl, identifiers }) => [
-			...(normalizedUrl ? [`url:${normalizedUrl}`] : []),
-			...identifiers.map(({ scheme, value }) => `id:${scheme}:${value}`),
+	await lockKeys(tx, '', [
+		...identities.flatMap(({ normalizedUrl, identifiers }) => [
+			...(normalizedUrl ? [`commonplot:resource:url:${normalizedUrl}`] : []),
+			...identifiers.map(({ scheme, value }) => `commonplot:resource:id:${scheme}:${value}`),
 		]),
-	);
+		...resource.creators.flatMap(({ account }) => (account ? [`${ACCOUNT_LOCK}${account.platform}:${account.id}`] : [])),
+	]);
 	if (resource.pdfHash) {
 		// Web purges a blob only while holding this lock and finding no Resource that reads it.
 		await tx.execute(sql`SELECT pg_advisory_xact_lock(${BLOB_LOCK_NAMESPACE}, hashtext(${blobKey(resource.pdfHash)}))`);
@@ -594,7 +619,7 @@ async function claimRow(
 	if (target.kind === 'draft' && rootCandidates.length > 1) throw new NonRetryableError('Resolved identity is ambiguous');
 	// An unidentified upload's file Resource has its object's id, written by its first attempt.
 	const existingId = target.kind === 'existing' ? target.resourceId : target.kind === 'upload' ? target.objectId : rootCandidates[0]?.id;
-	const root = existingId ? await lockResourceIfAny(tx, existingId) : null;
+	const root = existingId ? await lockResourceIfAny(tx, existingId, true) : null;
 	if (target.kind === 'existing' && !root) throw new Error(`Resource ${target.resourceId} was not found`);
 	// Only a draft reaches here without a row: it takes the id its run chose before hosting its images.
 	const resourceId = root?.id ?? existingId ?? (target.kind === 'draft' ? target.id : crypto.randomUUID());
@@ -641,7 +666,7 @@ async function writeOriginal(
 			resourceId,
 			resource,
 			content,
-			root !== null,
+			root,
 			target.kind === 'existing' && !!target.rederive,
 			subjectResourceId,
 			target.kind === 'existing' ? target.fence : null,
@@ -796,41 +821,43 @@ export async function claimImageOwner(
 	return { resourceId: stored ?? crypto.randomUUID(), fresh: !stored, siteDefaultPreview: !!rows[0]?.siteDefaultPreview };
 }
 
-/**
- * An article's preview is its own picture, not the site's. Icons and avatars are dropped, and
- * so is a share image enough other pages of the same host carry: that is the site's default
- * card. Each page keeps its own copy, so the copies are matched by the source they share. It is
- * recorded in `site_default_images` and cleared from the pages that had it.
- */
-async function articlePreview(db: NodePgDatabase, resourceId: string, resource: HostedResource) {
+/** Drops icons and tiny avatars from site previews before persisting; zero DB round trips. */
+function previewForWrite(resource: HostedResource) {
 	const { previewImageUrl: url, previewImageWidth: width, previewImageHeight: height } = resource;
-	const preview = { url, width, height };
+	if (url && RESOURCE_KINDS[resource.kind].sitePreview && width !== null && height !== null && (width < 300 || height < 150))
+		return NO_PREVIEW;
+	return { url, width, height };
+}
+
+/**
+ * Records a preview image shared by `SITE_DEFAULT_PREVIEW_PAGES` pages of one host as its site's default card and
+ * clears it from those pages. Run outside the main write transaction so unrelated rows are never locked under it.
+ */
+async function trackSiteDefaultPreview(db: NodePgDatabase, resourceId: string, resource: HostedResource) {
+	const { url } = previewForWrite(resource);
 	const imageHash = url && IMAGE_HASH_SUFFIX.exec(url)?.[1];
-	if (!url || !imageHash || !resource.url || !RESOURCE_KINDS[resource.kind].sitePreview) return preview;
-	if (width !== null && height !== null && (width < 300 || height < 150)) return NO_PREVIEW;
+	if (!url || !imageHash || !resource.url || !RESOURCE_KINDS[resource.kind].sitePreview) return;
 	const host = HOST_SQL(sql`${resource.url}::text`);
 	const holders = sql`
 		SELECT id FROM resources
-		WHERE ${IMAGE_HASH_SQL(sql`og_image_url`)} = ${imageHash} AND id <> ${resourceId}::uuid
+		WHERE ${IMAGE_HASH_SQL(sql`og_image_url`)} = ${imageHash}
 		  AND ${kindWhere(sql`kind`, 'sitePreview')} AND ${HOST_SQL(sql`url`)} = ${host}
 	`;
-	const { rows } = await db.execute<{ isDefault: boolean }>(sql`
+	await db.execute(sql`
 		WITH known AS (
 			SELECT 1 FROM site_default_images WHERE host = ${host} AND image_hash = ${imageHash}
 		), recorded AS (
 			INSERT INTO site_default_images (host, image_hash)
 			SELECT ${host}, ${imageHash}
 			WHERE NOT EXISTS (SELECT 1 FROM known)
-			  AND (SELECT count(*) FROM (${holders}) holder) >= ${SITE_DEFAULT_PREVIEW_PAGES - 1}
+			  AND (SELECT count(*) FROM (${holders}) holder) >= ${SITE_DEFAULT_PREVIEW_PAGES}
 			ON CONFLICT DO NOTHING
 			RETURNING host
-		), cleared AS (
-			UPDATE resources SET og_image_url = NULL, og_image_width = NULL, og_image_height = NULL
-			WHERE id IN (${holders}) AND EXISTS (SELECT 1 FROM recorded)
 		)
-		SELECT EXISTS (SELECT 1 FROM known) OR EXISTS (SELECT 1 FROM recorded) AS "isDefault"
+		UPDATE resources SET og_image_url = NULL, og_image_width = NULL, og_image_height = NULL
+		WHERE (id IN (${holders}) AND EXISTS (SELECT 1 FROM recorded))
+		   OR (id = ${resourceId}::uuid AND EXISTS (SELECT 1 FROM known))
 	`);
-	return rows[0]?.isDefault ? NO_PREVIEW : preview;
 }
 
 /**
