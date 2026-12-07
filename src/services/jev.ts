@@ -3,11 +3,13 @@ import { z } from 'zod';
 import { coreGatewayOptions, type GatewayMetadata } from './ai-model';
 
 const JEV_MODEL = 'typesafe/jev';
+/** Jev reads this much of a text; its answers were measured on it. */
+export const JEV_TEXT_CHARS = 3_000;
+export const JUDGE_STEP = { retries: { limit: 2, delay: '5 seconds', backoff: 'exponential' }, timeout: '60 seconds' } as const;
 
-const LinkAnswerSchema = z.union([
-	z.object({ choice: z.string(), probabilities: z.record(z.string(), z.number()) }),
-	z.object({ noul: z.number() }),
-]);
+const ChoiceAnswerSchema = z.object({ choice: z.string(), probabilities: z.record(z.string(), z.number()) });
+const NoulAnswerSchema = z.object({ noul: z.number() });
+const LinkAnswerSchema = z.union([ChoiceAnswerSchema, NoulAnswerSchema]);
 const JevResultSchema = z.object({
 	result: z.object({
 		answers: z.record(z.string(), LinkAnswerSchema),
@@ -16,17 +18,28 @@ const JevResultSchema = z.object({
 		model: z.string().optional(),
 	}),
 });
-export type JevQuestion =
-	| { type: 'choice'; instructions: string; criteria: Record<string, string> }
-	| { type: 'noul'; instructions: string };
 
-/** One Jev call through the ingest gateway: each question's answer, and the input tokens it read. */
-export async function askJev(env: CoreEnv, metadata: GatewayMetadata, state: string, questions: Record<string, JevQuestion>) {
+export type JevChoiceQuestion = { type: 'choice'; instructions: string; criteria: Record<string, string> };
+export type JevNoulQuestion = { type: 'noul'; instructions: string };
+export type JevQuestion = JevChoiceQuestion | JevNoulQuestion;
+type JevAnswer<Q> = Q extends JevChoiceQuestion
+	? z.infer<typeof ChoiceAnswerSchema>
+	: Q extends JevNoulQuestion
+		? z.infer<typeof NoulAnswerSchema>
+		: z.infer<typeof LinkAnswerSchema>;
+
+/** One Jev call through the ingest gateway: each question's typed answer, and the input tokens it read. */
+export async function askJev<Q extends Record<string, JevQuestion | undefined>>(
+	env: CoreEnv,
+	metadata: GatewayMetadata,
+	state: string,
+	questions: Q,
+): Promise<{ answers: { [K in keyof Q]?: JevAnswer<NonNullable<Q[K]>> }; usage: { input_tokens: number }; model?: string }> {
 	const { gateway, signal } = coreGatewayOptions(env, metadata);
 	const { result } = JevResultSchema.parse(
 		await env.AI.run(JEV_MODEL as keyof AiModels, { state, questions } as never, { gateway, signal }),
 	);
-	return result;
+	return result as { answers: { [K in keyof Q]?: JevAnswer<NonNullable<Q[K]>> }; usage: { input_tokens: number }; model?: string };
 }
 
 /** A choice question's likeliest answer and its probability; undefined when Jev gave none. */

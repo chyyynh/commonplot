@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { cleanText } from '../contracts/markdown';
 import { normalizeEntityName, type ResourceEntity } from '../contracts/resource';
 import { type EntityIdentitySource, type EntityType } from '../contracts/resource-kinds';
-import { askJev, type JevQuestion } from '../services/jev';
+import { askJev, type JevChoiceQuestion, type JevNoulQuestion, type JevQuestion } from '../services/jev';
 import { withCoreDb } from '../store/db';
 import type { DerivationSource } from '../store/derivations';
 import {
@@ -458,7 +458,7 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 	const candidates = await listMatchCandidates(db, account, [account.name, account.handle ?? ''].filter(Boolean));
 	const typed = TYPED_ACCOUNTS.includes(account.scheme);
 	if (!candidates.length && !typed) return 0;
-	const questions: Record<string, JevQuestion> = {};
+	const questions: Partial<Record<'account' | 'kind', JevChoiceQuestion>> = {};
 	if (candidates.length) {
 		const criteria: Record<string, string> = Object.fromEntries(
 			candidates.map((candidate, index) => [`c${index}`, accountCriterion(candidate)]),
@@ -474,12 +474,12 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 	if (typed) questions.kind = { type: 'choice', instructions: 'What is this account?', criteria: ACCOUNT_TYPES };
 	const { answers } = await askJev(env, { feature: 'entity-matching', processing_id: account.id }, describeAccount(account), questions);
 	const answer = answers.account;
-	const picked = answer && 'choice' in answer && answer.choice !== 'none' ? candidates[Number(answer.choice.slice(1))] : undefined;
-	const merges = picked && answer && 'probabilities' in answer && (answer.probabilities[answer.choice] ?? 0) >= MERGE_CONFIDENCE;
+	const picked = answer && answer.choice !== 'none' ? candidates[Number(answer.choice.slice(1))] : undefined;
+	const merges = picked && answer && (answer.probabilities[answer.choice] ?? 0) >= MERGE_CONFIDENCE;
 	if (!merges || !(await mergeEntities(db, account.id, picked.id))) {
 		// It stays an entity of its own, and is what Jev says the account is.
 		const kind = answers.kind;
-		const type = kind && 'choice' in kind && (kind.probabilities[kind.choice] ?? 0) >= ACCOUNT_TYPE_CONFIDENCE ? kind.choice : undefined;
+		const type = kind && (kind.probabilities[kind.choice] ?? 0) >= ACCOUNT_TYPE_CONFIDENCE ? kind.choice : undefined;
 		if (type && type in ACCOUNT_TYPES && type !== account.type) await setEntityType(db, account.id, type as keyof typeof ACCOUNT_TYPES);
 		return 0;
 	}
@@ -507,7 +507,7 @@ async function matchFullName(env: CoreEnv, db: NodePgDatabase, entity: Unmatched
 		who: { type: 'choice', instructions: `Which person is "${entity.name}" in these texts?`, criteria },
 	});
 	const answer = answers.who;
-	if (!answer || !('choice' in answer) || answer.choice === 'none') return 0;
+	if (!answer || answer.choice === 'none') return 0;
 	const person = people[Number(answer.choice.slice(1))];
 	if (!person || (answer.probabilities[answer.choice] ?? 0) < MERGE_CONFIDENCE) return 0;
 	if (!(await mergeEntities(db, entity.id, person.id))) return 0;
@@ -526,7 +526,7 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
 	}
 	const candidates = await listMatchCandidates(db, entity, [entity.name, ...entity.names], LINKABLE_TYPES[entity.type]);
 	if (!candidates.length) return 0;
-	const questions: Record<string, JevQuestion> = Object.fromEntries(
+	const questions: Record<string, JevNoulQuestion> = Object.fromEntries(
 		candidates.map((candidate, index) => [
 			`c${index}`,
 			{
@@ -536,11 +536,7 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
 		]),
 	);
 	const { answers } = await askJev(env, { feature: 'entity-matching', processing_id: entity.id }, describeEntity(entity), questions);
-	const sure = (id: string) => {
-		const answer = answers[id];
-		return answer && 'noul' in answer ? answer.noul : 0;
-	};
-	const same = candidates.filter((_, index) => sure(`c${index}`) >= MERGE_CONFIDENCE);
+	const same = candidates.filter((_, index) => (answers[`c${index}`]?.noul ?? 0) >= MERGE_CONFIDENCE);
 	console.info({
 		tag: 'AI',
 		event: 'entity_judged',

@@ -5,20 +5,23 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
 import { z } from 'zod';
-import { LANGUAGES, SCRIPT_NAMES, type SummaryLang } from '../contracts/languages';
+import { type ContentTranslationLang, LANGUAGES, SCRIPT_NAMES, type SummaryLang } from '../contracts/languages';
 import { RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { foreignWords, isTitleIn, isWrittenIn, isWrittenInOriginal } from '../contracts/resource-language';
 import { coreExports, createInstances, runState } from '../exports.ts';
 import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../services/ai-model';
-import { namedErrorMessage } from '../services/response';
-import { STORAGE_STEP } from '../services/workflow-step';
+import { errorMessage, namedErrorMessage } from '../services/response';
+import { failureReason, translateContent } from '../services/translation';
+import { STORAGE_STEP, stepJson } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
 	claimDueDerivations,
 	claimEntities,
 	claimHeldDerivations,
+	claimTranslations,
 	completeEntities,
 	completeSummary,
+	completeTranslation,
 	DERIVATION_RUN_PREFIX,
 	type Derivation,
 	type DerivationRun,
@@ -26,9 +29,10 @@ import {
 	type SummaryCard,
 	failDerivation,
 	loadDerivationSource,
+	loadResourceTranslationInput,
+	loadTranslationCandidate,
 } from '../store/derivations';
 import { extractResourceEntities } from './entities';
-import { translateResource } from './translation';
 
 /** What this Workflow derives itself; translations run in their own. */
 type DirectDerivation = Exclude<Derivation, { kind: 'translation' }>;
@@ -173,6 +177,111 @@ export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
 			failed,
 			started: due.length,
 		});
+}
+
+/** Claims and starts every due content translation for `resourceId` in one query and one Workflow batch. */
+export async function admitPendingTranslations(db: NodePgDatabase, resourceId: string, automaticLangs: readonly ContentTranslationLang[]) {
+	const claimed = await claimTranslations(db, resourceId, { automaticLangs });
+	if (!claimed.length) return 0;
+	await createInstances(
+		coreExports.ResourceDerivationWorkflow,
+		claimed.map(({ lang, inputHash, runId }) => derivationInstance({ resourceId, inputHash, kind: 'translation', lang, runId })),
+	);
+	return claimed.length;
+}
+
+/** A reader's request for a stored Resource's content in `lang`; the app Worker bills it when `admitted`. */
+export async function requestContentTranslation(env: CoreEnv, resourceId: string, lang: ContentTranslationLang) {
+	const started = performance.now();
+	return withCoreDb(env, async (db) => {
+		const candidate = await loadTranslationCandidate(db, resourceId, lang);
+		console.info({
+			tag: 'RESOURCE_TRANSLATION',
+			event: 'translation_request_read',
+			resource_id: resourceId,
+			candidate_ms: Math.round(performance.now() - started),
+		});
+		if (!candidate || candidate.state === 'none') return { status: 'unavailable' as const };
+		if (candidate.state === 'ready') return { status: 'complete' as const };
+		const claimStarted = performance.now();
+		const [claimed] = await claimTranslations(db, resourceId, { lang, textHash: candidate.textHash });
+		if (!claimed) return { status: 'running' as const, admitted: false };
+		const claimedAt = performance.now();
+		await createInstances(coreExports.ResourceDerivationWorkflow, [
+			derivationInstance({ resourceId, inputHash: claimed.inputHash, kind: 'translation', lang, runId: claimed.runId }),
+		]);
+		console.info({
+			tag: 'RESOURCE_TRANSLATION',
+			event: 'translation_admitted',
+			resource_id: resourceId,
+			claim_ms: Math.round(claimedAt - claimStarted),
+			create_ms: Math.round(performance.now() - claimedAt),
+		});
+		return { status: 'running' as const, admitted: true };
+	});
+}
+
+/** Run `runId` translates the text `inputHash` names into `lang` and stores it; true when it wrote a translation. */
+async function translateResource(
+	env: CoreEnv,
+	step: WorkflowStep,
+	resourceId: string,
+	inputHash: string,
+	lang: ContentTranslationLang,
+	runId: string,
+) {
+	const end = (outcome: 'skipped' | 'superseded', reason: string) => {
+		console.info({ tag: 'RESOURCE_TRANSLATION', event: 'translation_outcome', outcome, reason, resource_id: resourceId, lang });
+		return false;
+	};
+	const settle = (outcome: 'skipped', reason: string) =>
+		step
+			.do(`settle-open-translation-${lang.toLowerCase()}-v3`, STORAGE_STEP, () =>
+				withCoreDb(env, (db) => completeTranslation(db, resourceId, lang, runId)),
+			)
+			.then(() => end(outcome, reason));
+	try {
+		const resource = await stepJson(step, `load-resource-translation-input-${lang}-v8`, STORAGE_STEP, () =>
+			withCoreDb(env, (db) => loadResourceTranslationInput(db, resourceId, inputHash, lang)),
+		);
+		if (!resource) return end('superseded', 'superseded');
+		if (!resource.tree?.children.length) return await settle('skipped', 'unneeded');
+		const translation = await translateContent({ ...resource, tree: resource.tree }, lang, env, step);
+		if (!translation) return await settle('skipped', 'empty');
+		const persisted = await step.do(`persist-${lang.toLowerCase()}-translation-v4`, STORAGE_STEP, async () =>
+			withCoreDb(env, (db) => completeTranslation(db, resourceId, lang, runId, translation)),
+		);
+		if (!persisted) return end('superseded', 'persist-superseded');
+		console.info({
+			tag: 'RESOURCE_TRANSLATION',
+			event: 'translation_outcome',
+			outcome: 'persisted',
+			resource_id: resourceId,
+			lang,
+		});
+		await step
+			.do('enqueue-translated-ai-search-sync-v1', STORAGE_STEP, async () => {
+				await env.RESOURCE_SEARCH_SYNC_QUEUE.send({ resourceId });
+			})
+			.catch((error: unknown) => {
+				console.error({ tag: 'RESOURCE_TRANSLATION', event: 'followup_dispatch_failed', error, resource_id: resourceId });
+			});
+		return true;
+	} catch (error) {
+		console.error({
+			tag: 'RESOURCE_TRANSLATION',
+			event: 'translation_outcome',
+			outcome: 'failed',
+			reason: failureReason(error),
+			error: errorMessage(error),
+			resource_id: resourceId,
+			lang,
+		});
+		await step.do(`fail-open-translation-${lang.toLowerCase()}-v2`, STORAGE_STEP, () =>
+			withCoreDb(env, (db) => failDerivation(db, resourceId, { kind: 'translation', lang }, runId, failureReason(error))),
+		);
+		return false;
+	}
 }
 
 // The summary

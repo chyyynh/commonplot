@@ -2,10 +2,9 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import type { Root } from 'mdast';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { DETECTED_LANGUAGES } from '../contracts/resource-language';
-import { askJev, mostLikely } from '../services/jev';
+import { askJev, JEV_TEXT_CHARS, JUDGE_STEP, mostLikely } from '../services/jev';
 import { errorMessage } from '../services/response';
 import { stepJson } from '../services/workflow-step';
-import { JEV_TEXT_CHARS, JUDGE_STEP } from './step';
 
 /**
  * The language an original is written in, as Jev reads its title and text: a detected language, `und` for any other
@@ -29,8 +28,7 @@ export async function stageLanguage(
 				criteria: { ...DETECTED_LANGUAGES, other: 'Another language', none: 'No prose: code, data, numbers or an empty page' },
 			},
 		});
-		const language = answers.language;
-		return language && 'probabilities' in language ? language.probabilities : {};
+		return answers.language?.probabilities ?? {};
 	}).catch((error: unknown) => {
 		console.error({ tag: 'IDENTIFY', event: 'language_failed', processing_id: processingId, error: errorMessage(error) });
 		return {};

@@ -520,18 +520,24 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 	if (!lead) return null;
 	const stored = await lockResource(tx, lead.resourceId);
 	const outcome: PersistOutcome =
-		target.kind === 'existing' && stored.committedSeq > target.fence ? 'superseded' : lead.written ? 'written' : 'kept';
+		target.kind === 'existing' && stored.committedSeq > target.fence
+			? 'superseded'
+			: target.kind === 'existing' && stored.committedSeq === target.fence
+				? 'written'
+				: lead.written
+					? 'written'
+					: 'kept';
 	const settled = await tx.execute<{ id: string; requester: string; status: string; parentResourceId: string | null }>(sql`
 		SELECT settled.id::text, settled.requester, settled.status, settled.parent_resource_id::text AS "parentResourceId"
 		FROM resource_requests lead
 		JOIN resource_requests settled ON settled.target_key = lead.target_key AND settled.updated_at = lead.updated_at
 		WHERE lead.id = ${requestId}::uuid AND settled.status = 'fulfilled'
 	`);
+	const open = await heldDerivations(tx, stored.id, runId);
 	console.info({ tag: 'PERSIST', msg: 'Replayed a committed write', resource_id: stored.id, run_id: runId, outcome });
 	return {
 		...committed(stored, outcome),
-		derivations: await heldDerivations(tx, stored.id, runId),
-		pendingTranslations: [] as ContentTranslationLang[],
+		...open,
 		carriers: [
 			...settled.rows.flatMap(({ requester, parentResourceId }) => (requester === 'subject' && parentResourceId ? [parentResourceId] : [])),
 			// The file Resource an identified upload replaced is gone; its search document goes with this sync.
