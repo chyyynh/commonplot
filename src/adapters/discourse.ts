@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { ReadDocument } from '../contracts/acquired-resource';
-import { errorMessage, fetchOk, readBoundedResponseText } from '../services/response';
+import { errorMessage, fetchJson } from '../services/response';
 
 /** Every Discourse site names itself in its pages, whatever its domain. */
 const GENERATOR = /<meta\s+name="generator"\s+content="Discourse\b/i;
@@ -20,22 +20,22 @@ const TopicSchema = z.object({
 /**
  * A Discourse topic as its first post. The page a crawler is served lists the replies beside it, which read as
  * part of the article, and names the author by account only; the site's JSON of the topic keeps each post apart.
- * Returns the page with that post as its whole body, each formula as the MathML that carries its TeX, and what
- * the JSON says of the post; null for any other page, or a topic whose JSON cannot be read, which is then read
- * as the page it is.
+ * Returns that post's HTML (with formulas as MathML carrying their TeX) and metadata; null for any other page or
+ * when the topic JSON cannot be read.
  */
 export async function readDiscourseTopic(
 	html: string,
 	url: string,
-): Promise<{ html: string; read: Pick<ReadDocument, 'creators' | 'publishedDate'> } | null> {
+): Promise<{ cooked: string; read: Pick<ReadDocument, 'creators' | 'publishedDate'> } | null> {
 	const { origin, pathname } = new URL(url);
 	const [, folder, id] = TOPIC_PATH.exec(pathname) ?? [];
-	const bodyStart = html.search(/<body\b/i);
-	const bodyEnd = html.lastIndexOf('</body>');
-	if (!id || bodyStart < 0 || bodyEnd < bodyStart || !GENERATOR.test(html)) return null;
+	if (!id || !GENERATOR.test(html)) return null;
 	try {
-		const response = await fetchOk(`${origin}${folder}/t/${id}.json`, { label: 'Discourse topic', timeoutMs: 10_000 });
-		const topic = TopicSchema.parse(JSON.parse(await readBoundedResponseText(response, MAX_TOPIC_BYTES, 'Discourse topic')));
+		const topic = await fetchJson(`${origin}${folder}/t/${id}.json`, TopicSchema, {
+			label: 'Discourse topic',
+			timeoutMs: 10_000,
+			maxBytes: MAX_TOPIC_BYTES,
+		});
 		const post = topic.post_stream.posts.find(({ post_number }) => post_number === 1);
 		if (!post?.cooked.trim()) return null;
 		const cooked = post.cooked.replace(
@@ -44,7 +44,7 @@ export async function readDiscourseTopic(
 				`<math data-latex="${tex.trim().replace(/"/g, '&quot;')}" display="${tag === 'div' ? 'block' : 'inline'}">${tex}</math>`,
 		);
 		return {
-			html: `${html.slice(0, bodyStart)}<body><article>${cooked}</article></body>${html.slice(bodyEnd + '</body>'.length)}`,
+			cooked,
 			read: {
 				creators: [{ role: 'author', literal: post.name?.trim() || post.username }],
 				publishedDate: topic.created_at,

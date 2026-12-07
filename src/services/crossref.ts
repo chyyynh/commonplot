@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import { canonicalPaperUrl, normalizeBibliographicText, normalizeDoi } from '../contracts/paper-identity.ts';
-import { CRAWLER_CONTACT, crawlerUserAgent } from './response';
-import { fetchOk, readBoundedResponseText } from './response.ts';
+import { CRAWLER_CONTACT, crawlerUserAgent, fetchJson } from './response.ts';
 
 const CROSSREF_WORKS_URL = 'https://api.crossref.org/works';
 const CROSSREF_USER_AGENT = crawlerUserAgent();
@@ -85,30 +84,31 @@ function workMatchesCitation(citation: string, work: CrossrefWork): boolean {
 	return true;
 }
 
-async function fetchCrossref(params: Readonly<Record<string, string>>, doi?: string): Promise<unknown> {
+async function fetchCrossref<Schema extends z.ZodType>(
+	schema: Schema,
+	params: Readonly<Record<string, string>>,
+	doi?: string,
+): Promise<z.output<Schema> | null> {
 	const url = new URL(doi ? `${CROSSREF_WORKS_URL}/${encodeURIComponent(doi)}` : CROSSREF_WORKS_URL);
 	url.search = new URLSearchParams({ mailto: CRAWLER_CONTACT, ...params }).toString();
-	const response = await fetchOk(url, {
+	return fetchJson(url, schema, {
 		label: 'Crossref request',
 		timeoutMs: CROSSREF_TIMEOUT_MS,
 		permanent: [400, 401, 403, 404, 410, 422],
 		missing: doi ? [404] : [],
+		maxBytes: doi ? MAX_CROSSREF_WORK_BYTES : MAX_CROSSREF_SEARCH_BYTES,
 		headers: { Accept: 'application/json', 'User-Agent': CROSSREF_USER_AGENT },
 	});
-	if (!response) return null;
-	return JSON.parse(
-		await readBoundedResponseText(response, doi ? MAX_CROSSREF_WORK_BYTES : MAX_CROSSREF_SEARCH_BYTES, 'Crossref response'),
-	);
 }
 
 /** Crossref's best matches for a citation or a title. */
 async function searchCrossref(query: string) {
-	const response = await fetchCrossref({
+	const response = await fetchCrossref(CrossrefResponseSchema, {
 		'query.bibliographic': query.slice(0, MAX_CITATION_QUERY_CHARS),
 		rows: String(CROSSREF_ROWS),
 		select: 'DOI,title,author,published,container-title',
 	});
-	return CrossrefResponseSchema.parse(response).message.items;
+	return response!.message.items;
 }
 
 /** A citation's DOI when exactly one of Crossref's matches is the cited work; a stored citation is never empty. */
@@ -139,9 +139,9 @@ const CrossrefDepositedReferencesSchema = z.object({
 /** The reference list a publisher deposited with the paper's DOI; only entries with a DOI can enrich a citation. */
 export async function fetchCrossrefDepositedReferences(doi: string) {
 	// `doi` is a stored, already normalized key.
-	const response = await fetchCrossref({}, doi);
-	if (response === null) return [];
-	const { message } = CrossrefDepositedReferencesSchema.parse(response);
+	const response = await fetchCrossref(CrossrefDepositedReferencesSchema, {}, doi);
+	if (!response) return [];
+	const { message } = response;
 	if (normalizeDoi(message.DOI) !== doi) return [];
 	return (message.reference ?? []).flatMap((reference) => {
 		const referenceDoi = normalizeDoi(reference.DOI);
@@ -185,14 +185,13 @@ export async function searchCrossrefWorks(title: string): Promise<WorkCandidate[
 
 /** The work a DOI names, as its registration agency describes it: doi.org answers for Crossref, DataCite, Airiti and the rest. */
 export async function lookupDoiWork(doi: string): Promise<WorkCandidate | null> {
-	const response = await fetchOk(canonicalPaperUrl({ doi }), {
+	const work = await fetchJson(canonicalPaperUrl({ doi }), CrossrefWorkSchema, {
 		label: 'doi.org request',
 		timeoutMs: CROSSREF_TIMEOUT_MS,
 		permanent: [400, 401, 403, 404, 406, 410],
 		missing: [404],
+		maxBytes: MAX_CROSSREF_WORK_BYTES,
 		headers: { Accept: 'application/vnd.citationstyles.csl+json', 'User-Agent': CROSSREF_USER_AGENT },
 	});
-	if (!response) return null;
-	const work = CrossrefWorkSchema.parse(JSON.parse(await readBoundedResponseText(response, MAX_CROSSREF_WORK_BYTES, 'doi.org response')));
-	return workCandidate(work);
+	return work && workCandidate(work);
 }

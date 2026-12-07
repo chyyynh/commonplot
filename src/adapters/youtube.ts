@@ -2,7 +2,8 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
 import type { PlatformResource, YouTubeChapter, YouTubeTranscript } from '../contracts/acquired-resource';
-import { paragraphsTree, plainTextTree, resourceBody } from '../contracts/markdown';
+import { paragraphsTree, plainTextTree } from '../contracts/markdown';
+import { errorMessage, fetchJson } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 import { buildTranscriptLines, fetchYouTubeCaptions } from '../services/youtube-captions';
 
@@ -96,21 +97,19 @@ async function fetchYouTubeApi<Schema extends z.ZodType>(
 	youtubeApiKey: string,
 	schema: Schema,
 ) {
+	const url = new URL(`https://www.googleapis.com/youtube/v3/${resource}`);
+	url.search = new URLSearchParams({ id, part, key: youtubeApiKey }).toString();
 	try {
-		const url = new URL(`https://www.googleapis.com/youtube/v3/${resource}`);
-		url.search = new URLSearchParams({ id, part, key: youtubeApiKey }).toString();
-		const response = await fetch(url, { signal: AbortSignal.timeout(YOUTUBE_API_TIMEOUT_MS) });
-		if (!response.ok) {
-			// Google names the cause (keyInvalid, quotaExceeded, …) only in the body.
-			const body = await response.text().catch(() => '');
-			throw new Error(`HTTP ${response.status}: ${body.slice(0, 300) || response.statusText}`);
-		}
-		return schema.parse(await response.json()) as z.output<Schema>;
+		return await fetchJson(url, schema, {
+			label: `YouTube API ${resource} (${id})`,
+			timeoutMs: YOUTUBE_API_TIMEOUT_MS,
+			permanent: [400, 404],
+			errorBody: true,
+		});
 	} catch (error) {
-		const message = String(error);
-		throw new Error(
-			`YouTube API ${resource} request failed for ${id}: ${youtubeApiKey ? message.replaceAll(youtubeApiKey, '[redacted]') : message}`,
-		);
+		const message = errorMessage(error);
+		const safe = youtubeApiKey ? message.replaceAll(youtubeApiKey, '[redacted]') : message;
+		throw error instanceof NonRetryableError ? new NonRetryableError(safe) : new Error(safe);
 	}
 }
 
@@ -162,7 +161,6 @@ async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
 
 	return {
 		kind: 'video',
-		fileType: null,
 		title: snippet.title.trim(),
 		source: channelTitle || 'YouTube',
 		audioLanguage: snippet.defaultAudioLanguage ?? null,
@@ -181,9 +179,8 @@ async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
 			: [],
 		kindMetadata: durationSeconds === null ? {} : { durationSeconds },
 		previewImageUrl: await servedThumbnail(snippet.thumbnails),
-		subjectUrl: null,
 		chapters,
-	} satisfies Omit<PlatformResource, 'content' | 'tree'> & { audioLanguage: string | null; chapters: YouTubeChapter[] };
+	} satisfies Omit<PlatformResource, 'tree'> & { audioLanguage: string | null; chapters: YouTubeChapter[] };
 }
 
 type YouTubeVideo = Awaited<ReturnType<typeof scrapeYouTubeVideo>>;
@@ -205,7 +202,7 @@ export async function stageYouTubeAcquisition(env: CoreEnv, step: WorkflowStep, 
 	return {
 		...video,
 		// One paragraph per line, so the translation alignment path `[i]` pairs line `i` with its translation.
-		tree: resourceBody(lines?.length ? paragraphsTree(lines.map((line) => line.text)) : plainTextTree(video.summary)),
+		tree: lines?.length ? paragraphsTree(lines.map((line) => line.text)) : plainTextTree(video.summary),
 		youtube: { lines, chapters },
 	} satisfies PlatformResource & { youtube: YouTubeTranscript };
 }

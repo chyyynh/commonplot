@@ -4,9 +4,9 @@ import type { Parents } from 'mdast';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
 import { normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { parseMarkdown, resourceBody } from '../contracts/markdown';
+import { parseMarkdown } from '../contracts/markdown';
 import { ResourceUrlSchema } from '../contracts/resource-url';
-import { fetchOk, readBoundedResponseText } from '../services/response';
+import { fetchJson } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 
 /**
@@ -56,23 +56,23 @@ const LessWrongDataSchema = z.object({
 	}),
 });
 
+const LessWrongGraphQlSchema = z.object({
+	data: z.unknown().optional(),
+	errors: z
+		.array(z.object({ message: z.string() }))
+		.nonempty()
+		.optional(),
+});
+
 async function scrapeLessWrong(postId: string) {
-	const response = await fetchOk(LESSWRONG_GRAPHQL_URL, {
+	const payload = await fetchJson(LESSWRONG_GRAPHQL_URL, LessWrongGraphQlSchema, {
 		label: 'LessWrong GraphQL',
 		timeoutMs: 15_000,
+		maxBytes: MAX_LESSWRONG_RESPONSE_BYTES,
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ query: POST_QUERY, variables: { id: postId } }),
 	});
-	const payload = z
-		.object({
-			data: z.unknown().optional(),
-			errors: z
-				.array(z.object({ message: z.string() }))
-				.nonempty()
-				.optional(),
-		})
-		.parse(JSON.parse(await readBoundedResponseText(response, MAX_LESSWRONG_RESPONSE_BYTES, 'LessWrong response')));
 	if (payload.errors) throw new Error(`LessWrong GraphQL failed: ${payload.errors.map(({ message }) => message).join('; ')}`);
 	const post = LessWrongDataSchema.parse(payload.data).post.result;
 	if (!post) throw new NonRetryableError(`LessWrong post was not found: ${postId}`);
@@ -87,18 +87,15 @@ async function scrapeLessWrong(postId: string) {
 	const author = post.user?.displayName.trim() || post.user?.username?.trim() || null;
 	return {
 		kind: 'blog',
-		fileType: null,
 		title,
-		tree: resourceBody(withoutWidgets(parseMarkdown(markdown))),
+		tree: withoutWidgets(parseMarkdown(markdown)),
 		previewImageUrl: normalizedResourceImageUrl(
 			post.socialPreviewImageUrl?.trim() || post.socialPreviewImageAutoUrl?.trim(),
 			LESSWRONG_GRAPHQL_URL,
 		),
 		source: 'LessWrong',
 		publishedDate: post.postedAt.trim() || null,
-		summary: null,
 		creators: post.user && author ? [{ role: 'author', literal: author, account: { platform: 'lesswrong', id: post.user._id } }] : [],
-		kindMetadata: null,
 		subjectUrl: linked,
 	} satisfies PlatformResource;
 }

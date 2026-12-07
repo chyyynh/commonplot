@@ -28,25 +28,25 @@ export type AcquiredResource = {
 		arxivId: string | null;
 	} & ReferenceCitation)[];
 	kind: ResourceKind;
-	resourcePlatform: ResourcePlatform | null;
-	resourceIdentifiers: ResourceIdentifier[];
-	url: string | null;
+	resourcePlatform?: ResourcePlatform | null;
+	resourceIdentifiers?: ResourceIdentifier[];
+	url?: string | null;
 	/** Null only for untitled kinds: a post is an author and text, an image what it shows. */
-	title: string | null;
-	summary: string | null;
-	/** The body as the tree its adapter built, citations included (see `resourceBody`). */
+	title?: string | null;
+	summary?: string | null;
+	/** The body as the tree its adapter built; `normalizeAcquiredResource` applies `resourceBody`. */
 	tree: Root;
 	source: string;
 	/** Only papers report one, for the ingest log. */
 	contentSource?: PaperContentSource;
-	publishedDate: string | null;
-	creators: ResourceCreator[];
-	kindMetadata: ResourceKindMetadata;
-	fileType: string | null;
+	publishedDate?: string | null;
+	creators?: ResourceCreator[];
+	kindMetadata?: ResourceKindMetadata;
+	fileType?: string | null;
 	/** The stored PDF a PDF representation was read from, by SHA-256. */
 	pdfHash?: string;
-	previewImageUrl: string | null;
-	subjectUrl: string | null;
+	previewImageUrl?: string | null;
+	subjectUrl?: string | null;
 	/** The Hacker News thread a link was acquired through; it becomes a key of the linked Resource, not a Resource. */
 	hackerNewsId?: string;
 	/** Only YouTube videos carry a transcript. */

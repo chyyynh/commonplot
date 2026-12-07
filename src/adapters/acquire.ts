@@ -23,7 +23,7 @@ const MAX_REDIRECTS = 3;
 /** How each platform's Resource is fetched, from the id `resolveResourceUrl` read. */
 const PLATFORM_ACQUISITION: Record<
 	ResourcePlatform,
-	(env: CoreEnv, step: WorkflowStep, id: string) => Promise<PlatformResource | { redirect: string }>
+	(env: CoreEnv, step: WorkflowStep, id: string) => Promise<PlatformResource | { redirect: string; hackerNewsId?: string }>
 > = {
 	hackernews: (_env, step, id) => stageHackerNewsAcquisition(step, id),
 	lesswrong: (_env, step, id) => stageLessWrongAcquisition(step, id),
@@ -47,7 +47,7 @@ async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDoc
 		const paper = await stagePaper(env, step, { identifiers, ...source, candidate: work, processingId });
 		if (paper) return paper;
 	}
-	return { ...read, kind, kindMetadata: null, resourcePlatform: null, resourceIdentifiers: [] };
+	return { ...read, kind };
 }
 
 /** The page a paper's link opens, when it opens one; the page failing or being a redirect only means this source has nothing. */
@@ -78,7 +78,8 @@ async function stageUrlAcquisition(
 		const id = identifiers[0]!.value;
 		const acquired = await PLATFORM_ACQUISITION[platform](env, step, id);
 		// A Hacker News link submission is the page it links to; its thread becomes a key of that Resource.
-		if ('redirect' in acquired) return { ...(await redirect(acquired.redirect)), hackerNewsId: id };
+		if ('redirect' in acquired)
+			return { ...(await redirect(acquired.redirect)), ...(acquired.hackerNewsId ? { hackerNewsId: acquired.hackerNewsId } : {}) };
 		return { ...acquired, resourcePlatform: platform, resourceIdentifiers: identifiers, url: RESOURCE_PLATFORMS[platform].url(id) };
 	}
 	const paperIdentifiers = [...(input.identifiers ?? []), ...identifiers];

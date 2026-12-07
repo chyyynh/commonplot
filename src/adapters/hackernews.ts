@@ -2,11 +2,12 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { fromHtml } from 'hast-util-from-html';
 import { toText } from 'hast-util-to-text';
+import type { Root } from 'mdast';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
-import { htmlToMdast, resourceBody } from '../contracts/markdown';
+import { htmlToMdast, paragraphsTree } from '../contracts/markdown';
 import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import { fetchOk } from '../services/response';
+import { fetchJson } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 
 const HN_ITEM_API = 'https://hacker-news.firebaseio.com/v0/item';
@@ -29,16 +30,19 @@ const HackerNewsItemSchema = z.object({
  * A link submission is the page it links to, read in its place; a text thread is the submitter's own words. Comments are
  * never read.
  */
-async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { redirect: string }> {
+async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { redirect: string; hackerNewsId: string }> {
 	console.info({ tag: 'HN', msg: 'Fetching item', itemId });
-	const response = await fetchOk(`${HN_ITEM_API}/${itemId}.json`, { label: 'Hacker News item', timeoutMs: 15_000, missing: [404, 410] });
-	const item = response && HackerNewsItemSchema.nullable().parse(await response.json());
+	const item = await fetchJson(`${HN_ITEM_API}/${itemId}.json`, HackerNewsItemSchema.nullable(), {
+		label: 'Hacker News item',
+		timeoutMs: 15_000,
+		missing: [404, 410],
+	});
 	if (!item) throw new NonRetryableError(`Hacker News item ${itemId} was not found`);
 	if (String(item.id) !== itemId) throw new Error(`Hacker News API returned no matching item for ${itemId}`);
 	if ([item.deleted, item.dead].includes(true)) throw new NonRetryableError(`Hacker News item ${itemId} is unavailable`);
 	const linkedUrl = ResourceUrlSchema.safeParse(item.url).data;
 	// A link back to Hacker News is read as the thread it is.
-	if (linkedUrl && resolveResourceUrl(linkedUrl)?.resourcePlatform !== 'hackernews') return { redirect: linkedUrl };
+	if (linkedUrl && resolveResourceUrl(linkedUrl)?.resourcePlatform !== 'hackernews') return { redirect: linkedUrl, hackerNewsId: itemId };
 	if (!item.title && !item.text) throw new NonRetryableError(`Hacker News item ${itemId} has no content`);
 
 	// HN titles are HTML, but the Resource title is plain text, not Markdown.
@@ -55,24 +59,16 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 	if (item.text && !text.length) throw new Error(`Hacker News item ${itemId} has no readable body`);
 	if (item.type === 'comment' && !text.length) throw new Error(`Hacker News comment ${itemId} has no text`);
 
-	const tree = resourceBody({
-		type: 'root',
-		children: [{ type: 'heading', depth: 1, children: [{ type: 'text', value: title }] }, ...text],
-	});
+	const tree: Root = text.length ? { type: 'root', children: text } : paragraphsTree([title]);
 	const submitter = item.by?.trim();
 	return {
 		kind: 'blog',
-		title: title.trim(),
+		title,
 		tree,
 		source: 'Hacker News',
 		publishedDate: item.time ? new Date(item.time * 1000).toISOString() : null,
-		summary: null,
 		// A submitter is a byline name, not an account: few submit twice, and nobody follows one.
 		creators: submitter ? [{ role: 'submitter', literal: submitter }] : [],
-		kindMetadata: null,
-		fileType: null,
-		previewImageUrl: null,
-		subjectUrl: null,
 	};
 }
 

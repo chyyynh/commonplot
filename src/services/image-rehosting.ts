@@ -11,7 +11,7 @@ import {
 	type ResourceImageSource,
 	resourceImageOwner,
 } from '../contracts/image-mapping';
-import { crawlerUserAgent, errorMessage, fetchOk, limitByteStream } from './response';
+import { crawlerUserAgent, errorMessage, fetchOk, readBoundedBytes } from './response';
 
 const REHOST_TIMEOUT_MS = 8_000;
 // Hosted Images rejects larger uploads.
@@ -35,9 +35,9 @@ async function fetchImageSource(sourceUrl: string): Promise<ArrayBuffer> {
 		await response.body?.cancel();
 		throw new NonRetryableError(`not_an_image: ${contentType}`);
 	}
-	if (!response.body) throw new Error('missing_body');
-	const body = limitByteStream(response.body, MAX_SOURCE_IMAGE_BYTES, () => new Error('too_large'));
-	return new Response(body).arrayBuffer();
+	const bytes = await readBoundedBytes(response, MAX_SOURCE_IMAGE_BYTES, 'Image');
+	if (!bytes.byteLength) throw new Error('missing_body');
+	return bytes;
 }
 
 function deliveryUrl(image: ImageMetadata): string {

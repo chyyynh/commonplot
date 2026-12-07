@@ -8,7 +8,7 @@ import { DOMParser } from 'linkedom';
 import type { PhrasingContent, Root } from 'mdast';
 import type { ReadDocument } from '../contracts/acquired-resource';
 import { externalMediaUrl, LOOP_VIDEO_PATH, normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, resourceBody } from '../contracts/markdown';
+import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast } from '../contracts/markdown';
 import { withoutPageHeading } from '../contracts/normalize-resource';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { embedOf } from '../contracts/resource-links';
@@ -16,7 +16,7 @@ import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { fetchPage } from '../services/page-fetcher';
 import { stagePdfDocument, storePublicPdfResponse } from '../services/pdf-service.ts';
-import { limitByteStream, responseError } from '../services/response';
+import { readBoundedBytes, responseError } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 import { readDiscourseTopic } from './discourse';
 
@@ -100,8 +100,9 @@ function printedWork(document: PageDocument): ReadDocument['printed'] {
 	return { ...(doi ? { doi } : {}), ...(arxivId ? { arxivId } : {}), title };
 }
 
-async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocument & { tree: Root }> {
+async function acquireHtmlArticle(html: string, url: string, bodyHtml?: string): Promise<ReadDocument & { tree: Root }> {
 	const document = htmlDocument(html, url);
+	if (bodyHtml) document.body.innerHTML = `<article>${toHtml(fromHtml(bodyHtml, { fragment: true }))}</article>`;
 	// A <br> separates lines but leaves no text, so a byline like "by Name<br>Date" would read as one string.
 	for (const br of document.querySelectorAll('br')) if (!br.closest('pre')) br.before('\n');
 	// Defuddle takes a block's language from data-language as written, but from a class only when
@@ -190,53 +191,50 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 	const author = article.author.trim();
 	const authors = author ? [author] : [];
 
-	const body = resourceBody(
-		htmlToMdast(articleHtml, {
-			handlers: {
-				// linkedom keeps the newline after <pre> that HTML parsing drops.
-				pre(state, node) {
-					const code = defaultHandlers.pre(state, node);
-					code.value = code.value.replace(/^\n+/, '');
-					return code;
-				},
-				figure: captionedFigure,
-				// A frame is a player, not text: one of a Resource is the body's embed of it, and any other is left out.
-				iframe: (_state, node) => embedOf(String(node.properties.src ?? ''), String(node.properties.title ?? '')),
-				// Defuddle rewrites every site's footnotes to one shape: <sup><a href="#fn:N"> markers and
-				// a <div id="footnotes"> list whose items end in a "↩" back-link. Markdown footnotes keep them notes.
-				sup(state, node) {
-					const [link, ...rest] = node.children;
-					const target = !rest.length && link?.type === 'element' && link.tagName === 'a' ? String(link.properties.href ?? '') : '';
-					const identifier = FOOTNOTE_TARGET.exec(target)?.[1];
-					return identifier
-						? { type: 'footnoteReference', identifier, label: identifier }
-						: carried({ type: 'superscript', children: state.all(node) as PhrasingContent[] });
-				},
-				div(state, node) {
-					if (node.properties.id !== 'footnotes') return defaultHandlers.div(state, node);
-					return node.children.flatMap((list) =>
-						list.type === 'element' && list.tagName === 'ol'
-							? list.children.flatMap((item) => {
-									const identifier =
-										item.type === 'element' && item.tagName === 'li' ? FOOTNOTE_ID.exec(String(item.properties.id))?.[1] : undefined;
-									if (item.type !== 'element' || !identifier) return [];
-									const children = state.toFlow(state.all(item));
-									return [{ type: 'footnoteDefinition' as const, identifier, label: identifier, children }];
-								})
-							: [],
-					);
-				},
-				a(state, node) {
-					const className = node.properties.className;
-					return Array.isArray(className) && className.includes('footnote-backref') ? undefined : defaultHandlers.a(state, node);
-				},
+	const body = htmlToMdast(articleHtml, {
+		handlers: {
+			// linkedom keeps the newline after <pre> that HTML parsing drops.
+			pre(state, node) {
+				const code = defaultHandlers.pre(state, node);
+				code.value = code.value.replace(/^\n+/, '');
+				return code;
 			},
-		}),
-	);
+			figure: captionedFigure,
+			// A frame is a player, not text: one of a Resource is the body's embed of it, and any other is left out.
+			iframe: (_state, node) => embedOf(String(node.properties.src ?? ''), String(node.properties.title ?? '')),
+			// Defuddle rewrites every site's footnotes to one shape: <sup><a href="#fn:N"> markers and
+			// a <div id="footnotes"> list whose items end in a "↩" back-link. Markdown footnotes keep them notes.
+			sup(state, node) {
+				const [link, ...rest] = node.children;
+				const target = !rest.length && link?.type === 'element' && link.tagName === 'a' ? String(link.properties.href ?? '') : '';
+				const identifier = FOOTNOTE_TARGET.exec(target)?.[1];
+				return identifier
+					? { type: 'footnoteReference', identifier, label: identifier }
+					: carried({ type: 'superscript', children: state.all(node) as PhrasingContent[] });
+			},
+			div(state, node) {
+				if (node.properties.id !== 'footnotes') return defaultHandlers.div(state, node);
+				return node.children.flatMap((list) =>
+					list.type === 'element' && list.tagName === 'ol'
+						? list.children.flatMap((item) => {
+								const identifier =
+									item.type === 'element' && item.tagName === 'li' ? FOOTNOTE_ID.exec(String(item.properties.id))?.[1] : undefined;
+								if (item.type !== 'element' || !identifier) return [];
+								const children = state.toFlow(state.all(item));
+								return [{ type: 'footnoteDefinition' as const, identifier, label: identifier, children }];
+							})
+						: [],
+				);
+			},
+			a(state, node) {
+				const className = node.properties.className;
+				return Array.isArray(className) && className.includes('footnote-backref') ? undefined : defaultHandlers.a(state, node);
+			},
+		},
+	});
 	return {
 		url,
 		...(printed ? { printed } : {}),
-		fileType: null,
 		title,
 		tree: withoutPageHeading(body),
 		source: siteName,
@@ -244,9 +242,7 @@ async function acquireHtmlArticle(html: string, url: string): Promise<ReadDocume
 		// Defuddle reads publisher metadata only, never a body excerpt.
 		summary: article.description.trim() || null,
 		creators: authors.map((literal) => ({ role: 'author', literal })),
-		kindMetadata: null,
 		previewImageUrl: normalizedResourceImageUrl(article.image, url),
-		subjectUrl: null,
 	};
 }
 
@@ -321,15 +317,11 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 		await response.body?.cancel();
 		throw new NonRetryableError(`Unsupported response content type: ${contentType}`);
 	}
-	if (!response.body) throw new NonRetryableError('Fetched page has no body');
-	const body = limitByteStream(
-		response.body,
-		GENERIC_HTML_MAX_BYTES,
-		() => new NonRetryableError(`HTML response exceeded ${GENERIC_HTML_MAX_BYTES} bytes`),
-	);
-	const html = decodeHtml(new Uint8Array(await new Response(body).arrayBuffer()), contentType);
+	const bytes = await readBoundedBytes(response, GENERIC_HTML_MAX_BYTES, 'HTML response', true);
+	if (!bytes.byteLength) throw new NonRetryableError('Fetched page has no body');
+	const html = decodeHtml(new Uint8Array(bytes), contentType);
 	const topic = await readDiscourseTopic(html, resolved.url);
-	return { ...(await acquireHtmlArticle(topic?.html ?? html, resolved.url)), ...topic?.read };
+	return { ...(await acquireHtmlArticle(html, resolved.url, topic?.cooked)), ...topic?.read };
 }
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */

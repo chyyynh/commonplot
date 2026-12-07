@@ -19,7 +19,7 @@ import {
 	pdfPictureCrops,
 	recognizePdf,
 } from './pdf-ocr.ts';
-import { errorMessage, limitByteStream, readBoundedResponseText, statusError } from './response.ts';
+import { errorMessage, limitByteStream, readBoundedBytes, readBoundedResponseText, statusError } from './response.ts';
 import { stepJson } from './workflow-step.ts';
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
@@ -317,12 +317,6 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		pdfHash: pdf.inputContentHash,
 		tree: body.tree,
 		references: body.references,
-		subjectUrl: null,
-		previewImageUrl: null,
-		publishedDate: null,
-		summary: null,
-		creators: [],
-		kindMetadata: null,
 	};
 }
 
@@ -338,16 +332,8 @@ function decodedPathSegment(segment: string): string {
 /** A fetched public PDF is stored by its bytes, like any upload. */
 export async function storePublicPdfResponse(env: CoreEnv, response: Response, sourceUrl: string): Promise<PdfSource> {
 	const source = new URL(sourceUrl);
-	if (!response.body) throw new Error(`Public PDF response has no body (${response.status})`);
-	const declaredLength = Number(response.headers.get('content-length'));
-	if (Number.isFinite(declaredLength) && declaredLength > MAX_PDF_BYTES) {
-		await response.body.cancel('Public PDF is too large');
-		throw new NonRetryableError(`PDF exceeded ${MAX_PDF_BYTES} bytes`);
-	}
 	// Checkpoint the bounded source before parsing; retries must not download it again.
-	const bytes = await new Response(
-		limitByteStream(response.body, MAX_PDF_BYTES, () => new NonRetryableError(`PDF exceeded ${MAX_PDF_BYTES} bytes`)),
-	).arrayBuffer();
+	const bytes = await readBoundedBytes(response, MAX_PDF_BYTES, 'PDF', true);
 	if (!bytes.byteLength) throw new NonRetryableError('Fetched PDF response body is empty');
 	// Reject HTML/error payloads before storing them as PDFs or reading them.
 	if (!Buffer.from(bytes, 0, Math.min(bytes.byteLength, 1024)).includes('%PDF-')) {

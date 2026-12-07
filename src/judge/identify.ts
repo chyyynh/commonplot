@@ -89,7 +89,7 @@ export async function stageIdentify(
 		printed: printedWork !== null,
 	});
 	// An upload is its owner's file whatever it reads as.
-	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && document.url !== null) {
+	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && document.url) {
 		throw new NonRetryableError(
 			`${answer === 'error' ? 'gone' : 'blocked'}: the page reads as ${answer === 'error' ? 'an error' : 'a blocked'} page (${confidence.toFixed(2)})`,
 		);

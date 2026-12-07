@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { AcquiredResource, PaperContentSource, ReadDocument } from '../contracts/acquired-resource';
 import { cleanText, stringifyMarkdown } from '../contracts/markdown';
 import {
+	arxivDoi,
 	canonicalPaperUrl,
 	isPaperIdentifierScheme,
 	mergePaperIdentifiers,
@@ -21,7 +22,7 @@ import type { ResourceIdentifier } from '../contracts/resource';
 import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from '../services/crossref';
 import { askJev, mostLikely } from '../services/jev';
 import { stagePdfDocument, storePublicPdfResponse } from '../services/pdf-service.ts';
-import { crawlerUserAgent, errorMessage, fetchOk, readBoundedResponseText } from '../services/response';
+import { crawlerUserAgent, errorMessage, fetchJson, fetchOk } from '../services/response';
 import { stepJson } from '../services/workflow-step';
 
 const PAPER_METADATA_STEP = { retries: { limit: 2, delay: '15 seconds', backoff: 'exponential' }, timeout: '30 seconds' } as const;
@@ -96,7 +97,7 @@ function resolvedWorkIdentifiers(work: OpenAlexWork, inputIdentifiers: readonly 
 		}
 	}
 	const providerDoi = normalizeDoi(work.doi);
-	const arxivProxyDoi = arxivId ? `10.48550/arxiv.${arxivId}` : null;
+	const arxivProxyDoi = arxivId ? arxivDoi(arxivId) : null;
 	const doi = providerDoi === arxivProxyDoi ? identity?.doi : (providerDoi ?? identity?.doi);
 	return mergePaperIdentifiers([
 		...paperIdentifiersFromIdentity({
@@ -156,21 +157,18 @@ async function resolveOpenAlexPaper(input: { apiKey?: string; identifiers: reado
 	const apiKey = input.apiKey?.trim();
 	if (!apiKey) throw new NonRetryableError('OPENALEX_API_KEY is not configured');
 	const identity = paperIdentityFromIdentifiers(input.identifiers);
-	const doi = identity?.doi ?? (identity?.arxivId ? `10.48550/arxiv.${identity.arxivId}` : null);
+	const doi = identity?.doi ?? (identity?.arxivId ? arxivDoi(identity.arxivId) : null);
 	const workId = doi ? `https://doi.org/${encodeURIComponent(doi)}` : identity?.openAlexId ? encodeURIComponent(identity.openAlexId) : null;
 	if (!workId) return null;
-	const response = await fetchOk(`${OPENALEX_BASE}/works/${workId}?select=${WORK_FIELDS}`, {
+	const work = await fetchJson(`${OPENALEX_BASE}/works/${workId}?select=${WORK_FIELDS}`, OpenAlexWorkSchema, {
 		label: 'OpenAlex request',
 		timeoutMs: REQUEST_TIMEOUT_MS,
 		permanent: [400, 401, 403, 410, 422],
 		missing: [404],
+		maxBytes: MAX_OPENALEX_RESPONSE_BYTES,
 		headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
 	});
-	if (!response) return null;
-	const work = OpenAlexWorkSchema.parse(
-		JSON.parse(await readBoundedResponseText(response, MAX_OPENALEX_RESPONSE_BYTES, 'OpenAlex response')),
-	);
-	return normalizeOpenAlexWork(work, input.identifiers);
+	return work && normalizeOpenAlexWork(work, input.identifiers);
 }
 
 const titleWords = (text: string) =>
@@ -188,41 +186,38 @@ function startsWithTitle(text: string, title: string) {
 	return words.filter((word) => start.has(word)).length * 2 >= words.length;
 }
 
-/** OpenAlex's hosted copy of a licensed PDF; publisher servers often refuse automated downloads. */
-async function stagePaperPdfContent(env: CoreEnv, step: WorkflowStep, input: { contentPdfUrl: string; processingId: string }) {
+/** Downloads a paper's PDF, checkpoints its bytes in R2, and reads its body; failures mean this source has nothing. */
+async function stageFetchedPaperPdf(
+	env: CoreEnv,
+	step: WorkflowStep,
+	input: {
+		stepName: string;
+		label: string;
+		requestUrl: string;
+		sourceUrl?: string;
+		permanent: readonly number[];
+		headers?: HeadersInit;
+		errorEvent: string;
+		processingId: string;
+	},
+) {
 	try {
 		const source = await step.do(
-			'download-paper-openalex-pdf-v1',
+			input.stepName,
 			{ retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' },
 			async () => {
-				// Only a paper OpenAlex resolved, which needs the API key, has a content PDF URL.
-				const requestUrl = new URL(input.contentPdfUrl);
-				requestUrl.searchParams.set('api_key', env.OPENALEX_API_KEY.trim());
-				const response = await fetchOk(requestUrl, {
-					label: 'OpenAlex PDF request',
+				const response = await fetchOk(input.requestUrl, {
+					label: input.label,
 					timeoutMs: CONTENT_REQUEST_TIMEOUT_MS,
-					permanent: [400, 401, 403, 404, 410, 422],
-					headers: { Accept: 'application/pdf' },
+					permanent: input.permanent,
+					headers: { Accept: 'application/pdf', ...input.headers },
 				});
-				// The checkpoint keeps the key-free URL.
-				return storePublicPdfResponse(env, response, input.contentPdfUrl);
+				return storePublicPdfResponse(env, response, input.sourceUrl ?? input.requestUrl);
 			},
 		);
-		const resource = await stagePdfDocument(env, step, source);
-		console.info({
-			tag: 'PAPER_CONTENT',
-			event: 'pdf_acquired',
-			processing_id: input.processingId,
-			chars: toString(resource.tree).length,
-		});
-		return resource;
+		return await stagePdfDocument(env, step, source);
 	} catch (error) {
-		console.error({
-			tag: 'PAPER_CONTENT',
-			event: 'pdf_acquisition_failed',
-			processing_id: input.processingId,
-			error: errorMessage(error),
-		});
+		console.error({ tag: 'PAPER_CONTENT', event: input.errorEvent, processing_id: input.processingId, error: errorMessage(error) });
 		return null;
 	}
 }
@@ -251,30 +246,6 @@ async function stagePaperMetadata(env: CoreEnv, step: WorkflowStep, input: { ide
 		latency_ms: Date.now() - startedAt,
 	});
 	return work;
-}
-
-/** arXiv's PDF of the paper, which needs no metadata, so a paper OpenAlex has not indexed yet still reads. */
-async function stageArxivPdf(env: CoreEnv, step: WorkflowStep, arxivId: string, processingId: string) {
-	try {
-		const source = await step.do(
-			'download-paper-arxiv-pdf-v1',
-			{ retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' },
-			async () => {
-				const url = `https://arxiv.org/pdf/${arxivId}`;
-				const response = await fetchOk(url, {
-					label: 'arXiv PDF request',
-					timeoutMs: CONTENT_REQUEST_TIMEOUT_MS,
-					permanent: [400, 403, 404, 410],
-					headers: { Accept: 'application/pdf', 'User-Agent': crawlerUserAgent() },
-				});
-				return storePublicPdfResponse(env, response, url);
-			},
-		);
-		return await stagePdfDocument(env, step, source);
-	} catch (error) {
-		console.error({ tag: 'PAPER_CONTENT', event: 'arxiv_pdf_failed', processing_id: processingId, error: errorMessage(error) });
-		return null;
-	}
 }
 
 /** What a paper's full text gives it, from a PDF or its page. */
@@ -369,7 +340,17 @@ export async function stagePaper(
 	// serve it), a licensed PDF, then the paper's web page.
 	const readFullText = async () => {
 		if (input.pdf) return checked(input.pdf, 'pdf');
-		const arxiv = identity.arxivId ? await stageArxivPdf(env, step, identity.arxivId, processingId) : null;
+		const arxiv = identity.arxivId
+			? await stageFetchedPaperPdf(env, step, {
+					stepName: 'download-paper-arxiv-pdf-v1',
+					label: 'arXiv PDF request',
+					requestUrl: `https://arxiv.org/pdf/${identity.arxivId}`,
+					permanent: [400, 403, 404, 410],
+					headers: { 'User-Agent': crawlerUserAgent() },
+					errorEvent: 'arxiv_pdf_failed',
+					processingId,
+				})
+			: null;
 		// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
 		if (arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS) return { text: arxiv, source: 'arxiv_pdf' as const };
 		const { storedPdfHash } = input;
@@ -378,7 +359,17 @@ export async function stagePaper(
 			: null;
 		if (stored) return stored;
 		const contentPdfUrl = work?.contentPdfUrl;
-		const pdf = contentPdfUrl ? await stagePaperPdfContent(env, step, { contentPdfUrl, processingId }) : null;
+		const pdf = contentPdfUrl
+			? await stageFetchedPaperPdf(env, step, {
+					stepName: 'download-paper-openalex-pdf-v1',
+					label: 'OpenAlex PDF request',
+					requestUrl: `${contentPdfUrl}?api_key=${encodeURIComponent(env.OPENALEX_API_KEY.trim())}`,
+					sourceUrl: contentPdfUrl,
+					permanent: [400, 401, 403, 404, 410, 422],
+					errorEvent: 'pdf_acquisition_failed',
+					processingId,
+				})
+			: null;
 		return (await checked(pdf, 'openalex_pdf')) ?? checked((await input.readPage?.()) ?? null, 'page');
 	};
 	const fullText = await readFullText();
@@ -408,11 +399,9 @@ export async function stagePaper(
 		tree: text.tree,
 		references: text.references ?? [],
 		publishedDate: publishedDate && !Number.isNaN(publishedDate.getTime()) ? publishedDate.toISOString() : null,
-		creators: authors?.length ? authors.map((literal) => ({ role: 'author', literal })) : text.creators,
+		creators: authors?.length ? authors.map((literal) => ({ role: 'author', literal })) : (text.creators ?? []),
 		// arXiv keeps every PDF it hosts, and most carry no license OpenAlex can report; this only links to it.
 		kindMetadata: identity.arxivId ? { pdfUrl: `https://arxiv.org/pdf/${identity.arxivId}`, ...kindMetadata } : kindMetadata,
-		previewImageUrl: null,
-		subjectUrl: null,
 	};
 }
 
@@ -424,7 +413,7 @@ const DOCUMENT_LEAD_CHARS = 400;
  * title it prints. Whether it is any of them is Jev's to judge, so a cover page's proceedings DOI is only a candidate.
  */
 function printedDois(printed: NonNullable<ReadDocument['printed']>) {
-	return [printed.doi, printed.arxivId && `10.48550/arxiv.${printed.arxivId}`].filter((doi): doi is string => !!doi);
+	return [printed.doi, printed.arxivId && arxivDoi(printed.arxivId)].filter((doi): doi is string => !!doi);
 }
 
 /** The work a document prints the identifier of, when that identifier's record carries the title it also prints. */

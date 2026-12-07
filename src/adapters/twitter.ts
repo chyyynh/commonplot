@@ -4,11 +4,10 @@ import type { Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast
 import { visit } from 'unist-util-visit';
 import { z } from 'zod';
 import type { PlatformResource } from '../contracts/acquired-resource';
-import { parseMarkdown, plainTextTree, resourceBody } from '../contracts/markdown';
+import { parseMarkdown, plainTextTree } from '../contracts/markdown';
 import { embedOf, isSocialLinkHost } from '../contracts/resource-links';
 import { isXHost, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import { crawlerUserAgent } from '../services/response';
-import { fetchOk } from '../services/response';
+import { crawlerUserAgent, fetchJson } from '../services/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
 
 const VideoVariantSchema = z.object({ url: z.string(), content_type: z.string(), bitrate: z.number().nonnegative().optional() });
@@ -80,12 +79,11 @@ type FxTweet = z.infer<typeof FxTweetSchema>;
 
 async function fetchFxTweet(tweetId: string): Promise<FxTweet> {
 	// FxTwitter rejects requests without an identifying User-Agent (HTTP 401).
-	const response = await fetchOk(`https://api.fxtwitter.com/i/status/${tweetId}`, {
+	const { tweet } = await fetchJson(`https://api.fxtwitter.com/i/status/${tweetId}`, z.object({ tweet: FxTweetSchema }), {
 		label: `FxTwitter post ${tweetId}`,
 		timeoutMs: 10_000,
 		headers: { 'user-agent': crawlerUserAgent() },
 	});
-	const { tweet } = z.object({ tweet: FxTweetSchema }).parse(await response.json());
 	if (tweet.id !== tweetId) throw new Error(`FxTwitter returned post ${tweet.id} for ${tweetId}`);
 	return tweet;
 }
@@ -342,7 +340,6 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 	const tweet = await fetchFxTweet(tweetId);
 	const creators = [twitterCreator(tweet)];
 	const expansions = tcoExpansions(tweet);
-	const resource = { source: 'Twitter', summary: null, fileType: null };
 
 	if (tweet.article) {
 		const title = tweet.article.title.trim();
@@ -355,14 +352,12 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 			throw new NonRetryableError(`Twitter longform ${tweetId} requires a valid published date`);
 		return {
 			kind: 'blog',
+			source: 'Twitter',
 			title,
-			tree: resourceBody(tree),
+			tree,
 			publishedDate,
 			creators,
-			kindMetadata: null,
 			previewImageUrl: tweet.article.cover_media?.media_info?.original_img_url?.trim() || null,
-			...resource,
-			subjectUrl: null,
 		};
 	}
 
@@ -379,14 +374,12 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 	// A post is its author and text; it has no title or summary.
 	return {
 		kind: 'post',
-		title: null,
+		source: 'Twitter',
 		// A post's text is plain text: `*` and `#` in it are what its author typed, not Markdown.
-		tree: resourceBody(plainTextTree(content)),
+		tree: plainTextTree(content),
 		publishedDate: tweet.created_at,
 		creators,
 		kindMetadata: { attachments },
-		previewImageUrl: null,
-		...resource,
 		subjectUrl: ResourceUrlSchema.safeParse(quotedUrl ?? linkedUrl).data ?? null,
 	};
 }

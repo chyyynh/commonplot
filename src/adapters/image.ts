@@ -102,18 +102,9 @@ export async function stageStoredImage(
 	if (!reading.caption.trim()) throw new NonRetryableError('The image could not be described');
 	return {
 		kind: 'image',
-		resourcePlatform: null,
-		resourceIdentifiers: [],
-		url: null,
-		title: null,
-		summary: null,
 		tree: imageBody(reading.caption, reading.text),
 		source: 'File',
-		publishedDate: null,
-		creators: [],
 		kindMetadata: reading.size,
 		fileType: image.mediaType,
-		previewImageUrl: null,
-		subjectUrl: null,
 	};
 }

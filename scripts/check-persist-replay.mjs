@@ -52,22 +52,7 @@ const body = (text) => ({
 	],
 });
 const hosted = (text) => ({
-	...normalizeAcquiredResource({
-		kind: 'blog',
-		resourcePlatform: null,
-		resourceIdentifiers: [],
-		url,
-		title: 'A title',
-		summary: null,
-		tree: body(text),
-		source: 'Example',
-		publishedDate: null,
-		creators: [],
-		kindMetadata: null,
-		fileType: null,
-		previewImageUrl: null,
-		subjectUrl: null,
-	}),
+	...normalizeAcquiredResource({ kind: 'blog', url, title: 'A title', tree: body(text), source: 'Example' }),
 	originalLang: 'en',
 	previewImageWidth: null,
 	previewImageHeight: null,

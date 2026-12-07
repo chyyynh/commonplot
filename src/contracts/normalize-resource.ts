@@ -2,7 +2,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Heading, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import type { AcquiredResource, SourceHints } from './acquired-resource';
-import { stringifyMarkdown } from './markdown';
+import { resourceBody, stringifyMarkdown } from './markdown';
 import { isPaperIdentifierScheme } from './paper-identity';
 import { ResourceIdentifiersSchema } from './resource';
 import { RESOURCE_KINDS, RESOURCE_PLATFORM_KINDS, ResourceCreatorsSchema } from './resource-kinds';
@@ -53,44 +53,52 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	if (RESOURCE_KINDS[resource.kind].titled ? !title : title !== null || summary !== null) {
 		throw new NonRetryableError('An untitled kind has no title or summary; every other Resource requires a title');
 	}
-	const tree = title ? bodyWithoutTitle(resource.tree, title) : resource.tree;
-	const kindMetadata = RESOURCE_KINDS[resource.kind].metadata.parse(resource.kindMetadata);
+	const body = resourceBody(resource.tree);
+	const tree = title ? bodyWithoutTitle(body, title) : body;
+	const kindMetadata = RESOURCE_KINDS[resource.kind].metadata.parse(resource.kindMetadata ?? null);
 	// A post may be its media alone, such as a photo or GIF without a caption.
 	if (!stringifyMarkdown(tree) && !(kindMetadata && 'attachments' in kindMetadata && kindMetadata.attachments.length))
 		throw new NonRetryableError('Resolved Resource requires content');
 	const source = resource.source.trim();
 	if (!source) throw new NonRetryableError('Resolved Resource requires a source name');
-	const identifiers = ResourceIdentifiersSchema.parse(resource.resourceIdentifiers);
+	const resourcePlatform = resource.resourcePlatform ?? null;
+	const identifiers = ResourceIdentifiersSchema.parse(resource.resourceIdentifiers ?? []);
 	if (
-		resource.resourcePlatform !== null
-			? !(RESOURCE_PLATFORM_KINDS[resource.resourcePlatform] as readonly string[]).includes(resource.kind) ||
+		resourcePlatform !== null
+			? !(RESOURCE_PLATFORM_KINDS[resourcePlatform] as readonly string[]).includes(resource.kind) ||
 				!identifiers.length ||
-				identifiers.some(({ scheme }) => scheme !== resource.resourcePlatform)
+				identifiers.some(({ scheme }) => scheme !== resourcePlatform)
 			: resource.kind === 'paper'
 				? !identifiers.length || identifiers.some((identifier) => !isPaperIdentifierScheme(identifier.scheme))
 				: identifiers.length > 0
 	) {
 		throw new NonRetryableError('Resource identifiers do not match its identity');
 	}
-	if (resource.resourcePlatform === 'youtube' ? !resource.youtube : resource.youtube !== undefined) {
+	if (resourcePlatform === 'youtube' ? !resource.youtube : resource.youtube !== undefined) {
 		throw new NonRetryableError('YouTube data requires a YouTube video Resource');
 	}
-	const resolvedUrl = resolveResourceUrl(resource.url);
-	if (resource.url !== null && !resolvedUrl) throw new NonRetryableError('Resource URL must be HTTP(S) without credentials');
-	const subject = resolveResourceUrl(resource.subjectUrl);
-	if (resource.subjectUrl !== null && !subject) throw new NonRetryableError('Subject URL must be HTTP(S) without credentials');
+	const url = resource.url ?? null;
+	const resolvedUrl = resolveResourceUrl(url);
+	if (url !== null && !resolvedUrl) throw new NonRetryableError('Resource URL must be HTTP(S) without credentials');
+	const subjectUrl = resource.subjectUrl ?? null;
+	const subject = resolveResourceUrl(subjectUrl);
+	if (subjectUrl !== null && !subject) throw new NonRetryableError('Subject URL must be HTTP(S) without credentials');
 	const parsedDate = Date.parse(resource.publishedDate ?? '');
 	const publishedDate = Number.isNaN(parsedDate) ? (hints?.publishedDate ?? null) : new Date(parsedDate).toISOString();
 	// A date in the future is a provider error; the Resource was published by today at the latest.
 	const today = new Date().toISOString().slice(0, 10);
 	return {
 		...resource,
+		resourcePlatform,
+		resourceIdentifiers: identifiers,
 		title,
 		summary,
 		tree,
 		source,
-		resourceIdentifiers: identifiers,
-		creators: ResourceCreatorsSchema.parse(resource.creators),
+		fileType: resource.fileType ?? null,
+		previewImageUrl: resource.previewImageUrl ?? null,
+		subjectUrl,
+		creators: ResourceCreatorsSchema.parse(resource.creators ?? []),
 		kindMetadata,
 		publishedDate: publishedDate && publishedDate.slice(0, 10) > today ? new Date(today).toISOString() : publishedDate,
 		url: resolvedUrl?.url ?? null,

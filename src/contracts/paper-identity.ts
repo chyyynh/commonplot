@@ -12,6 +12,7 @@ const DOI_IN_TEXT_RE = /\b(?:https?:\/\/(?:dx\.)?doi\.org\/)?10\.\d{4,9}\/[^\S\n
 const ARXIV_IN_TEXT_RE =
 	/\b(?:arxiv(?:\.org\/(?:abs|html|pdf)\/|[.:\s]+)|corr[,\s]+(?:vol\.?\s*)?abs\/)((?:\d{4}\.\d{4,5}|[a-z][a-z0-9.-]*\/\d{7})(?:v\d+)?)\b/i;
 const ARXIV_DOI_PREFIX = '10.48550/arxiv.';
+export const arxivDoi = (arxivId: string) => `${ARXIV_DOI_PREFIX}${arxivId}`;
 const OPENALEX_ID_RE = /^(?:https?:\/\/openalex\.org\/)?(?:works\/)?(W\d+)\/?$/i;
 
 type PaperIdentifierScheme = (typeof PAPER_IDENTIFIER_SCHEMES)[number];

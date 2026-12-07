@@ -6,10 +6,10 @@ import { toString } from 'mdast-util-to-string';
 import { SKIP, visit } from 'unist-util-visit';
 import { z } from 'zod';
 import type { AcquiredResource } from '../contracts/acquired-resource';
-import { citeOf, cleanText, parseMarkdown, resourceBody } from '../contracts/markdown';
+import { citeOf, cleanText, parseMarkdown } from '../contracts/markdown';
 import { paperIdentityFromText } from '../contracts/paper-identity';
 import { parseReferenceCitation } from '../contracts/reference-citation';
-import { fetchOk, limitByteStream } from './response';
+import { fetchJson } from './response';
 
 /** A named version, so a PDF reads the same until this changes; `mistral-ocr-latest` moves without notice. */
 const OCR_MODEL = 'mistral-ocr-4-1';
@@ -89,23 +89,17 @@ export async function recognizePdf(apiKey: string, pdf: ReadableStream<Uint8Arra
 		await pdf.cancel('MISTRAL_API_KEY is not configured');
 		throw new NonRetryableError('MISTRAL_API_KEY is not configured');
 	}
-	const response = await fetchOk(OCR_URL, {
+	return fetchJson(OCR_URL, OcrDocumentSchema, {
 		label: 'Mistral OCR request',
 		timeoutMs: OCR_TIMEOUT_MS,
 		// An unreadable, oversized, unsupported or unauthenticated request stays so.
 		permanent: [400, 401, 403, 413, 415, 422],
+		maxBytes: MAX_OCR_RESPONSE_BYTES,
+		permanentLimit: true,
 		method: 'POST',
 		headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
 		body: ocrRequestBody(pdf, byteLength),
 	});
-	// The same PDF answers the same size again: one too large is no reason to retry, and would not be kept.
-	const tooLarge = () => new NonRetryableError(`Mistral OCR response exceeded ${MAX_OCR_RESPONSE_BYTES} bytes`);
-	if (Number(response.headers.get('content-length')) > MAX_OCR_RESPONSE_BYTES) {
-		await response.body?.cancel();
-		throw tooLarge();
-	}
-	if (!response.body) throw new Error('Mistral OCR response is empty');
-	return OcrDocumentSchema.parse(await new Response(limitByteStream(response.body, MAX_OCR_RESPONSE_BYTES, tooLarge)).json());
 }
 
 /** One picture of the body: the boxes Markdown sets side by side (a figure's panels) drawn as one. */
@@ -510,7 +504,7 @@ export function normalizeOcrPdf(document: OcrDocument, pictures: ReadonlyMap<str
 	const first = document.pages[0];
 	const paperIdentifierText = [first?.header, first?.markdown, first?.footer].filter(Boolean).join('\n').slice(0, 20_000).trim() || null;
 	return {
-		tree: resourceBody(tree),
+		tree,
 		references,
 		title: firstPageTitle(document),
 		paperIdentifierText,

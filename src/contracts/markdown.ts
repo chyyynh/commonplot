@@ -499,6 +499,7 @@ function hastToMdast(hast: HastNodes, options: ToMdastOptions = {}): Root {
 	}) as Root;
 	withCarried(tree);
 	collapseNestedAttention(tree, new Set());
+	withoutSourceData(tree);
 	return tree;
 }
 

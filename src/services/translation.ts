@@ -56,14 +56,8 @@ type PlanAccumulator = {
 	targets: BlockTranslationTarget[];
 };
 
-class TranslationInvariantError extends Error {
-	readonly code: 'invalid-result';
-
-	constructor(code: TranslationInvariantError['code'], message: string) {
-		super(message);
-		this.code = code;
-		this.name = 'TranslationInvariantError';
-	}
+class InvalidSegmentError extends Error {
+	override readonly name = 'InvalidSegmentError';
 }
 
 function isParent(node: Nodes): node is Parents {
@@ -149,8 +143,8 @@ function encodePhrasing(children: readonly PhrasingContent[], ancestors: readonl
 	return text;
 }
 
-function invalidResult(segment: TranslationSegment, message: string): TranslationInvariantError {
-	return new TranslationInvariantError('invalid-result', `Translated segment ${segment.id} ${message}`);
+function invalidResult(segment: TranslationSegment, message: string): InvalidSegmentError {
+	return new InvalidSegmentError(`Translated segment ${segment.id} ${message}`);
 }
 
 /** Rebuild a segment's phrasing from its tag syntax, restoring every source inline exactly once. */
@@ -245,6 +239,35 @@ function chunkPhrasing(children: readonly PhrasingContent[]): PhrasingContent[][
 	return chunks;
 }
 
+/** Separates edge whitespace and line breaks so chunks rejoin exactly and a break never ends a block. */
+function splitEdgeWhitespace(chunk: PhrasingContent[]) {
+	const body = structuredClone(chunk);
+	const leading: PhrasingContent[] = [];
+	const trailing: PhrasingContent[] = [];
+	while (body[0]?.type === 'break' || (body[0]?.type === 'text' && !body[0].value.trim())) leading.push(body.shift()!);
+	while (body.at(-1)?.type === 'break' || (body.at(-1)?.type === 'text' && !(body.at(-1) as Text).value.trim()))
+		trailing.unshift(body.pop()!);
+	const first = body[0];
+	if (first?.type === 'text') {
+		const space = first.value.slice(0, first.value.length - first.value.trimStart().length);
+		if (space) leading.push({ type: 'text', value: space });
+		first.value = first.value.slice(space.length);
+	}
+	const last = body.at(-1);
+	if (last?.type === 'text') {
+		const space = last.value.slice(last.value.trimEnd().length);
+		if (space) trailing.unshift({ type: 'text', value: space });
+		last.value = last.value.slice(0, last.value.length - space.length);
+	}
+	return { leading, body, trailing };
+}
+
+function encodeChunk(chunk: PhrasingContent[], block: ProseBlock) {
+	const split = splitEdgeWhitespace(chunk);
+	const encoding: Encoding = { ambiguous: false, atoms: {}, inlines: {}, nextId: 1 };
+	return { ...split, encoding, text: encodePhrasing(split.body, [block], encoding) };
+}
+
 function planProseBlock(block: ProseBlock, heading: string | null, accumulator: PlanAccumulator): void {
 	if (!containsTranslatableText(block)) return;
 	const translationContext = heading && block.type !== 'heading' ? `Heading: ${heading}`.slice(0, MAX_CONTEXT_CHARACTERS) : null;
@@ -254,30 +277,10 @@ function planProseBlock(block: ProseBlock, heading: string | null, accumulator: 
 		if (previous && 'source' in previous) for (const node of nodes) appendNode(previous.source, node);
 		else if (nodes.length) parts.push({ source: nodes });
 	};
-	const encodedLength = encodePhrasing(block.children, [block], { ambiguous: false, atoms: {}, inlines: {}, nextId: 1 }).length;
-	const chunks = encodedLength <= MAX_SEGMENT_CHARACTERS ? [block.children] : chunkPhrasing(block.children);
-	for (const chunk of chunks) {
-		// Edge whitespace and line breaks stay with the source: chunks rejoin exactly, and a break cannot end a block.
-		const body = structuredClone(chunk);
-		const leading: PhrasingContent[] = [];
-		const trailing: PhrasingContent[] = [];
-		while (body[0]?.type === 'break' || (body[0]?.type === 'text' && !body[0].value.trim())) leading.push(body.shift()!);
-		while (body.at(-1)?.type === 'break' || (body.at(-1)?.type === 'text' && !(body.at(-1) as Text).value.trim()))
-			trailing.unshift(body.pop()!);
-		const first = body[0];
-		if (first?.type === 'text') {
-			const space = first.value.slice(0, first.value.length - first.value.trimStart().length);
-			if (space) leading.push({ type: 'text', value: space });
-			first.value = first.value.slice(space.length);
-		}
-		const last = body.at(-1);
-		if (last?.type === 'text') {
-			const space = last.value.slice(last.value.trimEnd().length);
-			if (space) trailing.unshift({ type: 'text', value: space });
-			last.value = last.value.slice(0, last.value.length - space.length);
-		}
-		const encoding: Encoding = { ambiguous: false, atoms: {}, inlines: {}, nextId: 1 };
-		const text = encodePhrasing(body, [block], encoding);
+	const whole = encodeChunk(block.children, block);
+	const encoded =
+		whole.text.length <= MAX_SEGMENT_CHARACTERS ? [whole] : chunkPhrasing(block.children).map((chunk) => encodeChunk(chunk, block));
+	for (const { leading, body, trailing, encoding, text } of encoded) {
 		keepSource(leading);
 		if (encoding.ambiguous || !body.some((node) => containsTranslatableText(node, [block]))) {
 			keepSource(body);
@@ -356,9 +359,7 @@ type TranslationDocument = Readonly<{ id: string; title: string; summary: string
 const TRANSLATION_CONCURRENCY = 40;
 
 /** A failure's short reason, for logs and stored translation states. */
-export function failureReason(error: unknown): string {
-	return error instanceof TranslationInvariantError ? error.code : error instanceof Error ? error.name : 'unknown';
-}
+export const failureReason = (error: unknown): string => (error instanceof Error ? error.name : 'unknown');
 
 // Content: checkpointed segment batches
 
@@ -406,32 +407,22 @@ Format contract:
 - Output only the schema's result, with no explanation or extra paragraph, and never drop body text. Proper nouns, product names or single letters that need no translation stay as written.`;
 }
 
+const translationTarget = (name: string, style: string, locale: Record<string, string>) => ({
+	system: translationSystemPrompt(name, style),
+	locale,
+	description: `Complete, faithful, naturally edited ${name} prose blocks keyed by exact input segment IDs.`,
+});
+
 /** How a document is translated into each content translation language: its system prompt and how the batch names it. */
 const TRANSLATION_TARGETS = {
-	'zh-Hant': {
-		system: translationSystemPrompt('Taiwan Traditional Chinese', ZH_HANT_STYLE),
-		locale: { targetLocale: 'zh-Hant', editorialVariant: 'zh-TW' },
-		description: 'Complete, faithful, naturally edited Taiwan Traditional Chinese prose blocks keyed by exact input segment IDs.',
-	},
-	en: {
-		system: translationSystemPrompt('English', 'Use standard English punctuation and spacing.'),
-		locale: { targetLocale: 'en' },
-		description: 'Complete, faithful, naturally edited English prose blocks keyed by exact input segment IDs.',
-	},
-	ja: {
-		system: translationSystemPrompt(
-			'Japanese',
-			'Write natural Japanese in the register of the original (である調 for articles, です・ます調 where the original addresses the reader), with full-width punctuation (、。「」『』（）) and no spaces between Japanese words; keep normal spaces inside Latin phrases. Never write Chinese.',
-		),
-		locale: { targetLocale: 'ja' },
-		description: 'Complete, faithful, naturally edited Japanese prose blocks keyed by exact input segment IDs.',
-	},
-} as const satisfies Record<ContentTranslationLang, { system: string; locale: Record<string, string>; description: string }>;
-
-/** Only malformed model output is retried segment by segment; transport/capacity failures retry the same durable batch. */
-function isTranslationFormatError(error: unknown): boolean {
-	return error instanceof AiOutputError || error instanceof TranslationInvariantError;
-}
+	'zh-Hant': translationTarget('Taiwan Traditional Chinese', ZH_HANT_STYLE, { targetLocale: 'zh-Hant', editorialVariant: 'zh-TW' }),
+	en: translationTarget('English', 'Use standard English punctuation and spacing.', { targetLocale: 'en' }),
+	ja: translationTarget(
+		'Japanese',
+		'Write natural Japanese in the register of the original (である調 for articles, です・ます調 where the original addresses the reader), with full-width punctuation (、。「」『』（）) and no spaces between Japanese words; keep normal spaces inside Latin phrases. Never write Chinese.',
+		{ targetLocale: 'ja' },
+	),
+} as const satisfies Record<ContentTranslationLang, ReturnType<typeof translationTarget>>;
 
 /** Each segment's verified translation, or null where the model broke its tags; the rest of the batch still lands. */
 type BatchTranslations = Readonly<Record<string, string | null>>;
@@ -506,7 +497,7 @@ async function translateBatch(
 				decodeSegment(segment, translated);
 				return [segment.id, translated];
 			} catch (error) {
-				if (!isTranslationFormatError(error)) throw error;
+				if (!(error instanceof InvalidSegmentError)) throw error;
 				console.warn({
 					tag: 'RESOURCE_TRANSLATION',
 					event: 'translation_segment_rejected',
@@ -551,7 +542,7 @@ async function translateDurableBatch(
 							}
 						: {}),
 				});
-				if (!isTranslationFormatError(error)) throw error;
+				if (!(error instanceof AiOutputError)) throw error;
 				// Persist the format failure so replay goes straight to its segments' retries.
 				return Object.fromEntries(batch.segments.map(({ id }) => [id, null]));
 			}
