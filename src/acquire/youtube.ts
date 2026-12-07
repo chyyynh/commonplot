@@ -201,7 +201,7 @@ export async function stageYouTubeAcquisition(env: CoreEnv, step: WorkflowStep, 
 	const lines = captions && buildTranscriptLines(captions.cues);
 	return {
 		...video,
-		tree: lines?.length ? transcriptTree(lines) : plainTextTree(video.summary),
+		tree: lines?.length ? transcriptTree(lines, chapters) : plainTextTree(video.summary),
 		youtube: { lines, chapters },
 	} satisfies PlatformResource & { youtube: YouTubeTranscript };
 }
