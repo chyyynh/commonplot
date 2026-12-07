@@ -251,13 +251,18 @@ async function writeCanonicalResource(
 		previousBody = bodies[0] ?? null;
 		if (resource.youtube && bodies[0]?.hasTranscript && !resource.youtube.lines?.length)
 			throw new NonRetryableError('YouTube reacquisition returned no captions for an existing transcript');
-		// Clean replaced keys and creators before the write CTE so inserts never collide with deleted rows in the same snapshot.
+		// Clear what the write CTE replaces in a statement of its own: the CTE's inserts share one snapshot with any delete
+		// beside them, so they would collide with the rows it removes.
 		await db.execute(sql`
 			WITH cleared_keys AS (
 				DELETE FROM resource_keys WHERE resource_id = ${resourceId}::uuid AND scheme NOT IN ('url', 'hackernews')
 			), cleared_preferred AS (
 				UPDATE resource_keys SET preferred = false
 				WHERE resource_id = ${resourceId}::uuid AND scheme = 'url' AND preferred AND value IS DISTINCT FROM ${resource.normalizedUrl}
+			), cleared_references AS (
+				DELETE FROM resource_references WHERE resource_id = ${resourceId}::uuid
+			), cleared_links AS (
+				DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid
 			)
 			DELETE FROM resource_creators WHERE resource_id = ${resourceId}::uuid
 		`);
@@ -291,10 +296,6 @@ async function writeCanonicalResource(
 					      WHERE id = ${resourceId}::uuid`
 			}
 			RETURNING id, kind, url, original_lang, file_type, resource_platform, subject_resource_id, committed_seq, text_hash
-		), cleared_references AS (
-			DELETE FROM resource_references WHERE resource_id = ${resourceId}::uuid AND ${existing}::boolean
-		), cleared_links AS (
-			DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid AND ${existing}::boolean
 		), written_content AS (
 			INSERT INTO resource_content (resource_id, tree, characters, next_block_id, transcript, chapters)
 			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content), ${body.next}::integer,

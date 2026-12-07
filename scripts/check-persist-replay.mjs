@@ -38,7 +38,19 @@ for (const id of users)
 		sql`INSERT INTO "user" (id, name, email, username, "emailVerified") VALUES (${id}, 'U', ${`${id}@example.test`}, ${id}, true)`,
 	);
 const url = `https://example.com/${tag}`;
-const body = (text) => ({ type: 'root', children: [{ type: 'paragraph', children: [{ type: 'text', value: text }] }] });
+// A link in every body: writing a Resource again replaces its links, which must not collide with the ones it had.
+const body = (text) => ({
+	type: 'root',
+	children: [
+		{
+			type: 'paragraph',
+			children: [
+				{ type: 'text', value: `${text}, after ` },
+				{ type: 'link', url: `https://example.org/${tag}/cited`, children: [{ type: 'text', value: 'a cited page' }] },
+			],
+		},
+	],
+});
 const hosted = (text) => ({
 	...normalizeAcquiredResource({
 		kind: 'blog',
