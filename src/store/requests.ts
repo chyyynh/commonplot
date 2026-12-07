@@ -1,14 +1,14 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { LIST_ONCE_MONITOR_KINDS } from '../contracts/monitors';
-import { IMPORT_WORKFLOW_PREFIX, type RequestTarget, type ResourceProcessingTarget } from '../contracts/processing-target';
+import type { RequestTarget, ResourceProcessingTarget } from '../contracts/processing-target';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { lockKeys, READABLE_ORIGINAL_SQL } from './db';
 
 /**
  * Who asked for a Resource. A monitor and a subject carrier ask once per URL; a user's import names its own request
- * id, which is the UUID in Web's handle for it, and records who asked. Where it is filed and what the inbox shows are
- * Web's own record of the import, which reads its progress from this row.
+ * id and records who asked. Where it is filed and what the inbox shows are Web's own record of the import, which reads
+ * its progress from this row.
  */
 type Requester =
 	| Readonly<{ requester: 'monitor'; monitorId: string }>
@@ -37,7 +37,7 @@ export type RequestLead = Readonly<{ id: string; workflowId: string; params: Res
 const MONITOR_RETRY = sql`interval '1 day'`;
 /** A monitor's entry that failed this often is left failed; a monitor listing it again still revives it. */
 const MONITOR_RETRY_ATTEMPTS = 4;
-/** A lead whose workflow is quiet this long is checked; a waiting request this long without a lead takes over. */
+/** A lead quiet this long is failed as timed out; a waiting request this long without a lead takes over. */
 const STALE_REQUEST = sql`interval '10 minutes'`;
 
 const REQUEST_COLUMNS = sql`id::text, target_key AS "targetKey", requester, url, stored_object_id::text AS "storedObjectId",
@@ -57,9 +57,13 @@ function requestKey(target: RequestTarget): string | null {
 	}
 }
 
-/** Records the request, or returns it again when already recorded; null when it is not waiting for an acquisition. */
+/**
+ * Records the request and claims lead in one statement when no acquisition is already in flight for its key.
+ * Run under the key's lock; returns the row only when it leads a pending acquisition.
+ */
 async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { key: string }) {
 	const { target } = request;
+	const id = request.requester === 'user' ? request.id : crypto.randomUUID();
 	const objectId = target.kind === 'storedBlob' ? target.objectId : null;
 	const hints =
 		target.kind === 'draft'
@@ -68,7 +72,6 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 				? { ...(target.force ? { force: true } : {}), ...(target.rederive ? { rederive: true } : {}) }
 				: null;
 	const columns = {
-		id: request.requester === 'user' ? request.id : null,
 		url: target.kind === 'draft' ? target.url : null,
 		hints: hints === null ? null : JSON.stringify(hints),
 		monitorId: request.requester === 'monitor' ? request.monitorId : null,
@@ -77,50 +80,40 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 		resourceId: target.kind === 'reacquire' ? target.resourceId : null,
 		userId: request.requester === 'user' ? request.userId : null,
 	};
-	// A monitor and a carrier ask for a URL once: asking again revives only a failed or settled request. Web redispatching
-	// an import finds the request it already recorded.
-	// A revived request waits again: its old workflow is settled, and claimLead gives it a fresh one.
 	const { rows } = await tx.execute<RequestRow>(sql`
+		WITH active_lead AS (
+			SELECT 1 FROM resource_requests
+			WHERE target_key = ${request.key} AND status = 'pending' AND workflow_id IS NOT NULL
+		)
 		INSERT INTO resource_requests
 			(id, target_key, url, stored_object_id, hints, requester, monitor_id, parent_resource_id, parent_revision, resource_id,
-			 user_id)
+			 user_id, workflow_id)
 		VALUES (
-			COALESCE(${columns.id}::uuid, gen_random_uuid()), ${request.key}, ${columns.url}, ${objectId}::uuid, ${columns.hints}::jsonb,
+			${id}::uuid, ${request.key}, ${columns.url}, ${objectId}::uuid, ${columns.hints}::jsonb,
 			${request.requester}, ${columns.monitorId}::uuid, ${columns.parentResourceId}::uuid, ${columns.parentRevision}::integer,
-			${columns.resourceId}::uuid, ${columns.userId}
+			${columns.resourceId}::uuid, ${columns.userId},
+			CASE WHEN NOT EXISTS (SELECT 1 FROM active_lead) THEN 'rq-' || ${id} || '-a0' END
 		)
 		${
 			request.requester === 'monitor'
 				? sql`ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO UPDATE SET
-					(status, workflow_id, url, hints, error, retry_after, quality_score, updated_at) = ('pending', NULL, EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW())
+					(status, url, hints, error, retry_after, quality_score, updated_at) = ('pending', EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW()),
+					workflow_id = CASE WHEN NOT EXISTS (SELECT 1 FROM active_lead) THEN 'rq-' || resource_requests.id::text || '-a' || resource_requests.attempts END
 					WHERE resource_requests.status = 'failed'`
 				: request.requester === 'subject'
 					? sql`ON CONFLICT (parent_resource_id, target_key) WHERE requester = 'subject' DO UPDATE SET
-						(status, workflow_id, parent_revision, url, hints, resource_id, error, retry_after, updated_at) =
-						('pending', NULL, EXCLUDED.parent_revision, EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW())
+						(status, parent_revision, url, hints, resource_id, error, retry_after, updated_at) =
+						('pending', EXCLUDED.parent_revision, EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW()),
+						workflow_id = CASE WHEN NOT EXISTS (SELECT 1 FROM active_lead) THEN 'rq-' || resource_requests.id::text || '-a' || resource_requests.attempts END
 						WHERE resource_requests.status <> 'pending'`
-					: sql`ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id`
+					: sql`ON CONFLICT (id) DO UPDATE SET
+						workflow_id = COALESCE(resource_requests.workflow_id, EXCLUDED.workflow_id)
+						WHERE resource_requests.status = 'pending'`
 		}
 		RETURNING ${REQUEST_COLUMNS}
 	`);
 	const row = rows[0];
-	return row?.status === 'pending' ? row : null;
-}
-
-/** Makes a waiting request the lead of its key's acquisition, unless one is already in flight. Run under the key's lock. */
-async function claimLead(tx: NodePgDatabase, row: RequestRow) {
-	// Web's handle for an import is fixed by Web; Core's own requests get a fresh workflow per attempt.
-	const workflowId = row.requester === 'user' ? `${IMPORT_WORKFLOW_PREFIX}${row.id}` : `rq-v1-${row.id}-${crypto.randomUUID().slice(0, 8)}`;
-	const { rows } = await tx.execute<RequestRow>(sql`
-		UPDATE resource_requests SET workflow_id = ${workflowId}, updated_at = NOW()
-		WHERE id = ${row.id}::uuid AND status = 'pending' AND workflow_id IS NULL
-		  AND NOT EXISTS (
-			SELECT 1 FROM resource_requests lead
-			WHERE lead.target_key = ${row.targetKey} AND lead.status = 'pending' AND lead.workflow_id IS NOT NULL
-		  )
-		RETURNING ${REQUEST_COLUMNS}
-	`);
-	return rows[0] ?? null;
+	return row?.status === 'pending' && row.workflowId ? row : null;
 }
 
 /** A lead and what its workflow acquires; no params when a resync's Resource was deleted meanwhile. */
@@ -145,8 +138,7 @@ function toLead(row: RequestRow): RequestLead {
 
 /**
  * Records requests, each joining the acquisition already in flight for its key or leading a new one. Returns the leads,
- * whose workflows the caller starts; starting one again is harmless, and a lead whose workflow never started is restarted
- * by `reconcileRequests`.
+ * whose workflows the caller starts; starting one again is harmless.
  */
 export async function recordRequests(db: NodePgDatabase, requests: readonly ResourceRequest[]): Promise<RequestLead[]> {
 	const keyed = requests.flatMap((request) => {
@@ -162,8 +154,7 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
 		);
 		const leads: RequestLead[] = [];
 		for (const request of keyed) {
-			const row = await recordRequest(tx, request);
-			const lead = row && (row.workflowId ? row : await claimLead(tx, row));
+			const lead = await recordRequest(tx, request);
 			if (lead) leads.push(toLead(lead));
 		}
 		return leads;
@@ -197,20 +188,29 @@ export async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: num
 	return db.transaction(async (tx) => {
 		const keys = [...new Set(due.map(({ targetKey }) => targetKey))];
 		await lockKeys(tx, 'commonplot:request:', keys);
-		// Under the keys' locks: a request a monitor revived meanwhile is no longer failed and stays as it is.
+		// Under the keys' locks: revive due failed rows and elect one lead per key that has no active lead.
 		const { rows } = await tx.execute<RequestRow>(sql`
-			UPDATE resource_requests SET
-				(status, workflow_id, error, retry_after, quality_score, updated_at) = ('pending', NULL, NULL, NULL, NULL, NOW())
-			WHERE requester = 'monitor' AND status = 'failed' AND retry_after <= NOW() AND attempts < ${MONITOR_RETRY_ATTEMPTS}
-			  AND monitor_id IN (SELECT id FROM monitors WHERE kind = ANY(${sql.param([...LIST_ONCE_MONITOR_KINDS])}::text[])) AND target_key = ANY(${sql.param(keys)}::text[])
-			RETURNING ${REQUEST_COLUMNS}
+			WITH candidates AS (
+				SELECT id, target_key, attempts,
+				       row_number() OVER (PARTITION BY target_key ORDER BY created_at) AS rn,
+				       EXISTS (
+				           SELECT 1 FROM resource_requests lead
+				           WHERE lead.target_key = resource_requests.target_key AND lead.status = 'pending' AND lead.workflow_id IS NOT NULL
+				       ) AS has_lead
+				FROM resource_requests
+				WHERE requester = 'monitor' AND status = 'failed' AND retry_after <= NOW() AND attempts < ${MONITOR_RETRY_ATTEMPTS}
+				  AND monitor_id IN (SELECT id FROM monitors WHERE kind = ANY(${sql.param([...LIST_ONCE_MONITOR_KINDS])}::text[]))
+				  AND target_key = ANY(${sql.param(keys)}::text[])
+			)
+			UPDATE resource_requests req SET
+				(status, error, retry_after, quality_score, updated_at) = ('pending', NULL, NULL, NULL, NOW()),
+				workflow_id = CASE WHEN candidates.rn = 1 AND NOT candidates.has_lead THEN 'rq-' || candidates.id::text || '-a' || candidates.attempts END
+			FROM candidates
+			WHERE req.id = candidates.id
+			RETURNING req.id::text, req.target_key AS "targetKey", req.requester, req.url, req.stored_object_id::text AS "storedObjectId",
+			          req.resource_id::text AS "resourceId", req.hints, req.workflow_id AS "workflowId", req.status
 		`);
-		const leads: RequestLead[] = [];
-		for (const row of rows) {
-			const lead = await claimLead(tx, row);
-			if (lead) leads.push(toLead(lead));
-		}
-		return leads;
+		return rows.filter((row) => row.workflowId).map(toLead);
 	});
 }
 
@@ -247,7 +247,7 @@ async function lockLeadKey(tx: NodePgDatabase, requestId: string): Promise<strin
 
 /**
  * In the transaction that wrote or kept the Resource: settles every request waiting on the lead's key; a fulfilled monitor
- * request records where the Resource was discovered. A carrier whose text is unchanged gains it as its subject. Returns
+ * request records where the Resource was discovered. A carrier whose revision is unchanged gains it as its subject. Returns
  * the carriers that gained the subject, and the user imports Web saves next.
  */
 export async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, qualityScore: number | null = null) {
@@ -348,25 +348,40 @@ export async function judgeMonitorRequests(db: NodePgDatabase, requestId: string
 	});
 }
 
-/** Leads whose workflow has been quiet a while, touched so the next sweep checks others first. */
-export async function claimStaleLeads(db: NodePgDatabase, limit: number) {
-	const { rows } = await db.execute<RequestRow>(sql`
-		UPDATE resource_requests SET updated_at = NOW()
-		WHERE id IN (
-			SELECT id FROM resource_requests
-			WHERE status = 'pending' AND workflow_id IS NOT NULL AND updated_at < NOW() - ${STALE_REQUEST}
-			ORDER BY updated_at LIMIT ${limit}
-			FOR UPDATE SKIP LOCKED
-		)
-		RETURNING ${REQUEST_COLUMNS}
+/** Fails leads quiet past `STALE_REQUEST` along with every request waiting on their keys. */
+export async function failStaleLeads(db: NodePgDatabase, limit: number): Promise<number> {
+	const { rows: stale } = await db.execute<{ targetKey: string }>(sql`
+		SELECT target_key AS "targetKey" FROM resource_requests
+		WHERE status = 'pending' AND workflow_id IS NOT NULL AND updated_at < NOW() - ${STALE_REQUEST}
+		ORDER BY updated_at LIMIT ${limit}
 	`);
-	return rows.map(toLead);
+	if (!stale.length) return 0;
+	return db.transaction(async (tx) => {
+		const keys = [...new Set(stale.map(({ targetKey }) => targetKey))];
+		await lockKeys(tx, 'commonplot:request:', keys);
+		const { rows } = await tx.execute<{ id: string }>(sql`
+			WITH timed_out AS (
+				SELECT target_key FROM resource_requests
+				WHERE target_key = ANY(${sql.param(keys)}::text[])
+				  AND status = 'pending' AND workflow_id IS NOT NULL AND updated_at < NOW() - ${STALE_REQUEST}
+			)
+			UPDATE resource_requests SET
+				status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
+				attempts = attempts + 1,
+				error = 'Acquisition timed out',
+				updated_at = NOW(),
+				retry_after = CASE WHEN requester = 'monitor' THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
+			WHERE status = 'pending' AND target_key IN (SELECT target_key FROM timed_out)
+			RETURNING id::text
+		`);
+		return rows.length;
+	});
 }
 
 /** Requests still waiting after their lead settled without them, such as behind a superseded upload; one per key takes over. */
-export async function promoteOrphanRequests(db: NodePgDatabase, limit: number) {
-	const { rows } = await db.execute<RequestRow>(sql`
-		SELECT DISTINCT ON (target_key) ${REQUEST_COLUMNS} FROM resource_requests waiting
+export async function promoteOrphanRequests(db: NodePgDatabase, limit: number): Promise<RequestLead[]> {
+	const { rows: orphans } = await db.execute<{ id: string; targetKey: string }>(sql`
+		SELECT DISTINCT ON (target_key) id::text, target_key AS "targetKey" FROM resource_requests waiting
 		WHERE status = 'pending' AND workflow_id IS NULL AND resource_id IS NULL AND updated_at < NOW() - ${STALE_REQUEST}
 		  AND NOT EXISTS (
 			SELECT 1 FROM resource_requests lead
@@ -374,18 +389,25 @@ export async function promoteOrphanRequests(db: NodePgDatabase, limit: number) {
 		  )
 		ORDER BY target_key, created_at LIMIT ${limit}
 	`);
-	if (!rows.length) return [];
+	if (!orphans.length) return [];
 	return db.transaction(async (tx) => {
 		await lockKeys(
 			tx,
 			'commonplot:request:',
-			rows.map(({ targetKey }) => targetKey),
+			orphans.map(({ targetKey }) => targetKey),
 		);
-		const leads: RequestLead[] = [];
-		for (const row of rows) {
-			const lead = await claimLead(tx, row);
-			if (lead) leads.push(toLead(lead));
-		}
-		return leads;
+		const { rows } = await tx.execute<RequestRow>(sql`
+			UPDATE resource_requests req SET
+				workflow_id = 'rq-' || req.id::text || '-a' || req.attempts,
+				updated_at = NOW()
+			WHERE req.id = ANY(${sql.param(orphans.map(({ id }) => id))}::uuid[])
+			  AND req.status = 'pending' AND req.workflow_id IS NULL
+			  AND NOT EXISTS (
+				SELECT 1 FROM resource_requests lead
+				WHERE lead.target_key = req.target_key AND lead.status = 'pending' AND lead.workflow_id IS NOT NULL
+			  )
+			RETURNING ${REQUEST_COLUMNS}
+		`);
+		return rows.map(toLead);
 	});
 }

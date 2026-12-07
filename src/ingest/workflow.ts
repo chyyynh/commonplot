@@ -142,7 +142,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		step: WorkflowStep,
 		run: IngestRun,
 	): Promise<ResourceProcessingOutput> {
-		const loaded = await this.loadInput(target, instanceId, step);
+		const loaded = await this.loadInput(target, step);
 		if (!loaded) return { outcome: 'superseded' };
 		// An uploaded PDF identified as a paper publishes that paper, read from the upload.
 		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, loaded.input, instanceId);
@@ -234,7 +234,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	 */
 	private async loadInput(
 		target: ResourceProcessingTarget,
-		instanceId: string,
 		step: WorkflowStep,
 	): Promise<{ input: AcquisitionInput; fence?: number } | null> {
 		switch (target.kind) {
@@ -252,7 +251,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			case 'storedBlob': {
 				// Web owns the upload: it confirms this attempt and describes the bytes. Core only rechecks, when it commits, that the object is still ready.
 				const upload = await step.do('start-owned-pdf-attempt-v2', async () => {
-					const verified = await this.env.APP.verifyStoredBlobProcessing(target.objectId, instanceId);
+					const verified = await this.env.APP.verifyStoredBlobProcessing(target.objectId, target.requestId);
 					return verified && { contentHash: verified.contentHash, fileName: verified.fileName };
 				});
 				if (upload) return { input: { kind: 'storedPdf', objectId: target.objectId, pdf: upload } };

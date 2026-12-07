@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { stagePaperPage } from './acquire/paper/pdf';
 import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
-import { IMPORT_WORKFLOW_PREFIX, ResourceImportDispatchSchema } from './contracts/processing-target';
+import { ResourceImportDispatchSchema } from './contracts/processing-target';
 import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
 import { matchEntities } from './derive/entities';
 import { rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
@@ -76,9 +76,8 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	 * attempt before provider execution. Web keeps the import itself, reads its progress from the request and files its Resource.
 	 */
 	async dispatchResourceImport(input: z.input<typeof ResourceImportDispatchSchema>): Promise<void> {
-		const { workflowId, userId, payload } = ResourceImportDispatchSchema.parse(input);
-		const id = workflowId.slice(IMPORT_WORKFLOW_PREFIX.length);
-		await withCoreDb(this.env, (db) => admitRequests(db, [{ requester: 'user', id, userId, target: payload }]));
+		const { requestId, userId, payload } = ResourceImportDispatchSchema.parse(input);
+		await withCoreDb(this.env, (db) => admitRequests(db, [{ requester: 'user', id: requestId, userId, target: payload }]));
 	}
 
 	/** What Web's ready imports show for their cards and content translations, by Resource. */

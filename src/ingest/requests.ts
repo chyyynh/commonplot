@@ -1,12 +1,12 @@
-// The admission ledger's side effects: each request's lead starts the one workflow its key needs, and a sweep restarts
-// or settles leads whose workflow went missing.
+// The admission ledger's side effects: each request's lead starts the one workflow its key needs, and a sweep settles
+// timed-out leads, promotes orphaned waiters, and revives failed list-once monitor entries.
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { SourceResourceDraftSchema, type SourceResourceDraft } from '../contracts/processing-target';
 import { resolveResourceUrl } from '../contracts/resource-url';
-import { coreExports, createInstances, runState } from '../exports.ts';
+import { coreExports, createInstances } from '../exports.ts';
 import {
-	claimStaleLeads,
 	failRequests,
+	failStaleLeads,
 	promoteOrphanRequests,
 	recordFulfilledMonitorRequests,
 	recordRequests,
@@ -90,34 +90,19 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 }
 
 /**
- * Cron sweep: a lead whose workflow never started is started, one that ended without settling its requests fails them,
- * waiting requests a settled lead left behind take over, and a monitor's failed entries are asked for again once their
- * wait is over.
+ * Cron sweep: fails leads silent past the timeout (no control-plane polling), promotes waiting requests left without
+ * a lead, and revives failed list-once monitor entries whose wait is over.
  */
 export async function reconcileRequests(db: NodePgDatabase) {
-	const stale = await claimStaleLeads(db, SWEEP_BATCH);
-	const restarts: RequestLead[] = [];
-	await Promise.all(
-		stale.map(async (lead) => {
-			try {
-				const state = await runState(coreExports.ResourceProcessingV2Workflow, lead.workflowId);
-				if (state === 'absent') restarts.push(lead);
-				else if (state === 'ended') await failRequests(db, lead.id, 'Workflow ended without settling its request');
-			} catch (error) {
-				// Unanswered: the lead is checked again on a later sweep.
-				console.warn({ tag: 'REQUEST', msg: 'Lead check failed', workflow_id: lead.workflowId, error: String(error) });
-			}
-		}),
-	);
+	const timedOut = await failStaleLeads(db, SWEEP_BATCH);
 	const promoted = await promoteOrphanRequests(db, SWEEP_BATCH);
 	const revived = await reviveFailedMonitorRequests(db, SWEEP_BATCH);
-	await startLeads(db, [...restarts, ...promoted, ...revived]);
-	if (stale.length || promoted.length || revived.length)
+	await startLeads(db, [...promoted, ...revived]);
+	if (timedOut || promoted.length || revived.length)
 		console.info({
 			tag: 'REQUEST',
 			msg: 'Request sweep',
-			checked: stale.length,
-			restarted: restarts.length,
+			timed_out: timedOut,
 			promoted: promoted.length,
 			revived: revived.length,
 		});

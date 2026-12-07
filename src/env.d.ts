@@ -12,7 +12,7 @@ declare global {
 		APP: CoreBindings['APP'] &
 			Rpc.Provider<{
 				saveImportedResources(requestIds: string[]): Promise<void>;
-				verifyStoredBlobProcessing(objectId: string, workflowId: string): Promise<StoredPdf | null>;
+				verifyStoredBlobProcessing(objectId: string, requestId: string): Promise<StoredPdf | null>;
 			}>;
 		/** The config types every Vectorize binding as the legacy index; this one is a V2 index. */
 		CORPUS_VECTORS: Vectorize;
