@@ -4,10 +4,9 @@ import type { ReadDocument } from '../contracts/acquired-resource';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { PDF_MIME } from '../contracts/storage-keys';
 import type { WorkCandidate } from '../services/crossref';
-import { askJev, mostLikely } from '../services/jev';
+import { askJev, JEV_TEXT_CHARS, JUDGE_STEP, mostLikely } from '../services/jev';
 import { errorMessage } from '../services/response';
 import { stepJson } from '../services/workflow-step';
-import { JEV_TEXT_CHARS, JUDGE_STEP } from './step';
 
 /** An error or bot-check page fails its acquisition only when Jev is this sure; a wrong guess would fail a real page. */
 const ERROR_PAGE_CONFIDENCE = 0.8;
@@ -67,11 +66,7 @@ export async function stageIdentify(
 		const source = document.url ? `URL: ${document.url}` : 'Uploaded file';
 		const state = `Title: ${document.title ?? ''}\n${source}\n\n${stringifyMarkdown(document.tree).slice(0, JEV_TEXT_CHARS)}`;
 		const { answers } = await askJev(env, { feature: 'resource-identification', processing_id: processingId }, state, questions);
-		const probabilities = (id: string) => {
-			const answer = answers[id];
-			return answer && 'probabilities' in answer ? answer.probabilities : {};
-		};
-		return { kind: probabilities('kind'), work: probabilities('work') };
+		return { kind: answers.kind?.probabilities ?? {}, work: answers.work?.probabilities ?? {} };
 	}).catch((error: unknown) => {
 		console.error({ tag: 'IDENTIFY', event: 'identify_failed', processing_id: processingId, error: errorMessage(error) });
 		return null;

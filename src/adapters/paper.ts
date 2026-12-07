@@ -19,7 +19,7 @@ import {
 } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
 import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from '../services/crossref';
-import { askJev } from '../services/jev';
+import { askJev, mostLikely } from '../services/jev';
 import { stagePdfDocument, storePublicPdfResponse } from '../services/pdf-service.ts';
 import { crawlerUserAgent, errorMessage, fetchOk, readBoundedResponseText } from '../services/response';
 import { stepJson } from '../services/workflow-step';
@@ -305,9 +305,7 @@ async function stageFullTextCheck(
 		const { answers } = await askJev(env, { feature: 'paper-full-text', processing_id: processingId }, state, {
 			identity: FULL_TEXT_QUESTION,
 		});
-		const identity = answers.identity;
-		const [picked = null] =
-			identity && 'probabilities' in identity ? Object.entries(identity.probabilities).sort((a, b) => b[1] - a[1])[0]! : [];
+		const [picked = null] = mostLikely(answers.identity?.probabilities ?? {}) ?? [];
 		return { picked };
 	}).catch((error: unknown) => {
 		console.error({ ...log, event: 'full_text_check_failed', error: errorMessage(error) });

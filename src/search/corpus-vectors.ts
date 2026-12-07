@@ -1,6 +1,17 @@
-import { RESOURCE_KINDS } from '../contracts/resource-kinds';
+import { RESOURCE_KINDS, type ResourceKind } from '../contracts/resource-kinds';
 import { coreGatewayOptions } from '../services/ai-model';
-import type { SearchDocument } from './search-index';
+
+export type SearchDocument = {
+	id: string;
+	kind: ResourceKind;
+	original_lang: string;
+	published_at: string | null;
+	source: string | null;
+	subject_id: string | null;
+	translations: Array<{ lang: string; title: string | null; summary: string | null; content: string | null }>;
+};
+
+export const vectorResourceId = (vectorId: string) => vectorId.slice(0, vectorId.indexOf(':'));
 
 // Postgres is canonical; CORPUS_VECTORS is its derived index. Every searchable Resource has one document vector
 // `<id>:d` (title, source, summaries) and its original text as chunk vectors `<id>:<n>`.
@@ -204,7 +215,7 @@ export type CorpusHit = { id: string; subjectId: string | null; score: number; p
 
 /** Vectorize returns at most 50 matches with metadata; one long Resource can fill several. */
 const QUERY_TOP_K = 50;
-const PASSAGES_PER_RESULT = 3;
+export const PASSAGES_PER_RESULT = 3;
 const PASSAGE_MAX_CHARS = 500;
 
 /** A one-line post matches a name it repeats as well as an article about it does; the article ranks first. */
@@ -231,7 +242,7 @@ export async function queryCorpusVectors(
 	});
 	const hits = new Map<string, CorpusHit>();
 	for (const match of matches) {
-		const id = match.id.slice(0, match.id.indexOf(':'));
+		const id = vectorResourceId(match.id);
 		const metadata = match.metadata ?? {};
 		const score = match.score * lengthWeight(Number(metadata.chars ?? 0));
 		const hit = hits.get(id) ?? {

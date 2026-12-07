@@ -236,15 +236,14 @@ export async function recordFulfilledMonitorRequests(
 /**
  * Settling takes the lead's key lock, as joining does: a request recorded meanwhile either sees the lead pending and is
  * settled with it here, or sees it settled and leads its own acquisition. Without it a joiner could commit after this
- * settle read the waiting rows, and wait with no lead.
+ * settle read the waiting rows, and wait with no lead. Returns the locked key so the next statement reads a fresh snapshot.
  */
-async function lockLeadKey(tx: NodePgDatabase, requestId: string) {
-	const { rows } = await tx.execute<{ key: string }>(sql`SELECT target_key AS key FROM resource_requests WHERE id = ${requestId}::uuid`);
-	await lockKeys(
-		tx,
-		'commonplot:request:',
-		rows.map(({ key }) => key),
-	);
+async function lockLeadKey(tx: NodePgDatabase, requestId: string): Promise<string | null> {
+	const { rows } = await tx.execute<{ key: string }>(sql`
+		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended('commonplot:request:' || target_key, 0))
+		FROM resource_requests WHERE id = ${requestId}::uuid
+	`);
+	return rows[0]?.key ?? null;
 }
 
 /**
@@ -252,55 +251,48 @@ async function lockLeadKey(tx: NodePgDatabase, requestId: string) {
  * request records where the Resource was discovered. A carrier whose text is unchanged gains it as its subject. Returns
  * the carriers that gained the subject, and the user imports Web saves next.
  */
-export async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string) {
-	await lockLeadKey(tx, requestId);
-	const { rows } = await tx.execute<{
-		id: string;
-		requester: Requester['requester'];
-		parentResourceId: string | null;
-		parentTextHash: string | null;
-	}>(sql`
-		SELECT waiting.id::text, waiting.requester,
-		       waiting.parent_resource_id::text AS "parentResourceId", waiting.parent_text_hash AS "parentTextHash"
-		FROM resource_requests lead
-		JOIN resource_requests waiting ON waiting.target_key = lead.target_key AND waiting.status = 'pending'
-		WHERE lead.id = ${requestId}::uuid
-		ORDER BY waiting.created_at
-		FOR UPDATE OF waiting
+export async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, qualityScore: number | null = null) {
+	const key = await lockLeadKey(tx, requestId);
+	if (!key) return { carriers: [], imports: [] };
+	const { rows } = await tx.execute<{ carriers: string[]; imports: string[] }>(sql`
+		WITH waiting AS MATERIALIZED (
+			SELECT id, requester, parent_resource_id, parent_text_hash
+			FROM resource_requests
+			WHERE target_key = ${key} AND status = 'pending'
+			ORDER BY created_at
+			FOR UPDATE
+		), alias_key AS (
+			-- The URL asked for finds this Resource next time, even when it redirected to another one.
+			INSERT INTO resource_keys (resource_id, scheme, value, preferred)
+			SELECT ${resourceId}::uuid, 'url', substr(${key}::text, 5), false
+			WHERE ${key}::text LIKE 'url:%'
+			ON CONFLICT (scheme, value) DO NOTHING
+		), carriers AS (
+			UPDATE resources resource SET subject_resource_id = ${resourceId}::uuid, updated_at = NOW()
+			FROM waiting
+			WHERE waiting.requester = 'subject'
+			  AND resource.id = waiting.parent_resource_id
+			  AND resource.text_hash = waiting.parent_text_hash
+			  AND ${READABLE_ORIGINAL_SQL}
+			  AND resource.id <> ${resourceId}::uuid
+			RETURNING resource.id
+		), fulfilled AS (
+			UPDATE resource_requests req SET
+				resource_id = ${resourceId}::uuid,
+				quality_score = COALESCE(${qualityScore}::real, req.quality_score),
+				updated_at = NOW(),
+				status = CASE WHEN req.requester = 'subject' AND NOT EXISTS (SELECT 1 FROM carriers c WHERE c.id = req.parent_resource_id)
+				              THEN 'failed' ELSE 'fulfilled' END,
+				error = CASE WHEN req.requester = 'subject' AND NOT EXISTS (SELECT 1 FROM carriers c WHERE c.id = req.parent_resource_id)
+				             THEN 'Subject carrier was reacquired or is no longer eligible' END
+			WHERE req.id IN (SELECT id FROM waiting)
+			RETURNING req.id::text, req.requester
+		)
+		SELECT
+			COALESCE((SELECT jsonb_agg(id::text) FROM carriers), '[]'::jsonb) AS carriers,
+			COALESCE((SELECT jsonb_agg(id) FROM fulfilled WHERE requester = 'user'), '[]'::jsonb) AS imports
 	`);
-	// The URL asked for finds this Resource next time, even when it redirected to another one.
-	await tx.execute(sql`
-		INSERT INTO resource_keys (resource_id, scheme, value, preferred)
-		SELECT resource.id, 'url', substr(lead.target_key, 5), false
-		FROM resource_requests lead JOIN resources resource ON resource.id = ${resourceId}::uuid
-		WHERE lead.id = ${requestId}::uuid AND lead.target_key LIKE 'url:%'
-		ON CONFLICT (scheme, value) DO NOTHING
-	`);
-	if (!rows.length) return { carriers: [], imports: [] };
-	const subjects = rows.filter(({ requester }) => requester === 'subject');
-	const carriers = subjects.length
-		? (
-				await tx.execute<{ id: string }>(sql`
-					UPDATE resources resource SET subject_resource_id = ${resourceId}::uuid, updated_at = NOW()
-					FROM jsonb_to_recordset(${JSON.stringify(subjects.map(({ parentResourceId, parentTextHash }) => ({ id: parentResourceId, hash: parentTextHash })))}::jsonb)
-					     AS parent(id uuid, hash text)
-					WHERE resource.id = parent.id AND resource.text_hash = parent.hash
-					  AND ${READABLE_ORIGINAL_SQL}
-					  AND resource.id <> ${resourceId}::uuid
-					RETURNING resource.id::text
-				`)
-			).rows.map(({ id }) => id)
-		: [];
-	await tx.execute(sql`
-		UPDATE resource_requests SET
-			resource_id = ${resourceId}::uuid, updated_at = NOW(),
-			status = CASE WHEN requester = 'subject' AND NOT (parent_resource_id = ANY(${sql.param(carriers)}::uuid[])) THEN 'failed'
-			              ELSE 'fulfilled' END,
-			error = CASE WHEN requester = 'subject' AND NOT (parent_resource_id = ANY(${sql.param(carriers)}::uuid[]))
-			             THEN 'Subject carrier was reacquired or is no longer eligible' END
-		WHERE id = ANY(${sql.param(rows.map(({ id }) => id))}::uuid[])
-	`);
-	return { carriers, imports: rows.flatMap(({ id, requester }) => (requester === 'user' ? [id] : [])) };
+	return rows[0] ?? { carriers: [], imports: [] };
 }
 
 /**
@@ -310,16 +302,18 @@ export async function fulfillRequests(tx: NodePgDatabase, requestId: string, res
  */
 export async function failRequests(db: NodePgDatabase, requestId: string, error: string, alone = false) {
 	await db.transaction(async (tx) => {
-		await lockLeadKey(tx, requestId);
+		const key = await lockLeadKey(tx, requestId);
+		if (!key) return;
 		await tx.execute(sql`
 		UPDATE resource_requests SET
 			status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
 			attempts = attempts + 1, error = LEFT(${error}, 500), updated_at = NOW(),
 			retry_after = CASE WHEN requester = 'monitor' THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
 		WHERE status = 'pending'
-		  AND (id = ${requestId}::uuid OR (${!alone} AND target_key = (
-			SELECT target_key FROM resource_requests WHERE id = ${requestId}::uuid AND status = 'pending'
-		  )))
+		  AND (id = ${requestId}::uuid OR (
+			${!alone}::boolean AND target_key = ${key}
+			AND EXISTS (SELECT 1 FROM resource_requests lead WHERE lead.id = ${requestId}::uuid AND lead.status = 'pending')
+		  ))
 		`);
 	});
 }
@@ -331,22 +325,27 @@ export async function failRequests(db: NodePgDatabase, requestId: string, error:
  */
 export async function judgeMonitorRequests(db: NodePgDatabase, requestId: string, quality: number, min: number) {
 	return db.transaction(async (tx) => {
-		const { rows } = await tx.execute<{ key: string }>(sql`SELECT target_key AS key FROM resource_requests WHERE id = ${requestId}::uuid`);
-		const key = rows[0]?.key;
+		const key = await lockLeadKey(tx, requestId);
 		if (!key) return [];
-		await lockKeys(tx, 'commonplot:request:', [key]);
-		const { rows: waiting } = await tx.execute<{ id: string; requester: Requester['requester']; monitorId: string | null }>(sql`
-			SELECT id::text, requester, monitor_id::text AS "monitorId" FROM resource_requests
-			WHERE target_key = ${key} AND status = 'pending' FOR UPDATE
+		const { rows } = await tx.execute<{ monitorId: string }>(sql`
+			WITH waiting AS MATERIALIZED (
+				SELECT id, requester, monitor_id FROM resource_requests
+				WHERE target_key = ${key} AND status = 'pending'
+				FOR UPDATE
+			), verdict AS (
+				SELECT ${quality}::real < ${min}::real AND count(*) > 0 AND bool_and(requester = 'monitor') AS rejected FROM waiting
+			), updated AS (
+				UPDATE resource_requests req SET
+					quality_score = ${quality}::real, updated_at = NOW(),
+					status = CASE WHEN verdict.rejected THEN 'rejected' ELSE req.status END,
+					attempts = req.attempts + CASE WHEN verdict.rejected THEN 1 ELSE 0 END
+				FROM verdict
+				WHERE req.id IN (SELECT id FROM waiting)
+				RETURNING req.monitor_id::text AS "monitorId", verdict.rejected
+			)
+			SELECT "monitorId" FROM updated WHERE rejected AND "monitorId" IS NOT NULL
 		`);
-		const rejected = quality < min && waiting.length > 0 && waiting.every(({ requester }) => requester === 'monitor');
-		await tx.execute(sql`
-			UPDATE resource_requests SET quality_score = ${quality}, updated_at = NOW(),
-				status = CASE WHEN ${rejected} THEN 'rejected' ELSE status END,
-				attempts = attempts + CASE WHEN ${rejected} THEN 1 ELSE 0 END
-			WHERE id = ANY(${sql.param(waiting.map(({ id }) => id))}::uuid[])
-		`);
-		return rejected ? waiting.map(({ monitorId }) => monitorId!) : [];
+		return rows.map(({ monitorId }) => monitorId);
 	});
 }
 

@@ -6,14 +6,17 @@ import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { RESOURCE_KIND_NAMES, type ResourceKind } from '../contracts/resource-kinds';
 import { withCoreDb } from '../store/db';
-import { kindWhere } from '../store/kind-sql';
+import { READABLE_ORIGINAL_SQL } from '../store/kind-sql';
 import {
 	type CorpusHit,
 	documentVectorId,
+	PASSAGES_PER_RESULT,
 	queryCorpusVectors,
 	readDocumentVectors,
+	type SearchDocument,
 	type SearchPassage,
 	syncCorpusVectors,
+	vectorResourceId,
 } from './corpus-vectors';
 
 // Postgres is canonical; CORPUS_VECTORS is its derived public-corpus index.
@@ -21,14 +24,7 @@ import {
 const ORIGINAL_CONTENT_MAX_CHARS = 30_000;
 /** The most results one search returns. */
 const RESULT_LIMIT_MAX = 50;
-const PASSAGES_PER_RESULT = 3;
 const ResourceKindSchema = z.enum(RESOURCE_KIND_NAMES as [ResourceKind, ...ResourceKind[]]);
-
-/** A Resource `r` that has a searchable document. */
-export const SEARCHABLE_RESOURCE_SQL = sql`(
-	(${kindWhere(sql`r.kind`, 'titled', false)} OR BTRIM(COALESCE(r.title, '')) <> '')
-	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = r.id)
-)`;
 
 type SearchableResourceKind = z.infer<typeof ResourceKindSchema>;
 
@@ -45,72 +41,65 @@ const PublicResourceSearchInputSchema = z.strictObject({
 
 export type PublicResourceSearchInput = z.input<typeof PublicResourceSearchInputSchema>;
 
-type CorpusTranslationRow = {
-	lang: string;
-	title: string | null;
-	summary: string | null;
-	content: string | null;
-};
-
-export type SearchDocument = {
-	id: string;
-	kind: SearchableResourceKind;
-	original_lang: string;
-	published_at: string | null;
-	source: string | null;
-	subject_id: string | null;
-	translations: CorpusTranslationRow[];
-};
-
-async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly string[]): Promise<SearchDocument[]> {
+async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly string[]) {
 	if (!resourceIds.length) return [];
-	const result = await db.execute<SearchDocument & { tree: Root | null }>(sql`
-		SELECT r.id::text,
-		       r.kind,
-		       r.original_lang,
-		       r.published_date AS published_at,
-		       COALESCE(r.source_name, 'File') AS source,
-		       r.subject_resource_id::text AS subject_id,
+	const result = await db.execute<SearchDocument & { tree: Root | null; fingerprint: string }>(sql`
+		SELECT resource.id::text,
+		       resource.kind,
+		       resource.original_lang,
+		       resource.published_date AS published_at,
+		       COALESCE(resource.source_name, 'File') AS source,
+		       resource.subject_resource_id::text AS subject_id,
 		       COALESCE((
 		         SELECT jsonb_agg(
 		           jsonb_build_object(
 		             'lang', translation.lang,
 		             'title', translation.title,
-		             'summary', (
-		               SELECT derivation.summary FROM resource_derivations derivation
-		               WHERE derivation.resource_id = r.id AND derivation.kind = 'summary'
-		                 AND derivation.lang = translation.lang AND derivation.status = 'done'
-		             ),
+		             'summary', translation.summary,
 		             'content', NULL
 		           )
-		           ORDER BY (translation.lang = r.original_lang) DESC, translation.lang
+		           ORDER BY (translation.lang = resource.original_lang) DESC, translation.lang
 		         )
 		         FROM (
-		           SELECT r.original_lang AS lang, r.title
-		           FROM resource_content body WHERE body.resource_id = r.id
+		           SELECT resource.original_lang AS lang, resource.title,
+		                  (SELECT derivation.summary FROM resource_derivations derivation
+		                   WHERE derivation.resource_id = resource.id AND derivation.kind = 'summary'
+		                     AND derivation.lang = resource.original_lang AND derivation.status = 'done') AS summary
 		           UNION ALL
 		           -- Each other summary language's card: its title, or the original's where the card keeps that.
-		           SELECT card.lang, COALESCE(NULLIF(BTRIM(card.title), ''), r.title)
+		           SELECT card.lang, COALESCE(NULLIF(BTRIM(card.title), ''), resource.title), card.summary
 		           FROM resource_derivations card
-		           WHERE card.resource_id = r.id AND card.kind = 'summary' AND card.status = 'done'
-		             AND card.lang <> r.original_lang AND ${inArray(sql`card.lang`, SUMMARY_LANGS)}
+		           WHERE card.resource_id = resource.id AND card.kind = 'summary' AND card.status = 'done'
+		             AND card.lang <> resource.original_lang AND ${inArray(sql`card.lang`, SUMMARY_LANGS)}
 		         ) translation
 		       ), '[]'::jsonb) AS translations,
-		       (SELECT body.tree FROM resource_content body WHERE body.resource_id = r.id) AS tree
-		FROM resources r
-		WHERE ${inArray(sql`r.id`, resourceIds)}
-		  AND ${SEARCHABLE_RESOURCE_SQL}
-		`);
+		       (SELECT body.tree FROM resource_content body WHERE body.resource_id = resource.id) AS tree,
+		       ${SEARCH_FINGERPRINT_SQL} AS fingerprint
+		FROM resources resource
+		WHERE ${inArray(sql`resource.id`, resourceIds)}
+		  AND ${READABLE_ORIGINAL_SQL}
+	`);
 	// Only the original's entry carries the text, as Markdown.
-	return result.rows.map(({ tree, ...document }) => ({
-		...document,
-		translations: document.translations.map((translation) =>
-			translation.lang === document.original_lang && tree
-				? { ...translation, content: stringifyMarkdown(tree).slice(0, ORIGINAL_CONTENT_MAX_CHARS) }
-				: translation,
-		),
+	return result.rows.map(({ tree, fingerprint, ...document }) => ({
+		fingerprint,
+		document: {
+			...document,
+			translations: document.translations.map((translation) =>
+				translation.lang === document.original_lang && tree
+					? { ...translation, content: stringifyMarkdown(tree).slice(0, ORIGINAL_CONTENT_MAX_CHARS) }
+					: translation,
+			),
+		},
 	}));
 }
+
+/** Compact fingerprint of everything indexed for `resource`, so post-sync checks never reload full bodies. */
+const SEARCH_FINGERPRINT_SQL = sql`MD5(jsonb_build_array(
+	resource.kind, resource.text_hash, resource.published_date, resource.source_name, resource.subject_resource_id,
+	(SELECT jsonb_agg(jsonb_build_array(card.lang, card.updated_at) ORDER BY card.lang)
+	 FROM resource_derivations card
+	 WHERE card.resource_id = resource.id AND card.kind = 'summary' AND card.status = 'done' AND ${inArray(sql`card.lang`, SUMMARY_LANGS)})
+)::text)`;
 
 /**
  * Writes these Resources' vectors, deleting those no longer searchable, and returns how many were written and the
@@ -121,15 +110,22 @@ export async function syncSearchDocuments(
 	db: NodePgDatabase,
 	resourceIds: readonly string[],
 ): Promise<{ written: number; changed: string[] }> {
-	const documents = new Map((await loadSearchDocuments(db, resourceIds)).map((document) => [document.id, document]));
+	const loaded = new Map((await loadSearchDocuments(db, resourceIds)).map((entry) => [entry.document.id, entry]));
 	await syncCorpusVectors(
 		env,
-		[...documents.values()],
-		resourceIds.filter((id) => !documents.has(id)),
+		[...loaded.values()].map(({ document }) => document),
+		resourceIds.filter((id) => !loaded.has(id)),
 	);
-	const current = new Map((await loadSearchDocuments(db, resourceIds)).map((document) => [document.id, document]));
-	const changed = resourceIds.filter((id) => JSON.stringify(current.get(id)) !== JSON.stringify(documents.get(id)));
-	return { written: documents.size, changed };
+	const { rows } = resourceIds.length
+		? await db.execute<{ id: string; fingerprint: string }>(sql`
+				SELECT resource.id::text, ${SEARCH_FINGERPRINT_SQL} AS fingerprint
+				FROM resources resource
+				WHERE ${inArray(sql`resource.id`, resourceIds)} AND ${READABLE_ORIGINAL_SQL}
+			`)
+		: { rows: [] };
+	const after = new Map(rows.map(({ id, fingerprint }) => [id, fingerprint]));
+	const changed = resourceIds.filter((id) => after.get(id) !== loaded.get(id)?.fingerprint);
+	return { written: loaded.size, changed };
 }
 
 /**
@@ -141,12 +137,12 @@ async function collapseCarriers(env: CoreEnv, hits: CorpusHit[], kinds?: readonl
 	if (!carrierIds.length) return hits;
 	const { rows } = await withCoreDb(env, (db) =>
 		db.execute<{ id: string; subject_id: string }>(sql`
-		SELECT carrier.id::text, r.id::text AS subject_id
+		SELECT carrier.id::text, resource.id::text AS subject_id
 		FROM resources carrier
-		JOIN resources r ON r.id = carrier.subject_resource_id
+		JOIN resources resource ON resource.id = carrier.subject_resource_id
 		WHERE ${inArray(sql`carrier.id`, carrierIds)}
-		  AND ${SEARCHABLE_RESOURCE_SQL}
-		  ${kinds ? sql`AND ${inArray(sql`r.kind`, kinds)}` : sql``}
+		  AND ${READABLE_ORIGINAL_SQL}
+		  ${kinds ? sql`AND ${inArray(sql`resource.kind`, kinds)}` : sql``}
 	`),
 	);
 	const subjects = new Map(rows.map((row) => [row.id, row.subject_id]));
@@ -207,7 +203,7 @@ async function nearestSubjects(
 	matches: ReadonlyArray<{ id: string; similarity: number }>,
 	excluded: readonly string[],
 ): Promise<Array<{ id: string; similarity: number }>> {
-	const ids = matches.map((match) => match.id.slice(0, match.id.indexOf(':')));
+	const ids = matches.map((match) => vectorResourceId(match.id));
 	const looked = [...new Set([...ids, ...excluded])];
 	if (!looked.length) return [];
 	const { rows } = await withCoreDb(env, (db) =>

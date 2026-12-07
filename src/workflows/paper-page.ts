@@ -7,8 +7,8 @@ import { errorMessage } from '../services/response';
 import { withCoreDb } from '../store/db';
 import { loadPaperPageSource, writePaperPage } from '../store/resources';
 
-/** The whole first page, which the renderer draws at twice its printed size: a Letter or A4 page about 1,200 px wide. */
-const WHOLE_FIRST_PAGE = { page: 0, box: [0, 0, 1, 1] } as const;
+/** The whole first page at twice its printed size: a Letter or A4 page about 1,200 px wide, more than a card shows. */
+const WHOLE_FIRST_PAGE = { page: 0, box: [0, 0, 1, 1], scale: 2 } as const;
 
 /** The top of the stored PDF's first page, a little taller than a card's frame shows, as Images keeps it. */
 async function firstPageTop(env: CoreEnv, pdfHash: string) {

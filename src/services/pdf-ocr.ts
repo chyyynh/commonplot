@@ -213,6 +213,12 @@ function continues(before: string, after: string): boolean {
 }
 
 /** The pages as one Markdown document, pictures named by their hosted address, each page's notes after its text. */
+/**
+ * A line of nothing but numbers as list markers (`1. 2. 3. … 999.`): a manuscript's line numbers, which the OCR writes
+ * as one line and Markdown would nest one list inside another for each of.
+ */
+const LINE_NUMBERS = /^[ \t]*(?:\d{1,4}[.)][ \t]*){2,}$/gm;
+
 function joinPages(document: OcrDocument, pictures: ReadonlyMap<string, PictureLike>): string {
 	const pages = placePictures(document, ({ id }) => {
 		const picture = pictures.get(id);
@@ -222,7 +228,7 @@ function joinPages(document: OcrDocument, pictures: ReadonlyMap<string, PictureL
 	let markdown = '';
 	let pending: string[] = [];
 	for (const [index, page] of document.pages.entries()) {
-		const text = texDelimiters(pages[index]!).trim();
+		const text = texDelimiters(pages[index]!).replace(LINE_NUMBERS, '').trim();
 		const notes = pending.length ? `\n\n${pending.join('\n\n')}` : '';
 		if (markdown && text && continues(markdown, text)) {
 			// The notes of the page before wait until its last paragraph ends.

@@ -26,14 +26,21 @@ const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4_096;
 const PDF_RENDER_NAME = 'pdf-render-v1';
 const RENDER_BATCH_SIZE = 8;
-const MAX_PNG_BYTES = 8 * 1024 * 1024;
-const MAX_ROW_BYTES = Math.ceil(MAX_PNG_BYTES / 3) * 4 + 4_096;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_ROW_BYTES = Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 4_096;
+/**
+ * A picture is drawn at four pixels a printed point and shown at two: as large as twice its printed size, with the
+ * pixels a sharp screen draws that with. A picture hosted at another scale is another image.
+ */
+const PICTURE_SCALE = 4;
+const PICTURE_SHOWN_SCALE = 2;
+const pictureName = (id: string) => `${id}-x${PICTURE_SCALE}`;
 const PDF_PARSE_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
 /** Drawing waits its turn at the renderer: a busy one is asked again for some minutes before the body goes on without. */
 const PDF_PICTURES_STEP = { retries: { limit: 4, delay: '15 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
 
-/** An area of a page, `[left, top, right, bottom]` as fractions of it. */
-type PdfArea = Readonly<{ page: number; box: readonly number[] }>;
+/** An area of a page, `[left, top, right, bottom]` as fractions of it, drawn at `scale` pixels a printed point. */
+type PdfArea = Readonly<{ page: number; box: readonly number[]; scale: number }>;
 
 function renderFailure(error: unknown) {
 	return {
@@ -59,7 +66,7 @@ async function putPdfDerivative(
 	}
 }
 
-/** Keep only one bounded PNG row in memory while the renderer streams a batch. */
+/** Keep only one bounded image row in memory while the renderer streams a batch. */
 async function* renderedRows(response: Response): AsyncGenerator<Record<string, unknown>> {
 	if (!response.body) throw new Error('PDF render response is empty');
 	const stream = limitByteStream(
@@ -91,20 +98,22 @@ async function* renderedRows(response: Response): AsyncGenerator<Record<string, 
 	}
 }
 
-/** A row's PNG, or the error the renderer gave for its area. */
-function rowPng(row: Record<string, unknown>): Buffer {
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const JPEG_SIGNATURE = Buffer.from([255, 216, 255]);
+
+/** A row's image, a PNG or a JPEG, with the file name it is kept under; or the error the renderer gave for its area. */
+function rowImage(row: Record<string, unknown>, id: string): { bytes: Buffer; filename: string } {
 	if (typeof row.error === 'string') {
 		const ErrorType = row.retryable === false ? NonRetryableError : Error;
 		throw new ErrorType(row.error.slice(0, MAX_ERROR_BODY_BYTES));
 	}
-	if (typeof row.pngBase64 !== 'string' || !row.pngBase64.length || row.pngBase64.length > MAX_ROW_BYTES) {
-		throw new NonRetryableError('Rendered PNG is missing or too large');
+	if (typeof row.imageBase64 !== 'string' || !row.imageBase64.length || row.imageBase64.length > MAX_ROW_BYTES) {
+		throw new NonRetryableError('Rendered image is missing or too large');
 	}
-	const png = Buffer.from(row.pngBase64, 'base64');
-	if (png.length > MAX_PNG_BYTES || png.length < 8 || !png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
-		throw new NonRetryableError('Rendered area is not a bounded PNG');
-	}
-	return png;
+	const bytes = Buffer.from(row.imageBase64, 'base64');
+	if (bytes.length <= MAX_IMAGE_BYTES && bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return { bytes, filename: `${id}.png` };
+	if (bytes.length <= MAX_IMAGE_BYTES && bytes.subarray(0, 3).equals(JPEG_SIGNATURE)) return { bytes, filename: `${id}.jpg` };
+	throw new NonRetryableError('Rendered area is not a bounded PNG or JPEG');
 }
 
 /** Streams one row per area from the renderer; a row carries the area's PNG or why it failed. */
@@ -117,9 +126,9 @@ async function renderAreas(input: ReadableStream<Uint8Array>, byteLength: number
 	return renderedRows(response);
 }
 
-/** One area of a PDF's page as a PNG, from a stream of exactly `byteLength` bytes. */
+/** One area of a PDF's page as an image, from a stream of exactly `byteLength` bytes. */
 export async function renderPdfArea(input: ReadableStream<Uint8Array>, byteLength: number, area: PdfArea): Promise<Buffer> {
-	for await (const row of await renderAreas(input, byteLength, [{ id: 'area', ...area }])) return rowPng(row);
+	for await (const row of await renderAreas(input, byteLength, [{ id: 'area', ...area }])) return rowImage(row, 'area').bytes;
 	throw new Error('PDF render returned nothing');
 }
 
@@ -133,7 +142,7 @@ async function hostedPdfPictures(env: CoreEnv, inputContentHash: string, crops: 
 	for (let offset = 0; offset < crops.length; offset += RENDER_BATCH_SIZE) {
 		await Promise.all(
 			crops.slice(offset, offset + RENDER_BATCH_SIZE).map(async ({ id }) => {
-				const picture = await ownedImage(env.IMAGES, owner, id);
+				const picture = await ownedImage(env.IMAGES, owner, pictureName(id));
 				if (picture) hosted[id] = picture;
 			}),
 		);
@@ -157,7 +166,11 @@ async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: re
 		try {
 			const pdf = await env.R2.get(pdfStorageKey);
 			if (!pdf) throw new NonRetryableError('PDF source object is missing');
-			const rows = await renderAreas(pdf.body, pdf.size, batch);
+			const rows = await renderAreas(
+				pdf.body,
+				pdf.size,
+				batch.map(({ id, page, box }) => ({ id, page, box, scale: PICTURE_SCALE })),
+			);
 			const expected = new Set(batch.map(({ id }) => id));
 			const uploadLimit = pLimit(3);
 			const uploads: Promise<void>[] = [];
@@ -167,7 +180,8 @@ async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: re
 				uploads.push(
 					uploadLimit(async () => {
 						try {
-							hosted[id] = await hostOwnedImage(env.IMAGES, owner, id, rowPng(row), `${id}.png`);
+							const { bytes, filename } = rowImage(row, id);
+							hosted[id] = await hostOwnedImage(env.IMAGES, owner, pictureName(id), bytes, filename);
 						} catch (error) {
 							failed.set(id, renderFailure(error));
 						}
@@ -191,6 +205,12 @@ async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: re
 	if ([...failed.values()].some(({ retryable }) => retryable))
 		throw new Error(`PDF pictures incomplete: ${Object.keys(hosted).length}/${crops.length}; ${firstId}: ${first?.reason}`);
 	return hosted;
+}
+
+/** A picture as large as it is shown: its pixels at the scale a reader sees it, which a sharp screen fills. */
+function shownSize(picture: HostedPicture): HostedPicture {
+	const shown = (pixels: number | null) => (pixels === null ? null : Math.round((pixels * PICTURE_SHOWN_SCALE) / PICTURE_SCALE));
+	return { ...picture, width: shown(picture.width), height: shown(picture.height) };
 }
 
 /** The OCR kept beside the PDF, if this model read these bytes. */
@@ -281,7 +301,7 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		}
 		const { tree, references, paperIdentifierText, title, parse } = normalizeOcrPdf(
 			await pdfOcr(env, pdf),
-			new Map(Object.entries(pictures)),
+			new Map(Object.entries(pictures).map(([id, picture]) => [id, shownSize(picture)])),
 		);
 		console.info({ tag: 'PDF_PARSE', event: 'pdf_body_completed', source: pdf.sourceLabel, crops: crops.length, ...parse });
 		return { tree, references, paperIdentifierText, title };

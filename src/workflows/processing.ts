@@ -3,11 +3,12 @@ import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../adapters/acquire';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
-import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
+import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { MONITOR_QUALITY_MIN } from '../contracts/quality';
 import type { ResourceKind } from '../contracts/resource-kinds';
+import { isTranslatable } from '../contracts/resource-language';
 import { blobKey } from '../contracts/storage-keys';
 import { stageBoilerplate } from '../judge/boilerplate';
 import { stageLanguage } from '../judge/language';
@@ -24,13 +25,11 @@ import {
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
 } from '../store/resources';
-import { loadTranslationCandidate } from '../store/translations';
 import { enqueueMonitorDrafts } from './admission';
-import { deriveResource } from './derivation';
+import { admitPendingTranslations, deriveResource } from './derivation';
 import { stagePaperPage } from './paper-page';
 import { stageResourceReferences } from './references';
 import { admitRequests } from './requests';
-import { admitTranslation } from './translation';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
 function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
@@ -138,10 +137,15 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		step: WorkflowStep,
 		run: IngestRun,
 	): Promise<ResourceProcessingOutput> {
-		const input = await this.loadInput(target, instanceId, step);
-		if (!input) return { outcome: 'superseded' };
+		const loaded = await this.loadInput(target, instanceId, step);
+		if (!loaded) return { outcome: 'superseded' };
 		// An uploaded PDF identified as a paper publishes that paper, read from the upload.
-		const cleaned = await stageBoilerplate(this.env, step, await stageResourceAcquisition(this.env, step, input, instanceId), instanceId);
+		const cleaned = await stageBoilerplate(
+			this.env,
+			step,
+			await stageResourceAcquisition(this.env, step, loaded.input, instanceId),
+			instanceId,
+		);
 		// What a site adds to an article's page is gone before anything reads the article: its language, quality, images, links and cards.
 		const acquired = cleaned.resource;
 		// Images are kept for the Resource they belong to, so its id is settled before any is hosted.
@@ -171,10 +175,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			boilerplateAsked: cleaned.asked,
 			boilerplateRemoved: cleaned.removed,
 		});
-		if (quality !== null && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
+		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
+		if (quality !== null && quality < MONITOR_QUALITY_MIN && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
 			return { outcome: 'rejected', quality };
 		const owned = earlyImages ?? (await hostImages());
-		const persistenceTarget = await this.persistenceTarget(target, step, resource.kind, owned.resourceId);
+		const persistenceTarget = this.persistenceTarget(target, resource.kind, owned.resourceId, loaded.fence);
 		console.info({
 			tag: 'WORKFLOW',
 			msg: 'Starting',
@@ -216,13 +221,21 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	 * What this run acquires; null when a newer attempt of the same upload replaced it. The stored side of a reacquisition
 	 * is read here, so adapters never touch the database; Web describes the upload.
 	 */
-	private async loadInput(target: ResourceProcessingTarget, instanceId: string, step: WorkflowStep): Promise<AcquisitionInput | null> {
+	private async loadInput(
+		target: ResourceProcessingTarget,
+		instanceId: string,
+		step: WorkflowStep,
+	): Promise<{ input: AcquisitionInput; fence?: number } | null> {
 		switch (target.kind) {
 			case 'draft':
-				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
+				return { input: { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) } };
 			case 'reacquire': {
-				return step.do('load-resource-reacquisition-source-v4', STORAGE_STEP, async () =>
-					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
+				// Claim the fencing token in the attempt's first step so an older slow resync can never beat a newer one.
+				return step.do('load-resource-reacquisition-source-v5', STORAGE_STEP, () =>
+					withCoreDb(this.env, async (db) => ({
+						fence: await claimAcquisitionFence(db, target.resourceId),
+						input: await loadReacquisitionSource(db, target.resourceId),
+					})),
 				);
 			}
 			case 'storedBlob': {
@@ -231,7 +244,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					const verified = await this.env.APP.verifyStoredBlobProcessing(target.objectId, instanceId);
 					return verified && { contentHash: verified.contentHash, fileName: verified.fileName };
 				});
-				if (upload) return { kind: 'storedPdf', objectId: target.objectId, pdf: upload };
+				if (upload) return { input: { kind: 'storedPdf', objectId: target.objectId, pdf: upload } };
 				// A newer attempt of the same upload, or one Web gave up on, waits behind this lead or retries on its own.
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
@@ -270,12 +283,12 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	 * attempt has committed first. An upload runs one attempt at a time: an identified one writes its paper, and any
 	 * other writes the upload's file Resource. Web then files whichever it is, as for a link.
 	 */
-	private async persistenceTarget(
+	private persistenceTarget(
 		target: ResourceProcessingTarget,
-		step: WorkflowStep,
 		kind: ResourceKind,
 		newId: string,
-	): Promise<ResourcePersistenceTarget> {
+		fence?: number,
+	): ResourcePersistenceTarget {
 		switch (target.kind) {
 			case 'draft':
 				return { kind: 'draft', id: newId };
@@ -283,9 +296,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				return {
 					kind: 'existing',
 					resourceId: target.resourceId,
-					fence: await step.do('claim-acquisition-fence-v1', STORAGE_STEP, async () =>
-						withCoreDb(this.env, (db) => claimAcquisitionFence(db, target.resourceId)),
-					),
+					fence: fence!,
 					...(target.force ? { force: true } : {}),
 					...(target.rederive ? { rederive: true } : {}),
 				};
@@ -319,10 +330,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				instanceId,
 			),
 		}));
-		const summary = (lang?: string) =>
-			Promise.all(
-				derivations.flatMap(({ derivation, done }) => (derivation.kind === 'summary' && (!lang || derivation.lang === lang) ? [done] : [])),
-			);
+		const summary = () => Promise.all(derivations.flatMap(({ derivation, done }) => (derivation.kind === 'summary' ? [done] : [])));
 		const subjectUrl = hosted.subjectUrl;
 		const followUps: Array<{ name: string; when: boolean; run: () => Promise<unknown> }> = [
 			{
@@ -347,22 +355,18 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				},
 			},
 			// Content translates here where it does automatically, or to renew one a reader has; readers request the rest.
-			// Each waits for its language's card, whose title and summary it reads for the names to keep.
-			...CONTENT_TRANSLATION_LANGS.map((lang) => ({
-				name: `translation-${lang}`,
-				when: true,
+			// Waits for the cards so each translation reads its language's title and summary for names to keep.
+			{
+				name: 'translations',
+				when: !written || persistence.pendingTranslations.length > 0,
 				run: async () => {
-					await summary(lang);
-					await step.do(`start-resource-translation-${lang.toLowerCase()}-v1`, STORAGE_STEP, () =>
-						withCoreDb(this.env, async (db) => {
-							const candidate = await loadTranslationCandidate(db, resourceId, lang);
-							return candidate && (candidate.automatic || candidate.inputHash === candidate.textHash)
-								? admitTranslation(db, resourceId, candidate.textHash, lang)
-								: false;
-						}),
+					await summary();
+					const automaticLangs = AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(hosted, lang));
+					await step.do('start-resource-translations-v1', STORAGE_STEP, () =>
+						withCoreDb(this.env, (db) => admitPendingTranslations(db, resourceId, automaticLangs)),
 					);
 				},
-			})),
+			},
 			{
 				name: 'subject',
 				when: !!subjectUrl && written && subjectResourceId === null,

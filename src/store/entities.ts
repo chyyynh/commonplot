@@ -156,7 +156,6 @@ const ENTITY_NAME_LOCK = 'entity-name:';
  * at once make one entity. A settled entity merged away meanwhile is found the same way, by the names it moved with.
  */
 export async function replaceResourceEntities(db: NodePgDatabase, resourceId: string, entities: readonly ResourceEntity[]) {
-	await db.execute(sql`DELETE FROM resource_entities WHERE resource_id = ${resourceId}::uuid`);
 	if (!entities.length) return;
 	const rows = entities.map(({ names, ...entity }) => ({
 		id: entity.id ?? null,
