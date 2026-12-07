@@ -388,7 +388,7 @@ export async function claimTranslation(
 			LEFT JOIN resource_content original ON original.resource_id = resource.id
 			LEFT JOIN resource_derivations translation
 			  ON translation.resource_id = resource.id AND translation.kind = 'translation' AND translation.lang = ${lang}
-			WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
+			WHERE resource.id = ${resourceId}::uuid
 		), claimed AS (
 			INSERT INTO resource_derivations AS current
 				(resource_id, kind, lang, revision, status, attempts, retry_at, error, updated_at)
@@ -436,7 +436,7 @@ export async function claimPendingTranslations(
 			FROM resources resource
 			LEFT JOIN resource_content original ON original.resource_id = resource.id
 			CROSS JOIN unnest(${sql.param([...automaticLangs])}::text[]) AS lang
-			WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
+			WHERE resource.id = ${resourceId}::uuid
 			  AND ${AUTOMATIC_CONTENT_TRANSLATION_SQL}
 		)
 		INSERT INTO resource_derivations AS current
@@ -444,7 +444,7 @@ export async function claimPendingTranslations(
 		SELECT resource.id, 'translation', due.lang, resource.revision, 'pending', 1,
 		       NOW() + ${TRANSLATION_LEASE}, NULL, NOW()
 		FROM resources resource JOIN due ON true
-		WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
+		WHERE resource.id = ${resourceId}::uuid
 		${LEASE_TRANSLATION_UPSERT_SQL}
 		RETURNING resource_id::text AS "resourceId", kind, lang, revision, attempts
 	`);
