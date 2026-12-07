@@ -25,11 +25,11 @@ Claude and ChatGPT.
 | Input | How it is acquired |
 | --- | --- |
 | Web page | Fetch, follow redirects, extract the article as its document tree; a PDF response goes to the PDF parser |
-| PDF (link or upload) | Zotero document worker (a Cloudflare Container) for text, figures and bibliography; first-page identifiers resolved through OpenAlex or Crossref |
-| Paper | DOI, arXiv or OpenAlex identity → OpenAlex metadata and open-access full text; references searched on Crossref |
+| PDF (link or upload) | Mistral OCR for text, tables, formulas, figure boxes and bibliography; a small Cloudflare Container (pdf.js) draws the figures; first-page identifiers resolved through OpenAlex or Crossref |
+| Paper | DOI, arXiv or OpenAlex identity → OpenAlex metadata; full text from arXiv's PDF or an open-access PDF; references searched on Crossref |
 | X / Twitter | FxTwitter: post or article, media, and the link it shares |
 | YouTube | Video metadata, transcript and chapters |
-| Hacker News | Story and ranked comments; the linked article becomes its own Resource |
+| Hacker News | A story's or comment's own text |
 | LessWrong | GraphQL post as Markdown |
 | RSS / Atom / JSON Feed | Each entry enters as a link |
 
@@ -97,7 +97,7 @@ flowchart LR
 ```
 src/
 ├── contracts/   schemas and pure rules: resource identity, kinds, languages, Markdown
-├── services/    external systems: AI Gateway, Jev, Crossref, Images, Zotero, YouTube captions
+├── services/    external systems: AI Gateway, Jev, Crossref, Images, Mistral OCR, PDF renderer, YouTube captions
 ├── judge/       what Jev is asked about a document: what it is, its language, its quality
 ├── adapters/    one file per platform, acquisition only, no database
 ├── store/       all SQL: requests, resources, derivations, translations, entities, references, monitors
@@ -111,8 +111,9 @@ src/
 
 1. An adapter in `src/adapters/` that turns the provider's data into the shared
    acquired-resource contract.
-2. Its identity (URL pattern, `kind` and `platform`) in
-   `src/contracts/resource.ts`, with a matching database constraint.
+2. Its identity: the URL pattern in `src/contracts/resource-url.ts`, its `kind`
+   and `platform` in `src/contracts/resource-kinds.ts`, with a matching
+   database constraint.
 3. Optionally a monitor in `src/monitors/` and its kind in
    `src/contracts/monitors.ts`, if new entries are not already in a feed.
 
@@ -120,8 +121,8 @@ The Workflow, persistence and follow-ups need no change.
 
 ## Self-hosting
 
-Requirements: a Cloudflare account, PostgreSQL, and Docker (the Zotero
-container is built on deploy). The database schema and migrations are part of
+Requirements: a Cloudflare account, PostgreSQL, and Docker (the PDF
+renderer's container is built on deploy). The database schema and migrations are part of
 the commonplot app, which is not published.
 
 1. **Hyperdrive** pointing at your database; put its id in `cloudflare.config.ts`.
@@ -145,6 +146,7 @@ Run locally with `pnpm dev`, then `curl "localhost:8787/__scheduled?cron=*/5+*+*
 | --- | --- |
 | `YOUTUBE_API_KEY` | YouTube metadata and channel monitors |
 | `OPENALEX_API_KEY` | Paper metadata and open-access full text |
+| `MISTRAL_API_KEY` | Reading every PDF (Mistral OCR, billed per page) |
 | `FASTINO_API_KEY` | Entity extraction |
 
 | Binding | Purpose |

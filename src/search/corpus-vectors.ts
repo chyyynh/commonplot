@@ -114,7 +114,7 @@ function corpusVectors(document: SearchDocument): CorpusVector[] {
 		kind: document.kind,
 		// Unix seconds: Vectorize filters ranges on numbers only.
 		...(document.published_at === null ? {} : { published_at: Math.floor(new Date(document.published_at).getTime() / 1000) }),
-		// Carriers such as HN threads and reposts name the Resource they discuss.
+		// Carriers such as link posts and reposts name the Resource they discuss.
 		...(document.subject_id ? { subject_id: document.subject_id } : {}),
 		// Search ranks one-line posts below articles that match as well.
 		chars: content.length,

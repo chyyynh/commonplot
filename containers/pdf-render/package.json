@@ -1,0 +1,10 @@
+{
+	"name": "pdf-render",
+	"private": true,
+	"type": "module",
+	"packageManager": "pnpm@11.9.0",
+	"dependencies": {
+		"@napi-rs/canvas": "1.2.1",
+		"pdfjs-dist": "6.5.438"
+	}
+}

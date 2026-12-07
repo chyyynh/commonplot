@@ -1,14 +1,14 @@
 import { bindings, defineConfig, defineContainer, defineWorker, exports, triggers } from 'cf/config';
 import * as entrypoint from './src/index.ts' with { type: 'cf-worker' };
 
-/** PDF parsers stream uploaded PDFs from R2; their models and scratch disks are intentionally ephemeral. */
-const zoteroSdt = defineContainer(() => ({
-	name: 'newsence-core-zoterosdt',
+/** Draws a stored PDF's pictures and first page; each call streams the PDF from R2 and keeps nothing. */
+const pdfRender = defineContainer(() => ({
+	name: 'newsence-core-pdfrender',
 	schedulingPolicy: 'durable-object',
-	/** Surfaces the document-worker's stdout/stderr (queue saturation, parser failures) in Workers Logs. */
+	/** Surfaces the renderer's stdout/stderr (pages it could not draw) in Workers Logs. */
 	observability: { logs: { enabled: true } },
 	images: {
-		'zotero-sdt': { dockerfile: './containers/zotero-sdt/Dockerfile' },
+		'pdf-render': { dockerfile: './containers/pdf-render/Dockerfile' },
 	},
 }));
 
@@ -67,6 +67,8 @@ export const coreWorker = defineWorker(() => ({
 		YOUTUBE_API_KEY: bindings.secret(),
 		/** Enables exact paper metadata enrichment. */
 		OPENALEX_API_KEY: bindings.secret(),
+		/** Reads every PDF's body (Mistral OCR). */
+		MISTRAL_API_KEY: bindings.secret(),
 		/** Finds the named entities each original is about. */
 		FASTINO_API_KEY: bindings.secret(),
 		AI: bindings.ai({}),
@@ -78,8 +80,7 @@ export const coreWorker = defineWorker(() => ({
 		IMAGES: bindings.images({}),
 		/**
 		 * Shared resource blob storage. The app worker owns uploaded blob
-		 * lifecycle. Core reads uploaded PDFs for local extraction and, only
-		 * with a Web-issued grant after a hard defect, temporary provider upload.
+		 * lifecycle; Core reads uploaded PDFs to extract them.
 		 */
 		R2: bindings.r2({ name: 'newsence' }),
 		RESOURCE_SEARCH_SYNC_QUEUE: bindings.queue({ name: 'resource-search-sync' }),
@@ -92,7 +93,9 @@ export const coreWorker = defineWorker(() => ({
 	},
 	exports: {
 		/** Code reaches these Durable Objects and Workflows through `exports` from `cloudflare:workers`. */
-		ZoteroSdt: exports.durableObject({ storage: 'sqlite', container: zoteroSdt }),
+		PdfRender: exports.durableObject({ storage: 'sqlite', container: pdfRender }),
+		/** The Zotero parser's, replaced by `PdfRender`; remove once a deploy reports it safe to remove. */
+		ZoteroSdt: exports.durableObject({ state: 'deleted' }),
 		YouTubeCaptionFetcher: exports.durableObject({ storage: 'sqlite' }),
 		PageFetcher: exports.durableObject({ storage: 'sqlite' }),
 		ResourceProcessingV2Workflow: exports.workflow({
@@ -111,4 +114,4 @@ export const coreWorker = defineWorker(() => ({
 	},
 }));
 
-export default defineConfig({ worker: coreWorker, containers: [zoteroSdt] });
+export default defineConfig({ worker: coreWorker, containers: [pdfRender] });

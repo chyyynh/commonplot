@@ -14,8 +14,8 @@ and authoritatively filters every returned Resource ID.
 | Backfill Workflow | `newsence-corpus-vectors-backfill` (`CorpusVectorsBackfillWorkflow`) |
 | Name search | `pg_trgm` in Web, not this index |
 
-Corpus blogs, forums, posts, videos, papers, and PDF files with a readable
-original enter the index. Private Resources and images never enter it.
+Every Resource with a readable original enters the index: articles and pages,
+posts, videos, papers, documents, and images by the text Core read in them.
 
 ## Vectors
 
@@ -59,4 +59,4 @@ pnpm exec cf vectorize info newsence-corpus-vectors-v1
 The backfill writes 50 Resources per step directly and sends any that changed
 mid-step to the sync queue. Its output counts pages, written, and requeued
 Resources. Changing the embedding model or the chunking means a new index
-(`-v2`), a backfill into it, then switching both bindings.
+(`-v2`), a backfill into it, then switching the binding.

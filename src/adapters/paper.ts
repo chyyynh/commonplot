@@ -20,10 +20,9 @@ import {
 import type { ResourceIdentifier } from '../contracts/resource';
 import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from '../services/crossref';
 import { askJev } from '../services/jev';
-import { errorMessage, fetchOk, readBoundedResponseText } from '../services/response';
+import { stagePdfDocument, storePublicPdfResponse } from '../services/pdf-service.ts';
+import { crawlerUserAgent, errorMessage, fetchOk, readBoundedResponseText } from '../services/response';
 import { stepJson } from '../services/workflow-step';
-import { stagePdfDocument, storePublicPdfResponse } from '../services/zotero-sdt-service.ts';
-import { stageArxivHtmlAcquisition } from './arxiv-html';
 
 const PAPER_METADATA_STEP = { retries: { limit: 2, delay: '15 seconds', backoff: 'exponential' }, timeout: '30 seconds' } as const;
 
@@ -254,22 +253,31 @@ async function stagePaperMetadata(env: CoreEnv, step: WorkflowStep, input: { ide
 	return work;
 }
 
-/** arXiv's HTML rendering, which needs no metadata, so a paper OpenAlex has not indexed yet still reads. */
-async function stageArxivFullText(env: CoreEnv, step: WorkflowStep, arxivId: string, processingId: string) {
+/** arXiv's PDF of the paper, which needs no metadata, so a paper OpenAlex has not indexed yet still reads. */
+async function stageArxivPdf(env: CoreEnv, step: WorkflowStep, arxivId: string, processingId: string) {
 	try {
-		return await stageArxivHtmlAcquisition(env, step, arxivId);
+		const source = await step.do(
+			'download-paper-arxiv-pdf-v1',
+			{ retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' },
+			async () => {
+				const url = `https://arxiv.org/pdf/${arxivId}`;
+				const response = await fetchOk(url, {
+					label: 'arXiv PDF request',
+					timeoutMs: CONTENT_REQUEST_TIMEOUT_MS,
+					permanent: [400, 403, 404, 410],
+					headers: { Accept: 'application/pdf', 'User-Agent': crawlerUserAgent() },
+				});
+				return storePublicPdfResponse(env, response, url);
+			},
+		);
+		return await stagePdfDocument(env, step, source);
 	} catch (error) {
-		console.error({
-			tag: 'PAPER_CONTENT',
-			event: 'arxiv_html_failed',
-			processing_id: processingId,
-			error: errorMessage(error),
-		});
+		console.error({ tag: 'PAPER_CONTENT', event: 'arxiv_pdf_failed', processing_id: processingId, error: errorMessage(error) });
 		return null;
 	}
 }
 
-/** What a paper's full text gives it, from its PDF or arXiv's HTML. */
+/** What a paper's full text gives it, from a PDF or its page. */
 type FullText = Pick<AcquiredResource, 'title' | 'tree' | 'creators'> &
 	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'pdfHash'>>;
 
@@ -358,13 +366,14 @@ export async function stagePaper(
 		text && (await stageFullTextCheck(env, step, { text, title: expectedTitle ?? text.title ?? '', source, processingId }))
 			? { text, source }
 			: null;
-	// A PDF in hand is the only source: an upload is that paper or stays a file. Otherwise, best first, arXiv's HTML, which its
+	// A PDF in hand is the only source: an upload is that paper or stays a file. Otherwise, best first, arXiv's PDF, which its
 	// identifier makes that paper's own, the PDF the stored paper keeps (what its PDF view shows, and a publisher may no longer
 	// serve it), a licensed PDF, then the paper's web page.
 	const readFullText = async () => {
 		if (input.pdf) return checked(input.pdf, 'pdf');
-		const html = identity.arxivId ? await stageArxivFullText(env, step, identity.arxivId, processingId) : null;
-		if (html) return { text: html as FullText, source: 'arxiv_html' as const };
+		const arxiv = identity.arxivId ? await stageArxivPdf(env, step, identity.arxivId, processingId) : null;
+		// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
+		if (arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS) return { text: arxiv, source: 'arxiv_pdf' as const };
 		const { storedPdfHash } = input;
 		const stored = storedPdfHash
 			? await checked(await stageStoredPaperPdf(env, step, { pdfHash: storedPdfHash, processingId }), 'pdf')

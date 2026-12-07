@@ -5,7 +5,7 @@ import { z } from 'zod';
  * the same lists in CHECK constraints, and `scripts/check-sql-schema.mjs` fails when the two differ.
  */
 
-export const RESOURCE_CREATOR_ROLES = ['author', 'editor', 'submitter', 'channel'] as const;
+export const RESOURCE_CREATOR_ROLES = ['author', 'submitter', 'channel'] as const;
 /** An http(s) URL without credentials. */
 export function httpUrlSchema(options: { normalize?: boolean } = {}) {
 	return z.url({ ...options, protocol: /^https?$/ }).refine((value) => {
@@ -14,27 +14,21 @@ export function httpUrlSchema(options: { normalize?: boolean } = {}) {
 	}, 'URL credentials are not allowed');
 }
 const optionalHttpUrl = httpUrlSchema();
-const ResourceCreatorSchema = z
-	.strictObject({
-		role: z.enum(RESOURCE_CREATOR_ROLES),
-		given: z.string().trim().min(1).optional(),
-		family: z.string().trim().min(1).optional(),
-		literal: z.string().trim().min(1).optional(),
-		handle: z.string().trim().min(1).optional(),
-		avatarUrl: optionalHttpUrl.optional(),
-		profileUrl: optionalHttpUrl.optional(),
-		verified: z.boolean().optional(),
-		/** The platform account behind the byline, by the id the platform never reassigns. */
-		get account() {
-			return z.strictObject({ platform: z.enum(ENTITY_IDENTITY_SOURCES), id: z.string().trim().min(1) }).optional();
-		},
-	})
-	.refine((creator) => creator.given || creator.family || creator.literal, 'Creator must have a name');
+const ResourceCreatorSchema = z.strictObject({
+	role: z.enum(RESOURCE_CREATOR_ROLES),
+	/** The name the creator is credited by. */
+	literal: z.string().trim().min(1),
+	handle: z.string().trim().min(1).optional(),
+	avatarUrl: optionalHttpUrl.optional(),
+	profileUrl: optionalHttpUrl.optional(),
+	verified: z.boolean().optional(),
+	/** The platform account behind the byline, by the id the platform never reassigns. */
+	get account() {
+		return z.strictObject({ platform: z.enum(ENTITY_IDENTITY_SOURCES), id: z.string().trim().min(1) }).optional();
+	},
+});
 
 export type ResourceCreator = Readonly<z.infer<typeof ResourceCreatorSchema>>;
-
-/** The name a creator is credited by. */
-export const creatorName = (creator: ResourceCreator) => creator.literal ?? [creator.given, creator.family].filter(Boolean).join(' ');
 
 export const ResourceMediaAttachmentSchema = z.strictObject({
 	kind: z.enum(['image', 'video', 'animated']),
@@ -51,26 +45,23 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
  * - `medium`: what its content is, which picks how it is read.
  * - `titled`: the original has its own title; a post is only its text, and an image only what it shows.
  * - `sitePreview`: may borrow its site's preview image.
- * - `searchable`: may enter the search corpus.
  */
 export const RESOURCE_KINDS = {
 	/** An article or a discussion thread on the web. */
-	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true, searchable: true },
+	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true },
 	/** A web page that is not an article: a repository, documentation, a reference entry, a product page or a listing. */
-	page: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true, searchable: true },
+	page: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true },
 	post: {
 		metadata: z.strictObject({ attachments: z.array(ResourceMediaAttachmentSchema).max(16) }),
 		medium: 'text',
 		titled: false,
 		sitePreview: false,
-		searchable: true,
 	},
 	video: {
 		metadata: z.strictObject({ durationSeconds: z.int().positive().optional() }),
 		medium: 'video',
 		titled: true,
 		sitePreview: false,
-		searchable: true,
 	},
 	paper: {
 		metadata: z.strictObject({
@@ -83,10 +74,9 @@ export const RESOURCE_KINDS = {
 		medium: 'text',
 		titled: true,
 		sitePreview: true,
-		searchable: true,
 	},
 	/** A PDF that is not a paper: fetched from a URL, or uploaded. */
-	document: { metadata: z.null(), medium: 'text', titled: true, sitePreview: false, searchable: true },
+	document: { metadata: z.null(), medium: 'text', titled: true, sitePreview: false },
 	/** A picture. Its text is what Core read in it: what it shows, then the words written in it. */
 	image: {
 		/** Its size in pixels; null until Core has read it. */
@@ -94,7 +84,6 @@ export const RESOURCE_KINDS = {
 		medium: 'image',
 		titled: false,
 		sitePreview: false,
-		searchable: true,
 	},
 } as const satisfies Record<
 	string,
@@ -103,7 +92,6 @@ export const RESOURCE_KINDS = {
 		medium: ResourceMedium;
 		titled: boolean;
 		sitePreview: boolean;
-		searchable: boolean;
 	}
 >;
 
@@ -113,7 +101,7 @@ export type ResourceKindMetadata = z.infer<(typeof RESOURCE_KINDS)[ResourceKind]
 export const RESOURCE_KIND_NAMES = Object.keys(RESOURCE_KINDS) as ResourceKind[];
 
 /** The kinds whose `rule` is true, for SQL `kind IN (…)` filters. */
-export type ResourceKindRule = 'titled' | 'sitePreview' | 'searchable';
+export type ResourceKindRule = 'titled' | 'sitePreview';
 
 export function resourceKindsWhere(rule: ResourceKindRule, value = true): ResourceKind[] {
 	return RESOURCE_KIND_NAMES.filter((kind) => RESOURCE_KINDS[kind][rule] === value);

@@ -23,11 +23,11 @@ Resource：抓取並解析內容，認出它是什麼（論文的 DOI、影片�
 | 輸入 | 怎麼取得 |
 | --- | --- |
 | 網頁 | 抓取、跟隨轉址，把正文轉成文件樹；回應是 PDF 就交給 PDF parser |
-| PDF（連結或上傳） | Zotero document worker（Cloudflare Container）取出正文、圖和參考文獻；第一頁的識別碼透過 OpenAlex 或 Crossref 確認 |
-| 論文 | DOI、arXiv 或 OpenAlex 識別碼 → OpenAlex 書目與開放取用全文；參考文獻到 Crossref 查 |
+| PDF（連結或上傳） | Mistral OCR 取出正文、表格、公式、圖框和參考文獻；小型 Cloudflare Container（pdf.js）畫出圖；第一頁的識別碼透過 OpenAlex 或 Crossref 確認 |
+| 論文 | DOI、arXiv 或 OpenAlex 識別碼 → OpenAlex 書目；全文來自 arXiv 的 PDF 或開放取用 PDF；參考文獻到 Crossref 查 |
 | X / Twitter | FxTwitter：貼文或長文、媒體，以及它分享的連結 |
 | YouTube | 影片資料、字幕與章節 |
-| Hacker News | 主文與排序後的留言；連到的文章另成一個 Resource |
+| Hacker News | 主文或留言本身的文字 |
 | LessWrong | 用 GraphQL 取得文章 Markdown |
 | RSS / Atom / JSON Feed | 每一則都當成一個連結進來 |
 
@@ -93,7 +93,7 @@ flowchart LR
 ```
 src/
 ├── contracts/   schema 與純規則：resource 身分、kind、語言、Markdown
-├── services/    外部系統：AI Gateway、Jev、Crossref、Images、Zotero、YouTube 字幕
+├── services/    外部系統：AI Gateway、Jev、Crossref、Images、Mistral OCR、PDF 繪圖、YouTube 字幕
 ├── judge/       問 Jev 的三件事：這份文件是什麼、什麼語言、品質如何
 ├── adapters/    每個平台一個檔案，只負責抓取，不碰資料庫
 ├── store/       所有 SQL：要求、resource、衍生資料、翻譯、實體、參考文獻、monitor
@@ -106,8 +106,8 @@ src/
 ### 新增一個平台
 
 1. 在 `src/adapters/` 寫一個 adapter，把平台的資料轉成共用的 acquired-resource 格式。
-2. 在 `src/contracts/resource.ts` 加上它的身分（URL 格式、`kind` 和 `platform`），
-   資料庫也加對應的 constraint。
+2. 加上它的身分：URL 格式在 `src/contracts/resource-url.ts`，`kind` 和 `platform` 在
+   `src/contracts/resource-kinds.ts`，資料庫也加對應的 constraint。
 3. 如果新內容不是透過 feed 取得，再到 `src/monitors/` 加一個 monitor，並在
    `src/contracts/monitors.ts` 加上它的 kind。
 
@@ -115,7 +115,7 @@ Workflow、寫入和後續工作都不用改。
 
 ## 自架
 
-需要 Cloudflare 帳號、PostgreSQL，以及 Docker（部署時會建 Zotero container）。
+需要 Cloudflare 帳號、PostgreSQL，以及 Docker（部署時會建 PDF 繪圖的 container）。
 資料庫的 schema 和 migration 屬於 commonplot app，沒有公開。
 
 1. **Hyperdrive** 指向你的資料庫，把 id 填進 `cloudflare.config.ts`。
@@ -138,6 +138,7 @@ Workflow、寫入和後續工作都不用改。
 | --- | --- |
 | `YOUTUBE_API_KEY` | YouTube 資料與頻道 monitor |
 | `OPENALEX_API_KEY` | 論文書目與開放取用全文 |
+| `MISTRAL_API_KEY` | 讀取每份 PDF（Mistral OCR，按頁計費） |
 | `FASTINO_API_KEY` | entity 擷取 |
 
 | Binding | 用途 |
