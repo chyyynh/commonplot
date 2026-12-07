@@ -100,21 +100,14 @@ async function hostedImage(images: ImagesBinding, imageId: string): Promise<Imag
 
 type ImageUpload = Readonly<{ bytes: ArrayBuffer; filename: string; metadata?: Record<string, unknown> }>;
 
-/**
- * The image `name` of `owner`, uploaded from `load` only when it is missing. Its id starts with its owner's prefix, a
- * single path segment (the local store reads an id up to its first slash), and `creator` is what lists an owner's images.
- */
-async function storedImage(
+async function uploadImage(
 	images: ImagesBinding,
 	owner: ImageOwner,
 	name: string,
-	load: () => Promise<ImageUpload>,
+	{ bytes, filename, metadata }: ImageUpload,
 ): Promise<ImageMetadata> {
 	const imageId = `${owner.prefix}-${name}`;
-	const existing = await hostedImage(images, imageId);
-	if (existing) return existing;
 	const startedAt = performance.now();
-	const { bytes, filename, metadata } = await load();
 	try {
 		const image = await images.hosted.upload(bytes, { id: imageId, creator: owner.creator, filename, metadata, requireSignedURLs: false });
 		console.info({
@@ -130,6 +123,21 @@ async function storedImage(
 		if (raced) return raced;
 		throw new Error(`images_write_error: ${errorMessage(error)}`);
 	}
+}
+
+/**
+ * The image `name` of `owner`, uploaded from `load` only when it is missing. Its id starts with its owner's prefix, a
+ * single path segment (the local store reads an id up to its first slash), and `creator` is what lists an owner's images.
+ */
+async function storedImage(
+	images: ImagesBinding,
+	owner: ImageOwner,
+	name: string,
+	load: () => Promise<ImageUpload>,
+): Promise<ImageMetadata> {
+	const existing = await hostedImage(images, `${owner.prefix}-${name}`);
+	if (existing) return existing;
+	return uploadImage(images, owner, name, await load());
 }
 
 /** One stored page per paper and PDF, so another PDF renders anew; `render` runs only when it is missing. */
@@ -168,12 +176,13 @@ export async function ownedImage(images: ImagesBinding, owner: ImageOwner, name:
 
 /** An image Core made itself, such as an area cropped from a PDF, as the hosted image `name` of `owner`, stored once. */
 export async function hostOwnedImage(images: ImagesBinding, owner: ImageOwner, name: string, bytes: Uint8Array, filename: string) {
-	const image = await storedImage(images, owner, name, async () => ({
-		// A copy: a Node buffer may be a view of a larger pooled one.
-		bytes: bytes.slice().buffer,
+	// A copy: a Node buffer may be a view of a larger pooled one.
+	const copy = bytes.slice();
+	const image = await uploadImage(images, owner, name, {
+		bytes: copy.buffer,
 		filename,
-		metadata: await probeImageDimensions(images, new Blob([bytes.slice()]).stream(), filename),
-	}));
+		metadata: await probeImageDimensions(images, new Blob([copy]).stream(), filename),
+	});
 	return hostedPicture(image);
 }
 

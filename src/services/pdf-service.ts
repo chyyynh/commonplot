@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import { hash } from 'node:crypto';
 import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
+import pLimit from 'p-limit';
 import type { ReadDocument } from '../contracts/acquired-resource.ts';
 import { keyImageOwner } from '../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../contracts/paper-identity.ts';
@@ -61,7 +62,11 @@ async function putPdfDerivative(
 /** Keep only one bounded PNG row in memory while the renderer streams a batch. */
 async function* renderedRows(response: Response): AsyncGenerator<Record<string, unknown>> {
 	if (!response.body) throw new Error('PDF render response is empty');
-	const stream = limitByteStream(response.body, RENDER_BATCH_SIZE * MAX_ROW_BYTES, () => new Error('PDF render batch is too large'));
+	const stream = limitByteStream(
+		response.body,
+		RENDER_BATCH_SIZE * MAX_ROW_BYTES,
+		() => new NonRetryableError('PDF render batch is too large'),
+	);
 	const reader = stream.getReader();
 	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
 	let pending = '';
@@ -72,12 +77,12 @@ async function* renderedRows(response: Response): AsyncGenerator<Record<string, 
 			finished = done;
 			pending += decoder.decode(value, { stream: !done });
 			for (let newline = pending.indexOf('\n'); newline >= 0; newline = pending.indexOf('\n')) {
-				if (newline > MAX_ROW_BYTES) throw new Error('PDF render row is too large');
+				if (newline > MAX_ROW_BYTES) throw new NonRetryableError('PDF render row is too large');
 				const row = pending.slice(0, newline);
 				pending = pending.slice(newline + 1);
 				if (row.trim()) yield JSON.parse(row) as Record<string, unknown>;
 			}
-			if (pending.length > MAX_ROW_BYTES) throw new Error('PDF render row is too large');
+			if (pending.length > MAX_ROW_BYTES) throw new NonRetryableError('PDF render row is too large');
 		}
 		if (pending.trim()) yield JSON.parse(pending) as Record<string, unknown>;
 	} finally {
@@ -93,11 +98,11 @@ function rowPng(row: Record<string, unknown>): Buffer {
 		throw new ErrorType(row.error.slice(0, MAX_ERROR_BODY_BYTES));
 	}
 	if (typeof row.pngBase64 !== 'string' || !row.pngBase64.length || row.pngBase64.length > MAX_ROW_BYTES) {
-		throw new Error('Rendered PNG is missing or too large');
+		throw new NonRetryableError('Rendered PNG is missing or too large');
 	}
 	const png = Buffer.from(row.pngBase64, 'base64');
 	if (png.length > MAX_PNG_BYTES || png.length < 8 || !png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
-		throw new Error('Rendered area is not a bounded PNG');
+		throw new NonRetryableError('Rendered area is not a bounded PNG');
 	}
 	return png;
 }
@@ -154,15 +159,22 @@ async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: re
 			if (!pdf) throw new NonRetryableError('PDF source object is missing');
 			const rows = await renderAreas(pdf.body, pdf.size, batch);
 			const expected = new Set(batch.map(({ id }) => id));
+			const uploadLimit = pLimit(3);
+			const uploads: Promise<void>[] = [];
 			for await (const row of rows) {
 				const id = row.id;
 				if (typeof id !== 'string' || !expected.delete(id)) throw new Error('PDF render returned an unexpected or duplicate ID');
-				try {
-					hosted[id] = await hostOwnedImage(env.IMAGES, owner, id, rowPng(row), `${id}.png`);
-				} catch (error) {
-					failed.set(id, renderFailure(error));
-				}
+				uploads.push(
+					uploadLimit(async () => {
+						try {
+							hosted[id] = await hostOwnedImage(env.IMAGES, owner, id, rowPng(row), `${id}.png`);
+						} catch (error) {
+							failed.set(id, renderFailure(error));
+						}
+					}),
+				);
 			}
+			await Promise.all(uploads);
 			for (const id of expected) failed.set(id, { reason: 'PDF render ended before this area was returned', retryable: true });
 		} catch (error) {
 			for (const { id } of batch) if (!hosted[id]) failed.set(id, renderFailure(error));
@@ -338,6 +350,7 @@ const INACTIVITY_TIMEOUT_MS = 30 * 1000;
 const READY_TIMEOUT_MS = 60_000;
 const READY_POLL_MS = 250;
 const PING_TIMEOUT_MS = 5_000;
+const RENDER_REQUEST_TIMEOUT_MS = 240_000;
 
 /** Durable Object-scheduled PDF renderer (pdf.js and canvas). Each call streams one R2 PDF into the container. */
 export class PdfRender extends DurableObject<CoreEnv> {
@@ -356,6 +369,7 @@ export class PdfRender extends DurableObject<CoreEnv> {
 			body: input.pipeThrough(new FixedLengthStream(byteLength)),
 			headers: { 'content-type': 'application/pdf', 'x-pdf-areas': JSON.stringify(areas) },
 			method: 'POST',
+			signal: AbortSignal.timeout(RENDER_REQUEST_TIMEOUT_MS),
 		});
 		console.info({
 			tag: 'PDF_PARSE',
