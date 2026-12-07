@@ -116,16 +116,9 @@ export function kindHas<R extends ResourceKindRule>(kind: ResourceKind, rule: R)
 	return RESOURCE_KINDS[kind][rule];
 }
 
-/** The platforms a Resource is recognised on, and the kinds each hosts. A tweet is a post, or a blog when it publishes an X Article. */
-export const RESOURCE_PLATFORM_KINDS = {
-	lesswrong: ['blog'],
-	hackernews: ['blog'],
-	twitter: ['post', 'blog'],
-	youtube: ['video'],
-} as const satisfies Record<string, readonly ResourceKind[]>;
-
-export type ResourcePlatform = keyof typeof RESOURCE_PLATFORM_KINDS;
-export const RESOURCE_PLATFORM_NAMES = Object.keys(RESOURCE_PLATFORM_KINDS) as ResourcePlatform[];
+/** Platforms a Resource can belong to (independent of its `kind`). */
+export const RESOURCE_PLATFORM_NAMES = ['lesswrong', 'hackernews', 'twitter', 'youtube'] as const;
+export type ResourcePlatform = (typeof RESOURCE_PLATFORM_NAMES)[number];
 
 export const ResourceCreatorsSchema = z.array(ResourceCreatorSchema);
 export type ResourceMediaAttachment = Readonly<z.infer<typeof ResourceMediaAttachmentSchema>>;

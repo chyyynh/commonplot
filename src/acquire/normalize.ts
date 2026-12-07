@@ -4,7 +4,7 @@ import { toString } from 'mdast-util-to-string';
 import { resourceBody, stringifyMarkdown } from '../contracts/markdown';
 import { isPaperIdentifierScheme } from '../contracts/paper-identity';
 import { ResourceIdentifierSchema, ResourceIdentifiersSchema } from '../contracts/resource';
-import { RESOURCE_KINDS, RESOURCE_PLATFORM_KINDS, ResourceCreatorsSchema } from '../contracts/resource-kinds';
+import { RESOURCE_KINDS, ResourceCreatorsSchema } from '../contracts/resource-kinds';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import type { AcquiredResource, SourceHints } from './types';
 
@@ -65,9 +65,7 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	const identifiers = ResourceIdentifiersSchema.parse(resource.resourceIdentifiers ?? []);
 	if (
 		resourcePlatform !== null
-			? !(RESOURCE_PLATFORM_KINDS[resourcePlatform] as readonly string[]).includes(resource.kind) ||
-				!identifiers.length ||
-				identifiers.some(({ scheme }) => scheme !== resourcePlatform)
+			? !identifiers.length || identifiers.some(({ scheme }) => scheme !== resourcePlatform)
 			: resource.kind === 'paper'
 				? !identifiers.length || identifiers.some((identifier) => !isPaperIdentifierScheme(identifier.scheme))
 				: identifiers.length > 0
