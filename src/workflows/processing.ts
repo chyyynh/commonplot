@@ -3,11 +3,12 @@ import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../adapters/acquire';
 import type { AcquisitionInput } from '../contracts/acquired-resource';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
-import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
+import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { MONITOR_QUALITY_MIN } from '../contracts/quality';
 import type { ResourceKind } from '../contracts/resource-kinds';
+import { isTranslatable } from '../contracts/resource-language';
 import { blobKey } from '../contracts/storage-keys';
 import { stageBoilerplate } from '../judge/boilerplate';
 import { stageLanguage } from '../judge/language';
@@ -24,13 +25,12 @@ import {
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
 } from '../store/resources';
-import { loadTranslationCandidate } from '../store/translations';
 import { enqueueMonitorDrafts } from './admission';
 import { deriveResource } from './derivation';
 import { stagePaperPage } from './paper-page';
 import { stageResourceReferences } from './references';
 import { admitRequests } from './requests';
-import { admitTranslation } from './translation';
+import { admitPendingTranslations } from './translation';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
 function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
@@ -171,7 +171,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			boilerplateAsked: cleaned.asked,
 			boilerplateRemoved: cleaned.removed,
 		});
-		if (quality !== null && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
+		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
+		if (quality !== null && quality < MONITOR_QUALITY_MIN && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
 			return { outcome: 'rejected', quality };
 		const owned = earlyImages ?? (await hostImages());
 		const persistenceTarget = await this.persistenceTarget(target, step, resource.kind, owned.resourceId);
@@ -347,22 +348,18 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				},
 			},
 			// Content translates here where it does automatically, or to renew one a reader has; readers request the rest.
-			// Each waits for its language's card, whose title and summary it reads for the names to keep.
-			...CONTENT_TRANSLATION_LANGS.map((lang) => ({
-				name: `translation-${lang}`,
-				when: true,
+			// Waits for the cards so each translation reads its language's title and summary for names to keep.
+			{
+				name: 'translations',
+				when: !written || persistence.pendingTranslations.length > 0,
 				run: async () => {
-					await summary(lang);
-					await step.do(`start-resource-translation-${lang.toLowerCase()}-v1`, STORAGE_STEP, () =>
-						withCoreDb(this.env, async (db) => {
-							const candidate = await loadTranslationCandidate(db, resourceId, lang);
-							return candidate && (candidate.automatic || candidate.inputHash === candidate.textHash)
-								? admitTranslation(db, resourceId, candidate.textHash, lang)
-								: false;
-						}),
+					await summary();
+					const automaticLangs = AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(hosted, lang));
+					await step.do('start-resource-translations-v1', STORAGE_STEP, () =>
+						withCoreDb(this.env, (db) => admitPendingTranslations(db, resourceId, automaticLangs)),
 					);
 				},
-			})),
+			},
 			{
 				name: 'subject',
 				when: !!subjectUrl && written && subjectResourceId === null,

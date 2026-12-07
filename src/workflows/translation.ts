@@ -11,7 +11,13 @@ import { failureReason, translateContent } from '../services/translation';
 import { STORAGE_STEP, stepJson } from '../services/workflow-step';
 import { withCoreDb } from '../store/db';
 import { failDerivation, settleDerivation } from '../store/derivations';
-import { claimTranslation, loadResourceTranslationInput, loadTranslationCandidate, persistMachineTranslation } from '../store/translations';
+import {
+	claimPendingTranslations,
+	claimTranslation,
+	loadResourceTranslationInput,
+	loadTranslationCandidate,
+	persistMachineTranslation,
+} from '../store/translations';
 import { derivationInstance } from './derivation';
 
 // Admission: a translation's row is the job, and whoever claims it starts its next attempt. Write time, a reader and
@@ -35,6 +41,17 @@ export async function admitTranslation(db: NodePgDatabase, resourceId: string, t
 		create_ms: Math.round(performance.now() - claimed),
 	});
 	return true;
+}
+
+/** Claims and starts every due content translation for `resourceId` in one query and one Workflow batch. */
+export async function admitPendingTranslations(db: NodePgDatabase, resourceId: string, automaticLangs: readonly ContentTranslationLang[]) {
+	const claimed = await claimPendingTranslations(db, resourceId, automaticLangs);
+	if (!claimed.length) return 0;
+	await createInstances(
+		coreExports.ResourceDerivationWorkflow,
+		claimed.map(({ lang, inputHash, runId }) => derivationInstance({ resourceId, inputHash, kind: 'translation', lang, runId })),
+	);
+	return claimed.length;
 }
 
 /**

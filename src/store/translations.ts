@@ -2,11 +2,11 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
-import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
+import { AUTOMATIC_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
 import type { ResourceKind } from '../contracts/resource-kinds';
 import { contentTranslationState, isTranslatable, MAX_AUTOMATIC_CONTENT_CHARACTERS } from '../contracts/resource-language';
 import type { TranslatedContent } from '../services/translation';
-import { DERIVATION_RUN_PREFIX, type Derivation, KEEP_TEXT_OF_SAME_INPUT_SQL, settleDerivation } from './derivations';
+import { DERIVATION_RUN_PREFIX, KEEP_TEXT_OF_SAME_INPUT_SQL, settleDerivation } from './derivations';
 
 type ResourceTranslationCandidate = Readonly<{ kind: ResourceKind; originalLang: string }>;
 
@@ -60,7 +60,7 @@ export async function persistMachineTranslation(
  * Monitor discoveries, and the subjects their carriers point at, translate in full into the automatic languages at the
  * operator's cost. Everything else translates its content only when a reader asks for it.
  */
-const AUTOMATIC_CONTENT_TRANSLATION_SQL = sql`(
+export const AUTOMATIC_CONTENT_TRANSLATION_SQL = sql`(
 	EXISTS (
 		SELECT 1 FROM resource_requests discovery
 		WHERE discovery.requester = 'monitor' AND discovery.status = 'fulfilled'
@@ -104,26 +104,37 @@ export async function loadTranslationCandidate(db: NodePgDatabase, resourceId: s
 }
 
 /**
- * The content translations a written original waits for, in the transaction that wrote it: where its content
- * translates automatically, and every language a reader already asked for, of this text or the one it replaced. A
- * reader paid for that translation once, so new text is translated again on Core's account.
+ * Claims every content translation due for `resourceId` in one query: pending rows opened on write, plus any
+ * `automaticLangs` eligible now (such as when a monitor discovers a Resource already stored by a user).
  */
-export async function requiredTranslations(tx: NodePgDatabase, resourceId: string): Promise<Derivation[]> {
-	const { rows } = await tx.execute<ResourceTranslationCandidate & { automatic: boolean; translatedLangs: string[] }>(sql`
-		SELECT ${CANDIDATE_COLUMNS}, ${AUTOMATIC_CONTENT_TRANSLATION_SQL} AS automatic,
-		       ARRAY(SELECT translation.lang FROM resource_derivations translation
-		             WHERE translation.resource_id = resource.id AND translation.kind = 'translation') AS "translatedLangs"
-		FROM resources resource
-		LEFT JOIN resource_content original ON original.resource_id = resource.id
+export async function claimPendingTranslations(db: NodePgDatabase, resourceId: string, automaticLangs: readonly ContentTranslationLang[]) {
+	const { rows } = await db.execute<{ lang: ContentTranslationLang; inputHash: string; runId: string }>(sql`
+		WITH due AS (
+			SELECT lang FROM resource_derivations
+			WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND status = 'pending' AND run_id IS NULL
+			UNION
+			SELECT lang
+			FROM resources resource
+			LEFT JOIN resource_content original ON original.resource_id = resource.id
+			CROSS JOIN unnest(${sql.param([...automaticLangs])}::text[]) AS lang
+			WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
+			  AND ${AUTOMATIC_CONTENT_TRANSLATION_SQL}
+		)
+		INSERT INTO resource_derivations AS current
+			(resource_id, kind, lang, input_hash, status, attempts, run_id, retry_at, error, updated_at)
+		SELECT resource.id, 'translation', due.lang, resource.text_hash, 'pending', 1,
+		       ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), NULL, NULL, NOW()
+		FROM resources resource JOIN due ON true
 		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
+		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
+			(input_hash, status, run_id, retry_at, error, updated_at) =
+			(EXCLUDED.input_hash, 'pending', EXCLUDED.run_id, NULL, NULL, NOW()),
+			attempts = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.attempts + 1 ELSE 1 END,
+			${KEEP_TEXT_OF_SAME_INPUT_SQL}
+		WHERE current.input_hash <> EXCLUDED.input_hash OR (current.run_id IS NULL AND current.status <> 'done')
+		RETURNING lang, input_hash AS "inputHash", run_id AS "runId"
 	`);
-	const row = rows[0];
-	if (!row) return [];
-	return CONTENT_TRANSLATION_LANGS.filter(
-		(lang) =>
-			isTranslatable(row, lang) &&
-			((row.automatic && (AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang)) || row.translatedLangs.includes(lang)),
-	).map((lang) => ({ kind: 'translation', lang }));
+	return rows;
 }
 
 /**
