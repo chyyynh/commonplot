@@ -16,7 +16,7 @@ import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
 import { kindWhere, lockKeys, READABLE_ORIGINAL_SQL } from './db';
-import { type Derivation, heldDerivations, syncDerivations } from './derivations';
+import { type Derivation, pendingDerivations, syncDerivations } from './derivations';
 import { normalizeEntityName } from './entities';
 import { fulfillRequests } from './requests';
 
@@ -489,7 +489,6 @@ export async function persistResolvedResource(
 			? await syncDerivations(
 					tx,
 					claim.resourceId,
-					runId,
 					written.derivations,
 					AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
 					CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
@@ -532,7 +531,10 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 		JOIN resource_requests settled ON settled.target_key = lead.target_key AND settled.updated_at = lead.updated_at
 		WHERE lead.id = ${requestId}::uuid AND settled.status = 'fulfilled'
 	`);
-	const open = await heldDerivations(tx, stored.id, runId);
+	const open =
+		outcome === 'written'
+			? await pendingDerivations(tx, stored.id, stored.revision)
+			: { derivations: [], pendingTranslations: [] as ContentTranslationLang[] };
 	console.info({ tag: 'PERSIST', msg: 'Replayed a committed write', resource_id: stored.id, run_id: runId, outcome });
 	return {
 		...committed(stored, outcome),
