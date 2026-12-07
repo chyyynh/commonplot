@@ -212,7 +212,7 @@ async function writeCanonicalResource(
 	resource: HostedResource,
 	content: string,
 	existing: boolean,
-	bumpRevision: boolean,
+	rederive: boolean,
 	subjectResourceId: string | null,
 	fence: number | null,
 	requestId: string,
@@ -223,23 +223,6 @@ async function writeCanonicalResource(
 		kind, resource_platform, source_name, title, description, url, file_type, pdf_hash, original_lang, published_date,
 		og_image_url, og_image_width, og_image_height, kind_metadata, subject_resource_id, revision, quality_score,
 		scraped_date, updated_at
-	`;
-	const preview = await articlePreview(db, resourceId, resource);
-	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
-	const keepsImage = resource.kind === 'paper' || resource.kind === 'document';
-	const values = sql`
-		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${resource.url},
-		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
-		${
-			existing
-				? sql`CASE WHEN ${keepsImage}::boolean THEN og_image_url ELSE ${preview.url} END,
-				      CASE WHEN ${keepsImage}::boolean THEN og_image_width ELSE ${preview.width}::integer END,
-				      CASE WHEN ${keepsImage}::boolean THEN og_image_height ELSE ${preview.height}::integer END`
-				: sql`${preview.url}, ${preview.width}, ${preview.height}`
-		},
-		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${subjectResourceId}::uuid,
-		${existing ? sql`CASE WHEN ${bumpRevision}::boolean THEN revision + 1 ELSE revision END` : sql`1`},
-		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
 	`;
 	// A block the stored body already holds keeps its ID; the row is locked, so no other write numbers it meanwhile.
 	let previousBody: { tree: Root; next: number } | null = null;
@@ -267,6 +250,31 @@ async function writeCanonicalResource(
 			DELETE FROM resource_creators WHERE resource_id = ${resourceId}::uuid
 		`);
 	}
+	// A new revision of the original when its language, title or text changed, or a rederive asks for one: what was
+	// derived from the previous one is made again. Block IDs are no part of the text.
+	const changed = (previousBody ? stringifyMarkdown(previousBody.tree) : '') !== content;
+	const revision = existing
+		? sql`CASE WHEN revision = 0 OR ${rederive || changed}::boolean
+		          OR original_lang IS DISTINCT FROM ${resource.originalLang}::text OR title IS DISTINCT FROM ${resource.title}::text
+		      THEN revision + 1 ELSE revision END`
+		: sql`1`;
+	const preview = await articlePreview(db, resourceId, resource);
+	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
+	const keepsImage = resource.kind === 'paper' || resource.kind === 'document';
+	const values = sql`
+		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${resource.url},
+		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
+		${
+			existing
+				? sql`CASE WHEN ${keepsImage}::boolean THEN og_image_url ELSE ${preview.url} END,
+				      CASE WHEN ${keepsImage}::boolean THEN og_image_width ELSE ${preview.width}::integer END,
+				      CASE WHEN ${keepsImage}::boolean THEN og_image_height ELSE ${preview.height}::integer END`
+				: sql`${preview.url}, ${preview.width}, ${preview.height}`
+		},
+		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${subjectResourceId}::uuid,
+		${revision},
+		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
+	`;
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = content ? JSON.stringify(body.tree) : null;
 	const transcript = resource.youtube?.lines ? JSON.stringify(resource.youtube.lines) : null;
@@ -628,22 +636,13 @@ async function writeOriginal(
 	if (outcome === 'written') {
 		const subject = soleOwner(subjectCandidates);
 		const subjectResourceId = subject && subject.id !== resourceId && (await lockResource(tx, subject.id)).hasOriginal ? subject.id : null;
-		// Only bump revision when derivations should regenerate: first write, language change, explicit force/rederive,
-		// upload re-read, or a body that grew to at least 2× the stored length (e.g., stub/abstract replaced by full text).
-		const bumpRevision =
-			!root ||
-			root.revision === 0 ||
-			target.kind === 'upload' ||
-			resource.originalLang !== root.originalLang ||
-			(target.kind === 'existing' && (!!target.force || !!target.rederive)) ||
-			(content.length > 0 && content.length >= root.originalChars * 2);
 		return writeCanonicalResource(
 			tx,
 			resourceId,
 			resource,
 			content,
 			root !== null,
-			bumpRevision,
+			target.kind === 'existing' && !!target.rederive,
 			subjectResourceId,
 			target.kind === 'existing' ? target.fence : null,
 			requestId,

@@ -111,33 +111,26 @@ check(
 );
 check('resync: replay answers the same', same(resynced, resyncedAgain), { resynced: view(resynced), resyncedAgain: view(resyncedAgain) });
 
-// 3b. A minor non-forced resync updates the body without bumping revision or re-opening settled derivations.
+// 3b. A resync that finds the same text keeps the revision and leaves settled derivations alone.
 await db.execute(sql`UPDATE resource_derivations SET status = 'done', run_id = NULL WHERE resource_id = ${first.id}::uuid`);
 const [leadMinor] = await recordRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: first.id } }]);
 const minorFence = await claimAcquisitionFence(db, first.id);
 const minorTarget = { kind: 'existing', resourceId: first.id, fence: minorFence };
-const minor = await persistResolvedResource(
-	db,
-	hosted('a second, slightly tweaked'),
-	minorTarget,
-	leadMinor.id,
-	leadMinor.workflowId,
-	blob,
-);
+const minor = await persistResolvedResource(db, hosted('a second, different text'), minorTarget, leadMinor.id, leadMinor.workflowId, blob);
 const minorAgain = await persistResolvedResource(
 	db,
-	hosted('a second, slightly tweaked'),
+	hosted('a second, different text'),
 	minorTarget,
 	leadMinor.id,
 	leadMinor.workflowId,
 	blob,
 );
 check(
-	'minor resync: keeps revision and settled derivations',
+	'same-text resync: keeps revision and settled derivations',
 	minor.outcome === 'written' && minor.revision === resynced.revision && minor.derivations.length === 0,
 	view(minor),
 );
-check('minor resync: replay answers the same', same(minor, minorAgain), { minor: view(minor), minorAgain: view(minorAgain) });
+check('same-text resync: replay answers the same', same(minor, minorAgain), { minor: view(minor), minorAgain: view(minorAgain) });
 
 // 4. An older attempt that commits after a newer one is superseded, on replay too.
 const [leadD] = await recordRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: first.id } }]);
