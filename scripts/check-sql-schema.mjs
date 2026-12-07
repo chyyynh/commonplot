@@ -23,6 +23,7 @@ import {
 	RESOURCE_CREATOR_ROLES,
 	RESOURCE_KEY_SCHEMES,
 	RESOURCE_KIND_NAMES,
+	RESOURCE_LINK_KINDS,
 	RESOURCE_PLATFORM_NAMES,
 } from '../src/contracts/resource-kinds.ts';
 
@@ -275,6 +276,7 @@ const contracts = [
 		expect: ([kind, platform]) => RESOURCE_KIND_NAMES.includes(kind) && (platform === null || RESOURCE_PLATFORM_NAMES.includes(platform)),
 	},
 	listed('resource_keys_scheme_check', 'scheme', RESOURCE_KEY_SCHEMES),
+	listed('resource_links_kind_check', 'kind', RESOURCE_LINK_KINDS),
 	listed('entity_identities_source_check', 'source', ENTITY_IDENTITY_SOURCES),
 	listed('resource_creators_role_check', 'role', RESOURCE_CREATOR_ROLES),
 	listed('entities_type_check', 'type', ENTITY_TYPES),

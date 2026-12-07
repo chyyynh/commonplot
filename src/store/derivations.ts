@@ -168,8 +168,12 @@ export async function completeEntities(db: NodePgDatabase, resourceId: string, r
 				  AND revision = ${revision} AND status <> 'done'
 				  AND EXISTS (SELECT 1 FROM locked)
 				RETURNING kind
-			), cleared AS (
-				DELETE FROM resource_entities WHERE resource_id = ${resourceId}::uuid AND EXISTS (SELECT 1 FROM settled)
+			), cleared_mentions_only AS (
+				DELETE FROM resource_entities
+				WHERE resource_id = ${resourceId}::uuid AND NOT authored AND EXISTS (SELECT 1 FROM settled)
+			), cleared_mentions_flags AS (
+				UPDATE resource_entities SET subject = false, mentioned = false
+				WHERE resource_id = ${resourceId}::uuid AND authored AND EXISTS (SELECT 1 FROM settled)
 			)
 			SELECT kind FROM settled
 		`);
@@ -285,7 +289,7 @@ export async function loadDerivationSource(db: NodePgDatabase, resourceId: strin
 	const { rows } = await db.execute<Omit<DerivationSource, 'content'> & { tree: Root | null }>(sql`
 		SELECT resource.kind, resource.resource_platform AS "resourcePlatform", resource.original_lang AS "originalLang",
 		       COALESCE(resource.source_name, '') AS source,
-		       ARRAY(SELECT creator.name FROM resource_creators creator WHERE creator.resource_id = resource.id ORDER BY creator.position) AS byline,
+		       ARRAY(SELECT entry ->> 'name' FROM jsonb_array_elements(resource.byline) WITH ORDINALITY AS item(entry, pos) ORDER BY item.pos) AS byline,
 		       resource.title, resource.description, body.tree
 		FROM resources resource
 		LEFT JOIN resource_content body ON body.resource_id = resource.id

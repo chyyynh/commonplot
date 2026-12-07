@@ -44,3 +44,11 @@ export function kindWhere(column: SQL, rule: ResourceKindRule, value = true): SQ
 /** Whether a Resource has a readable original, over the `resource` alias. An untitled kind needs no title. */
 export const READABLE_ORIGINAL_SQL = sql`COALESCE((${kindWhere(sql`resource.kind`, 'titled', false)} OR BTRIM(resource.title) <> '')
 	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = resource.id), false)`;
+
+/** Resource IDs matching a JSON object `{ normalizedUrl, identifiers }` by URL or identifier key. */
+export const MATCHING_KEY_IDS_SQL = (entry: SQL) => sql`
+	SELECT resource_id AS id FROM resource_keys WHERE scheme = 'url' AND value = ${entry}->>'normalizedUrl'
+	UNION SELECT stored.resource_id AS id
+	FROM jsonb_to_recordset(${entry}->'identifiers') AS incoming(scheme text, value text)
+	JOIN resource_keys stored USING (scheme, value)
+`;

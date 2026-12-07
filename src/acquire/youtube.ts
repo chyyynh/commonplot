@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { plainTextTree, transcriptTree } from '../contracts/markdown';
 import { errorMessage, fetchJson } from '../lib/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
-import type { PlatformResource, YouTubeChapter, YouTubeTranscript } from './types';
+import type { PlatformResource, YouTubeChapter } from './types';
 import { buildTranscriptLines, fetchYouTubeCaptions } from './youtube-captions';
 
 const YOUTUBE_API_TIMEOUT_MS = 15_000;
@@ -201,7 +201,7 @@ export async function stageYouTubeAcquisition(env: CoreEnv, step: WorkflowStep, 
 	const lines = captions && buildTranscriptLines(captions.cues);
 	return {
 		...video,
+		kindMetadata: { ...video.kindMetadata, hasTranscript: Boolean(lines?.length) },
 		tree: lines?.length ? transcriptTree(lines, chapters) : plainTextTree(video.summary),
-		youtube: { lines, chapters },
-	} satisfies PlatformResource & { youtube: YouTubeTranscript };
+	} satisfies PlatformResource;
 }

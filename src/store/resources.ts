@@ -10,12 +10,20 @@ import { numberBlocks } from '../contracts/block-ids';
 import { type HostedPreview, normalizedResourceImageUrl, PAPER_PAGE_SIZE } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang, SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
+import { canonicalPaperUrl, paperIdentifiersFromIdentity } from '../contracts/paper-identity';
 import { ResourceIdentifiersSchema } from '../contracts/resource';
-import { type EntityIdentityProfile, type ResourceKind, type ResourcePlatform, RESOURCE_KINDS } from '../contracts/resource-kinds';
+import {
+	type EntityIdentityProfile,
+	type ResourceBylineEntry,
+	type ResourceKind,
+	type ResourcePlatform,
+	RESOURCE_KINDS,
+	type StoredReferenceEntry,
+} from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
-import { kindWhere, lockKeys, READABLE_ORIGINAL_SQL } from './db';
+import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
 import { type Derivation, pendingDerivations, syncDerivations } from './derivations';
 import { normalizeEntityName } from './entities';
 import { fulfillRequests } from './requests';
@@ -63,14 +71,6 @@ type LockedRoot = StoredResource &
 
 /** A write replaced the original, a degraded reacquisition kept the stored one, or a newer attempt had already committed. */
 type PersistOutcome = 'written' | 'kept' | 'superseded';
-
-/** Resource IDs matching a JSON object `{ normalizedUrl, identifiers }` by URL or identifier key. */
-const MATCHING_KEY_IDS_SQL = (entry: SQL) => sql`
-	SELECT resource_id AS id FROM resource_keys WHERE scheme = 'url' AND value = ${entry}->>'normalizedUrl'
-	UNION SELECT stored.resource_id AS id
-	FROM jsonb_to_recordset(${entry}->'identifiers') AS incoming(scheme text, value text)
-	JOIN resource_keys stored USING (scheme, value)
-`;
 
 /** Use the same candidates for admission, canonical persistence, and subject attachment. */
 async function findResourceCandidates(
@@ -126,7 +126,7 @@ async function lockResourceIfAny(db: NodePgDatabase, resourceId: string, include
 		       resource.revision
 		       ${
 							includeBody
-								? sql`, body.tree AS "previousTree", body.next_block_id AS "previousNextBlockId", COALESCE(body.has_transcript, false) AS "hasTranscript"`
+								? sql`, body.tree AS "previousTree", body.next_block_id AS "previousNextBlockId", COALESCE((resource.kind_metadata ->> 'hasTranscript')::boolean, false) AS "hasTranscript"`
 								: sql``
 						}
 		FROM resources resource
@@ -176,14 +176,15 @@ async function writeCanonicalResource(
 	const translatableLangs = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(resource, lang));
 	const columns = sql`
 		kind, resource_platform, source_name, title, description, url, file_type, pdf_hash, original_lang, published_date,
-		og_image_url, og_image_width, og_image_height, kind_metadata, subject_resource_id, revision, quality_score,
+		og_image_url, og_image_width, og_image_height, kind_metadata, byline, subject_resource_id, revision, quality_score,
 		scraped_date, updated_at
 	`;
 	// A block the stored body already holds keeps its ID; the row is locked, so no other write numbers it meanwhile.
 	const previousBody =
 		root?.previousTree && root.previousNextBlockId !== null ? { tree: root.previousTree, next: root.previousNextBlockId } : null;
 	if (existing) {
-		if (resource.youtube && root.hasTranscript && !resource.youtube.lines?.length)
+		const hasTranscript = Boolean(resource.kindMetadata && 'hasTranscript' in resource.kindMetadata && resource.kindMetadata.hasTranscript);
+		if (resource.resourcePlatform === 'youtube' && root.hasTranscript && !hasTranscript)
 			throw new NonRetryableError('YouTube reacquisition returned no captions for an existing transcript');
 		const baseKinds = derivations.map(({ kind }) => kind);
 		const baseLangs = derivations.map(({ lang }) => lang);
@@ -195,8 +196,6 @@ async function writeCanonicalResource(
 			), cleared_preferred AS (
 				UPDATE resource_keys SET preferred = false
 				WHERE resource_id = ${resourceId}::uuid AND scheme = 'url' AND preferred AND value IS DISTINCT FROM ${resource.normalizedUrl}
-			), cleared_references AS (
-				DELETE FROM resource_references WHERE resource_id = ${resourceId}::uuid
 			), cleared_links AS (
 				DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid
 			), keep_derivations AS (
@@ -206,8 +205,12 @@ async function writeCanonicalResource(
 			), cleared_derivations AS (
 				DELETE FROM resource_derivations
 				WHERE resource_id = ${resourceId}::uuid AND (kind, lang) NOT IN (SELECT kind, lang FROM keep_derivations)
+			), cleared_authored_only AS (
+				DELETE FROM resource_entities
+				WHERE resource_id = ${resourceId}::uuid AND authored AND NOT mentioned
 			)
-			DELETE FROM resource_creators WHERE resource_id = ${resourceId}::uuid
+			UPDATE resource_entities SET authored = false, author_position = NULL
+			WHERE resource_id = ${resourceId}::uuid AND authored AND mentioned
 		`);
 	}
 	// A new revision of the original when its language, title or text changed, or a rederive asks for one: what was
@@ -222,6 +225,7 @@ async function writeCanonicalResource(
 	const preview = previewForWrite(resource);
 	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
 	const keepsImage = resource.kind === 'paper' || resource.kind === 'document';
+	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal }) => ({ role, name: literal }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${resource.url},
 		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
@@ -232,41 +236,58 @@ async function writeCanonicalResource(
 				      CASE WHEN ${keepsImage}::boolean THEN og_image_height ELSE ${preview.height}::integer END`
 				: sql`${preview.url}, ${preview.width}, ${preview.height}`
 		},
-		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${subjectResourceId}::uuid,
+		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${JSON.stringify(byline)}::jsonb, ${subjectResourceId}::uuid,
 		${revision},
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
 	`;
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = JSON.stringify(body.tree);
-	const transcript = resource.youtube?.lines ? JSON.stringify(resource.youtube.lines) : null;
-	const chapters = resource.youtube ? JSON.stringify(resource.youtube.chapters) : null;
+	const bibliography: StoredReferenceEntry[] | null = resource.references?.length
+		? resource.references.map((reference, index) => ({ ordinal: index + 1, ...reference }))
+		: null;
 	const keys = [
 		...(resource.normalizedUrl ? [{ scheme: 'url', value: resource.normalizedUrl, preferred: true }] : []),
 		...resource.resourceIdentifiers,
 		...resource.extraKeys,
 	];
-	const creators = resource.creators.map((creator, position) => {
-		const { handle, avatarUrl, profileUrl, verified } = creator;
-		const profile: EntityIdentityProfile = { handle, avatarUrl, profileUrl, verified };
-		return {
-			position,
-			role: creator.role,
-			name: creator.literal,
-			names: creator.account
-				? [creator.literal, handle ?? '']
-						.map((name) => ({ key: normalizeEntityName(name), name: name.toLowerCase() }))
-						.filter(({ key }) => key)
-				: [],
-			scheme: creator.account?.platform ?? null,
-			value: creator.account?.id ?? null,
-			profile,
-		};
-	});
-	const links = resourceLinks(resource.tree, [resource.normalizedUrl, resource.subject?.normalizedUrl ?? null]);
+	const accountCreators = resource.creators.flatMap(({ account, literal, handle, avatarUrl, profileUrl, verified }, position) =>
+		account
+			? [
+					{
+						position,
+						name: literal,
+						names: [literal, handle ?? '']
+							.map((name) => ({ key: normalizeEntityName(name), name: name.toLowerCase() }))
+							.filter(({ key }) => key),
+						scheme: account.platform,
+						value: account.id,
+						profile: { handle, avatarUrl, profileUrl, verified } satisfies EntityIdentityProfile,
+					},
+				]
+			: [],
+	);
+	const outboundLinks = [
+		...resourceLinks(resource.tree, [resource.normalizedUrl, resource.subject?.normalizedUrl ?? null]).map(
+			({ normalizedUrl, identifiers }, index) => ({ kind: 'links_to' as const, ordinal: index + 1, normalizedUrl, identifiers }),
+		),
+		...(bibliography ?? []).flatMap(({ ordinal, doi, arxivId }) => {
+			const identity = { ...(doi ? { doi } : {}), ...(arxivId ? { arxivId } : {}) };
+			return doi || arxivId
+				? [
+						{
+							kind: 'cites' as const,
+							ordinal,
+							normalizedUrl: canonicalPaperUrl(identity),
+							identifiers: paperIdentifiersFromIdentity(identity),
+						},
+					]
+				: [];
+		}),
+	];
 	const backfillUrls = backfillLinks ? linkedResourceUrls(resource.normalizedUrl, resource.resourceIdentifiers) : [];
 
-	// One data-modifying CTE writes the Resource, its content, keys, creators (plus account entities/identities under the
-	// locks already taken in `claimRow`), references and links in a single round trip.
+	// One data-modifying CTE writes the Resource, its content (and bibliography), keys, authored entities/identities
+	// (under the locks already taken in `claimRow`), and outbound links + citations in a single round trip.
 	const { rows } = await db.execute<StoredResource & { heldKeys: { scheme: string; value: string; holder: string }[] }>(sql`
 		WITH incoming AS (
 			SELECT ${content}::text AS content
@@ -280,14 +301,12 @@ async function writeCanonicalResource(
 			}
 			RETURNING id, kind, url, original_lang, file_type, resource_platform, subject_resource_id, committed_seq, revision
 		), written_content AS (
-			INSERT INTO resource_content (resource_id, tree, characters, next_block_id, transcript, chapters)
+			INSERT INTO resource_content (resource_id, tree, characters, next_block_id, bibliography)
 			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content), ${body.next}::integer,
-			       ${transcript}::jsonb, ${chapters}::jsonb
+			       ${bibliography === null ? null : JSON.stringify(bibliography)}::jsonb
 			FROM written_resource CROSS JOIN incoming
 			ON CONFLICT (resource_id) DO UPDATE SET
-				(tree, characters, next_block_id) = (EXCLUDED.tree, EXCLUDED.characters, EXCLUDED.next_block_id),
-				transcript = CASE WHEN ${resource.youtube !== undefined}::boolean THEN EXCLUDED.transcript ELSE resource_content.transcript END,
-				chapters = CASE WHEN ${resource.youtube !== undefined}::boolean THEN EXCLUDED.chapters ELSE resource_content.chapters END
+				(tree, characters, next_block_id, bibliography) = (EXCLUDED.tree, EXCLUDED.characters, EXCLUDED.next_block_id, EXCLUDED.bibliography)
 		), written_keys AS (
 			INSERT INTO resource_keys AS stored (resource_id, scheme, value, preferred)
 			SELECT written_resource.id, k.scheme, k.value, k.preferred
@@ -295,12 +314,12 @@ async function writeCanonicalResource(
 			CROSS JOIN jsonb_to_recordset(${JSON.stringify(keys)}::jsonb) AS k(scheme text, value text, preferred boolean)
 			ON CONFLICT (scheme, value) DO UPDATE SET preferred = EXCLUDED.preferred WHERE stored.resource_id = EXCLUDED.resource_id
 		), incoming_creators AS (
-			SELECT * FROM jsonb_to_recordset(${JSON.stringify(creators)}::jsonb) AS creator(
-				position integer, role text, name text, names jsonb, scheme text, value text, profile jsonb
+			SELECT * FROM jsonb_to_recordset(${JSON.stringify(accountCreators)}::jsonb) AS creator(
+				position smallint, name text, names jsonb, scheme text, value text, profile jsonb
 			)
 		), creator_accounts AS MATERIALIZED (
 			SELECT DISTINCT ON (scheme, value) scheme, value, name, names, profile, gen_random_uuid() AS fresh
-			FROM incoming_creators WHERE scheme IS NOT NULL
+			FROM incoming_creators
 			ORDER BY scheme, value, position
 		), created_entities AS (
 			INSERT INTO entities (id, name, type)
@@ -322,33 +341,28 @@ async function writeCanonicalResource(
 			LEFT JOIN entity_identities known ON known.source = account.scheme AND known.external_id = account.value
 			LEFT JOIN created_entities created ON created.id = account.fresh
 			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
-			RETURNING source AS scheme, external_id AS value
-		), written_creators AS (
-			INSERT INTO resource_creators (resource_id, position, role, name, account_scheme, account_value)
-			SELECT written_resource.id, c.position, c.role, c.name, stored.scheme, stored.value
+			RETURNING source AS scheme, external_id AS value, entity_id
+		), written_authors AS (
+			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned, authored, author_position)
+			SELECT DISTINCT ON (stored.entity_id) written_resource.id, stored.entity_id, false, false, true, c.position
 			FROM written_resource
 			CROSS JOIN incoming_creators c
-			LEFT JOIN stored_identities stored ON stored.scheme = c.scheme AND stored.value = c.value
-		), written_references AS (
-			INSERT INTO resource_references
-				(resource_id, ordinal, label, text, doi, arxiv_id, title, year, authors, venue)
-			SELECT written_resource.id, r.ordinal::integer, r.value->>'label', r.value->>'text',
-			       r.value->>'doi', r.value->>'arxivId', r.value->>'title', (r.value->>'year')::integer,
-			       r.value->>'authors', r.value->>'venue'
-			FROM written_resource
-			CROSS JOIN jsonb_array_elements(${JSON.stringify(resource.references ?? [])}::jsonb) WITH ORDINALITY AS r(value, ordinal)
+			JOIN stored_identities stored ON stored.scheme = c.scheme AND stored.value = c.value
+			ORDER BY stored.entity_id, c.position
+			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
+				authored = true,
+				author_position = EXCLUDED.author_position
 		), written_links AS (
-			INSERT INTO resource_links (source_resource_id, ordinal, url, normalized_url, target_resource_id)
-			SELECT written_resource.id, resolved.ordinal::integer, resolved.url, resolved.normalized_url,
+			INSERT INTO resource_links (source_resource_id, kind, ordinal, normalized_url, target_resource_id)
+			SELECT written_resource.id, resolved.kind, resolved.ordinal, resolved.normalized_url,
 			       CASE WHEN resolved.cnt = 1 AND resolved.target_id <> written_resource.id THEN resolved.target_id END
 			FROM written_resource
 			CROSS JOIN (
-				SELECT l.ordinal, l.value->>'url' AS url, l.value->>'normalizedUrl' AS normalized_url,
+				SELECT l.value->>'kind' AS kind, (l.value->>'ordinal')::integer AS ordinal, l.value->>'normalizedUrl' AS normalized_url,
 				       count(DISTINCT candidate.id) AS cnt, (array_agg(DISTINCT candidate.id))[1] AS target_id
-				FROM jsonb_array_elements(${JSON.stringify(links.map(({ url, normalizedUrl, identifiers }) => ({ url, normalizedUrl, identifiers })))}::jsonb)
-					WITH ORDINALITY AS l(value, ordinal)
+				FROM jsonb_array_elements(${JSON.stringify(outboundLinks)}::jsonb) AS l(value)
 				LEFT JOIN LATERAL (${MATCHING_KEY_IDS_SQL(sql`l.value`)}) candidate ON true
-				GROUP BY l.ordinal, l.value
+				GROUP BY l.value->>'kind', (l.value->>'ordinal')::integer, l.value->>'normalizedUrl'
 			) resolved
 		), backfilled_links AS (
 			UPDATE resource_links SET target_resource_id = ${resourceId}::uuid
@@ -418,7 +432,9 @@ export async function replaceStoredBody(
 			WHERE resource_id = (SELECT id FROM updated_resource)
 		), pruned_links AS (
 			DELETE FROM resource_links
-			WHERE source_resource_id = (SELECT id FROM updated_resource) AND normalized_url <> ALL(${sql.param(remaining)}::text[])
+			WHERE source_resource_id = (SELECT id FROM updated_resource)
+			  AND kind = 'links_to'
+			  AND normalized_url <> ALL(${sql.param(remaining)}::text[])
 		), updated_translations AS (
 			UPDATE resource_derivations derivation SET
 				tree = jsonb_set(derivation.tree, '{children}', COALESCE((
