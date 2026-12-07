@@ -1,11 +1,11 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
-import type { PlatformResource, YouTubeChapter, YouTubeTranscript } from '../contracts/acquired-resource';
 import { paragraphsTree, plainTextTree } from '../contracts/markdown';
-import { errorMessage, fetchJson } from '../services/response';
-import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
-import { buildTranscriptLines, fetchYouTubeCaptions } from '../services/youtube-captions';
+import { errorMessage, fetchJson } from '../lib/response';
+import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
+import type { PlatformResource, YouTubeChapter, YouTubeTranscript } from './types';
+import { buildTranscriptLines, fetchYouTubeCaptions } from './youtube-captions';
 
 const YOUTUBE_API_TIMEOUT_MS = 15_000;
 

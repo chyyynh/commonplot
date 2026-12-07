@@ -3,8 +3,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import { z } from 'zod';
-import type { AcquiredResource, PaperContentSource, ReadDocument } from '../contracts/acquired-resource';
-import { cleanText, stringifyMarkdown } from '../contracts/markdown';
+import { cleanText, stringifyMarkdown } from '../../contracts/markdown';
 import {
 	arxivDoi,
 	canonicalPaperUrl,
@@ -17,13 +16,14 @@ import {
 	paperIdentifiersFromIdentity,
 	paperIdentityFromIdentifiers,
 	type PaperIdentifier,
-} from '../contracts/paper-identity';
-import type { ResourceIdentifier } from '../contracts/resource';
-import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from '../services/crossref';
-import { askJev, mostLikely } from '../services/jev';
-import { stagePdfDocument, storePublicPdfResponse } from '../services/pdf-service.ts';
-import { crawlerUserAgent, errorMessage, fetchJson, fetchOk } from '../services/response';
-import { stepJson } from '../services/workflow-step';
+} from '../../contracts/paper-identity';
+import type { ResourceIdentifier } from '../../contracts/resource';
+import { askJev, mostLikely } from '../../lib/jev';
+import { crawlerUserAgent, errorMessage, fetchJson, fetchOk } from '../../lib/response';
+import { stepJson } from '../../lib/workflow-step';
+import type { AcquiredResource, PaperContentSource, ReadDocument } from '../types';
+import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from './crossref';
+import { stagePdfDocument, storePublicPdfResponse } from './pdf.ts';
 
 const PAPER_METADATA_STEP = { retries: { limit: 2, delay: '15 seconds', backoff: 'exponential' }, timeout: '30 seconds' } as const;
 

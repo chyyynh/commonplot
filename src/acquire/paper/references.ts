@@ -1,11 +1,11 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { z } from 'zod';
-import { fetchCrossrefDepositedReferences, matchDepositedReferences, resolveCrossrefReferenceDoi } from '../services/crossref';
-import { errorMessage } from '../services/response';
-import { STORAGE_STEP, stepJson } from '../services/workflow-step';
-import { withCoreDb } from '../store/db';
-import { loadUnresolvedReferences, persistReferenceDois, type ReferenceDoi, type StoredReference } from '../store/references';
+import { errorMessage } from '../../lib/response';
+import { STORAGE_STEP, stepJson } from '../../lib/workflow-step';
+import { withCoreDb } from '../../store/db';
+import { loadUnresolvedReferences, persistReferenceDois, type ReferenceDoi, type StoredReference } from '../../store/references';
+import { fetchCrossrefDepositedReferences, matchDepositedReferences, resolveCrossrefReferenceDoi } from './crossref';
 
 const CROSSREF_BATCH_SIZE = 10;
 const CROSSREF_PACE_MS = 350;

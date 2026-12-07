@@ -3,11 +3,10 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
 import { AUTOMATIC_TRANSLATION_LANGS, type ContentTranslationLang, type SummaryLang } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
-import type { ResourceEntity } from '../contracts/resource';
 import type { ResourceKind, ResourcePlatform } from '../contracts/resource-kinds';
 import { contentTranslationState, isTranslatable, MAX_AUTOMATIC_CONTENT_CHARACTERS } from '../contracts/resource-language';
-import type { TranslatedContent } from '../services/translation';
-import { replaceResourceEntities } from './entities';
+import type { TranslatedContent } from '../derive/translation';
+import { replaceResourceEntities, type ResourceEntity } from './entities';
 
 /**
  * What Core derives from an original after it is written; each lands, fails and retries on its own. A `summary` row is

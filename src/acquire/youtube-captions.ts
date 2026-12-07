@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import type { YouTubeTranscriptLine } from '../contracts/acquired-resource.ts';
 import { coreExports } from '../exports.ts';
-import { errorMessage, fetchJson, fetchOk, readBoundedResponseText } from './response.ts';
+import { errorMessage, fetchJson, fetchOk, readBoundedResponseText } from '../lib/response.ts';
+import type { YouTubeTranscriptLine } from './types.ts';
 
 const CAPTION_FETCH_TIMEOUT_MS = 8_000;
 /**

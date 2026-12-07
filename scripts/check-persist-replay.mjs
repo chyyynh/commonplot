@@ -25,7 +25,7 @@ registerHooks({
 const { drizzle } = await import('drizzle-orm/node-postgres');
 const { sql } = await import('drizzle-orm');
 const pg = (await import('pg')).default;
-const { normalizeAcquiredResource } = await import('../src/contracts/normalize-resource.ts');
+const { normalizeAcquiredResource } = await import('../src/acquire/normalize.ts');
 const { recordRequests } = await import('../src/store/requests.ts');
 const { persistResolvedResource, claimAcquisitionFence } = await import('../src/store/resources.ts');
 

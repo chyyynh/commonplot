@@ -1,6 +1,6 @@
 import type { InferDurableNamespaces, InferEnv, InferMainModule, UnwrapConfig } from 'cf/config';
 import type { coreWorker } from '../cloudflare.config.ts';
-import type { StoredPdf } from './contracts/acquired-resource';
+import type { StoredPdf } from './acquire/types';
 
 type CoreConfig = UnwrapConfig<typeof coreWorker>;
 type CoreMain = InferMainModule<CoreConfig>;

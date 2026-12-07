@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import type { ReadDocument } from '../contracts/acquired-resource';
-import { errorMessage, fetchJson } from '../services/response';
+import { errorMessage, fetchJson } from '../lib/response';
+import type { ReadDocument } from './types';
 
 /** Every Discourse site names itself in its pages, whatever its domain. */
 const GENERATOR = /<meta\s+name="generator"\s+content="Discourse\b/i;

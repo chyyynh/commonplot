@@ -5,11 +5,11 @@ import type { BlockContent, Heading, Image, Nodes, Paragraph, PhrasingContent, R
 import { toString } from 'mdast-util-to-string';
 import { SKIP, visit } from 'unist-util-visit';
 import { z } from 'zod';
-import type { AcquiredResource } from '../contracts/acquired-resource';
-import { citeOf, cleanText, parseMarkdown } from '../contracts/markdown';
-import { paperIdentityFromText } from '../contracts/paper-identity';
-import { parseReferenceCitation } from '../contracts/reference-citation';
-import { fetchJson } from './response';
+import { citeOf, cleanText, parseMarkdown } from '../../contracts/markdown';
+import { paperIdentityFromText } from '../../contracts/paper-identity';
+import { fetchJson } from '../../lib/response';
+import type { AcquiredResource } from '../types';
+import { parseReferenceCitation } from './citations';
 
 /** A named version, so a PDF reads the same until this changes; `mistral-ocr-latest` moves without notice. */
 const OCR_MODEL = 'mistral-ocr-4-1';

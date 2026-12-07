@@ -1,8 +1,8 @@
 import type { Root } from 'mdast';
-import type { PaperIdentity } from './paper-identity';
-import type { ReferenceCitation } from './reference-citation';
-import type { ResourceIdentifier } from './resource';
-import type { ResourceCreator, ResourceKind, ResourceKindMetadata, ResourcePlatform } from './resource-kinds';
+import type { PaperIdentity } from '../contracts/paper-identity';
+import type { ResourceIdentifier } from '../contracts/resource';
+import type { ResourceCreator, ResourceKind, ResourceKindMetadata, ResourcePlatform } from '../contracts/resource-kinds';
+import type { ReferenceCitation } from './paper/citations';
 
 /** One reader line: whole sentences from one speaker, timed from its first cue. */
 export type YouTubeTranscriptLine = Readonly<{ speakerTurn: boolean; startTime: number; text: string }>;

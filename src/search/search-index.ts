@@ -5,8 +5,7 @@ import { z } from 'zod';
 import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { RESOURCE_KIND_NAMES, type ResourceKind } from '../contracts/resource-kinds';
-import { withCoreDb } from '../store/db';
-import { READABLE_ORIGINAL_SQL } from '../store/kind-sql';
+import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
 import {
 	type CorpusHit,
 	documentVectorId,

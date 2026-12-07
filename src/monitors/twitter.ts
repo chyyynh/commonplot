@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { MonitorAdapter } from '.';
 import type { SourceResourceDraft } from '../contracts/processing-target';
-import { crawlerUserAgent, errorMessage, fetchJson } from '../services/response';
+import { crawlerUserAgent, errorMessage, fetchJson } from '../lib/response';
 
 /**
  * An X account's own posts, read from FxTwitter's listing of the account: free, and in the shape the adapter already

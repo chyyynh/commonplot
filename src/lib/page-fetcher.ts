@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
+import { attemptCaptions } from '../acquire/youtube-captions.ts';
 import { coreExports } from '../exports.ts';
-import { attemptCaptions } from './youtube-captions.ts';
 
 /**
  * Some sites answer 429 to whole Cloudflare egress machines, which many Workers share, rather than to us. A fresh

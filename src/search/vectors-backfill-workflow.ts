@@ -1,7 +1,6 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import { sql } from 'drizzle-orm';
-import { withCoreDb } from '../store/db';
-import { READABLE_ORIGINAL_SQL } from '../store/kind-sql';
+import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
 import { syncSearchDocuments } from './search-index';
 
 const BACKFILL_PAGE_SIZE = 50;

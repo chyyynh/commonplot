@@ -1,4 +1,4 @@
-import { cleanText } from './markdown';
+import { cleanText } from '../../contracts/markdown';
 
 /** Display fields parsed from one bibliography entry; each field is null when the entry does not expose it reliably. */
 export type ReferenceCitation = {

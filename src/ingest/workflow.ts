@@ -1,21 +1,24 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import { sql } from 'drizzle-orm';
-import { stageResourceAcquisition } from '../adapters/acquire';
-import type { AcquisitionInput } from '../contracts/acquired-resource';
+import { stageResourceAcquisition } from '../acquire';
+import { stagePaperPage } from '../acquire/paper/pdf';
+import { stageResourceReferences } from '../acquire/paper/references';
+import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
-import { MONITOR_QUALITY_MIN } from '../contracts/quality';
 import type { ResourceKind } from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
 import { blobKey } from '../contracts/storage-keys';
+import { admitPendingTranslations, deriveResource } from '../derive/workflow';
 import { stageBoilerplate } from '../judge/boilerplate';
 import { stageLanguage } from '../judge/language';
 import { stageQuality } from '../judge/quality';
-import { deleteOwnedImages, stageResourceImages } from '../services/image-rehosting';
-import { errorMessage, namedErrorMessage } from '../services/response';
-import { STORAGE_STEP, timedStep } from '../services/workflow-step';
+import { MONITOR_QUALITY_MIN } from '../judge/quality-criteria';
+import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
+import { errorMessage, namedErrorMessage } from '../lib/response';
+import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
 import { failRequests, judgeMonitorRequests } from '../store/requests';
 import {
@@ -25,10 +28,7 @@ import {
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
 } from '../store/resources';
-import { enqueueMonitorDrafts } from './admission';
-import { admitPendingTranslations, deriveResource } from './derivation';
-import { stagePaperPage } from './paper-page';
-import { stageResourceReferences } from './references';
+import { enqueueMonitorDrafts } from './requests';
 import { admitRequests } from './requests';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */

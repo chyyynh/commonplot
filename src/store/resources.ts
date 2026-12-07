@@ -3,21 +3,21 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import { type SQL, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
-import type { AcquisitionInput } from '../contracts/acquired-resource';
+import { linkedResourceUrls, resourceLinks } from '../acquire/links';
+import type { NormalizedResource } from '../acquire/normalize';
+import type { AcquisitionInput } from '../acquire/types';
 import { numberBlocks } from '../contracts/block-ids';
 import { type HostedPreview, normalizedResourceImageUrl, PAPER_PAGE_SIZE } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang, SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
-import type { NormalizedResource } from '../contracts/normalize-resource';
-import { normalizeEntityName, ResourceIdentifiersSchema } from '../contracts/resource';
+import { ResourceIdentifiersSchema } from '../contracts/resource';
 import { type EntityIdentityProfile, type ResourceKind, type ResourcePlatform, RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
-import { linkedResourceUrls, resourceLinks } from '../contracts/resource-links';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
-import { lockKeys } from './db';
+import { kindWhere, lockKeys, READABLE_ORIGINAL_SQL } from './db';
 import { type Derivation, heldDerivations, syncDerivations } from './derivations';
-import { kindWhere, READABLE_ORIGINAL_SQL } from './kind-sql';
+import { normalizeEntityName } from './entities';
 import { fulfillRequests } from './requests';
 
 /** What persistence writes: the normalized Resource, its hosted images, and its quality score (null when not judged). */

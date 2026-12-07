@@ -1,12 +1,12 @@
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { Heading, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
-import type { AcquiredResource, SourceHints } from './acquired-resource';
-import { resourceBody, stringifyMarkdown } from './markdown';
-import { isPaperIdentifierScheme } from './paper-identity';
-import { ResourceIdentifiersSchema } from './resource';
-import { RESOURCE_KINDS, RESOURCE_PLATFORM_KINDS, ResourceCreatorsSchema } from './resource-kinds';
-import { resolveResourceUrl } from './resource-url';
+import { resourceBody, stringifyMarkdown } from '../contracts/markdown';
+import { isPaperIdentifierScheme } from '../contracts/paper-identity';
+import { ResourceIdentifiersSchema } from '../contracts/resource';
+import { RESOURCE_KINDS, RESOURCE_PLATFORM_KINDS, ResourceCreatorsSchema } from '../contracts/resource-kinds';
+import { resolveResourceUrl } from '../contracts/resource-url';
+import type { AcquiredResource, SourceHints } from './types';
 
 const comparable = (value: string) =>
 	value

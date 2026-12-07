@@ -3,12 +3,12 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast';
 import { visit } from 'unist-util-visit';
 import { z } from 'zod';
-import type { PlatformResource } from '../contracts/acquired-resource';
 import { parseMarkdown, plainTextTree } from '../contracts/markdown';
-import { embedOf, isSocialLinkHost } from '../contracts/resource-links';
 import { isXHost, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import { crawlerUserAgent, fetchJson } from '../services/response';
-import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
+import { crawlerUserAgent, fetchJson } from '../lib/response';
+import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
+import { embedOf, isSocialLinkHost } from './links';
+import type { PlatformResource } from './types';
 
 const VideoVariantSchema = z.object({ url: z.string(), content_type: z.string(), bitrate: z.number().nonnegative().optional() });
 

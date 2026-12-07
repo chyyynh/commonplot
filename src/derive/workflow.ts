@@ -9,10 +9,9 @@ import { type ContentTranslationLang, LANGUAGES, SCRIPT_NAMES, type SummaryLang 
 import { RESOURCE_KINDS } from '../contracts/resource-kinds';
 import { foreignWords, isTitleIn, isWrittenIn, isWrittenInOriginal } from '../contracts/resource-language';
 import { coreExports, createInstances, runState } from '../exports.ts';
-import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../services/ai-model';
-import { errorMessage, namedErrorMessage } from '../services/response';
-import { failureReason, translateContent } from '../services/translation';
-import { STORAGE_STEP, stepJson } from '../services/workflow-step';
+import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../lib/ai-model';
+import { errorMessage, namedErrorMessage } from '../lib/response';
+import { STORAGE_STEP, stepJson } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
 	claimDueDerivations,
@@ -33,6 +32,7 @@ import {
 	loadTranslationCandidate,
 } from '../store/derivations';
 import { extractResourceEntities } from './entities';
+import { failureReason, translateContent } from './translation';
 
 /** What this Workflow derives itself; translations run in their own. */
 type DirectDerivation = Exclude<Derivation, { kind: 'translation' }>;

@@ -4,11 +4,11 @@ import { fromHtml } from 'hast-util-from-html';
 import { toText } from 'hast-util-to-text';
 import type { Root } from 'mdast';
 import { z } from 'zod';
-import type { PlatformResource } from '../contracts/acquired-resource';
 import { htmlToMdast, paragraphsTree } from '../contracts/markdown';
 import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import { fetchJson } from '../services/response';
-import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
+import { fetchJson } from '../lib/response';
+import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
+import type { PlatformResource } from './types';
 
 const HN_ITEM_API = 'https://hacker-news.firebaseio.com/v0/item';
 

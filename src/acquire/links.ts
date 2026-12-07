@@ -1,8 +1,8 @@
 import type { Nodes, Root } from 'mdast';
 import { visit } from 'unist-util-visit';
-import { cleanText, type Embed } from './markdown';
-import { canonicalPaperUrl, isPaperIdentifierScheme, PAPER_IDENTIFIERS } from './paper-identity';
-import { isXHost, type ResolvedResourceUrl, resolveResourceUrl } from './resource-url';
+import { cleanText, type Embed } from '../contracts/markdown';
+import { canonicalPaperUrl, isPaperIdentifierScheme, PAPER_IDENTIFIERS } from '../contracts/paper-identity';
+import { isXHost, type ResolvedResourceUrl, resolveResourceUrl } from '../contracts/resource-url';
 
 /** A long original's links past this many are navigation or bibliography noise, not reading paths. */
 const MAX_RESOURCE_LINKS = 200;

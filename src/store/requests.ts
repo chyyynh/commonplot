@@ -3,8 +3,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { LIST_ONCE_MONITOR_KINDS } from '../contracts/monitors';
 import { IMPORT_WORKFLOW_PREFIX, type RequestTarget, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { resolveResourceUrl } from '../contracts/resource-url';
-import { lockKeys } from './db';
-import { READABLE_ORIGINAL_SQL } from './kind-sql';
+import { lockKeys, READABLE_ORIGINAL_SQL } from './db';
 
 /**
  * Who asked for a Resource. A monitor and a subject carrier ask once per URL; a user's import names its own request

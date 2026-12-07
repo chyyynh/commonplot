@@ -2,12 +2,12 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { Parents } from 'mdast';
 import { z } from 'zod';
-import type { PlatformResource } from '../contracts/acquired-resource';
 import { normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { parseMarkdown } from '../contracts/markdown';
 import { ResourceUrlSchema } from '../contracts/resource-url';
-import { fetchJson } from '../services/response';
-import { FETCH_STEP_RETRIES, stepJson } from '../services/workflow-step';
+import { fetchJson } from '../lib/response';
+import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
+import type { PlatformResource } from './types';
 
 /**
  * LessWrong writes an interactive widget into a post's Markdown as a fence of its whole HTML

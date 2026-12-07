@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { errorMessage } from '../services/response';
+import { errorMessage } from '../lib/response';
 import { withCoreDb } from '../store/db';
 import { syncSearchDocuments } from './search-index';
 

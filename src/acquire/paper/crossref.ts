@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { canonicalPaperUrl, normalizeBibliographicText, normalizeDoi } from '../contracts/paper-identity.ts';
-import { CRAWLER_CONTACT, crawlerUserAgent, fetchJson } from './response.ts';
+import { canonicalPaperUrl, normalizeBibliographicText, normalizeDoi } from '../../contracts/paper-identity.ts';
+import { CRAWLER_CONTACT, crawlerUserAgent, fetchJson } from '../../lib/response.ts';
 
 const CROSSREF_WORKS_URL = 'https://api.crossref.org/works';
 const CROSSREF_USER_AGENT = crawlerUserAgent();

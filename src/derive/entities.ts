@@ -2,9 +2,8 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
 import { z } from 'zod';
 import { cleanText } from '../contracts/markdown';
-import { normalizeEntityName, type ResourceEntity } from '../contracts/resource';
 import { type EntityIdentitySource, type EntityType } from '../contracts/resource-kinds';
-import { askJev, type JevChoiceQuestion, type JevNoulQuestion, type JevQuestion } from '../services/jev';
+import { askJev, type JevChoiceQuestion, type JevNoulQuestion, type JevQuestion } from '../lib/jev';
 import { withCoreDb } from '../store/db';
 import type { DerivationSource } from '../store/derivations';
 import {
@@ -14,7 +13,9 @@ import {
 	claimUnmatchedEntities,
 	listFullNames,
 	mergeEntities,
+	normalizeEntityName,
 	removeOrphanEntities,
+	type ResourceEntity,
 	setEntityType,
 	deferEntityMatch,
 	finishEntityMatch,

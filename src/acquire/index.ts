@@ -1,20 +1,20 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
-import type { AcquiredResource, AcquisitionInput, PlatformResource, ReadDocument } from '../contracts/acquired-resource';
-import { normalizeAcquiredResource } from '../contracts/normalize-resource';
 import { paperIdentifiersFromIdentity } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
 import type { ResourcePlatform } from '../contracts/resource-kinds';
 import { RESOURCE_PLATFORMS, resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { stageIdentify } from '../judge/identify';
-import { stagePdfDocument } from '../services/pdf-service.ts';
-import { errorMessage } from '../services/response';
+import { errorMessage } from '../lib/response';
 import { stageHackerNewsAcquisition } from './hackernews';
 import { stageStoredImage } from './image';
 import { stageLessWrongAcquisition } from './lesswrong';
+import { normalizeAcquiredResource } from './normalize';
 import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
+import { stagePdfDocument } from './paper/pdf.ts';
 import { stageTwitterAcquisition } from './twitter';
+import type { AcquiredResource, AcquisitionInput, PlatformResource, ReadDocument } from './types';
 import { stageWebAcquisition } from './web';
 import { stageYouTubeAcquisition } from './youtube';
 

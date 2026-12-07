@@ -8,8 +8,8 @@ import pLimit from 'p-limit';
 import { z } from 'zod';
 import type { ContentTranslationLang } from '../contracts/languages';
 import { autolinkLiterals, isProseBlock, type ProseBlock } from '../contracts/markdown';
-import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from './ai-model';
-import { errorMessage } from './response';
+import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../lib/ai-model';
+import { errorMessage } from '../lib/response';
 
 /** A content translation, as the mdast tree of its original with each block translated. */
 export type TranslatedContent = Root;

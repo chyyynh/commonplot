@@ -2,10 +2,10 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { BlockContent, PhrasingContent, Root } from 'mdast';
 import { z } from 'zod';
-import type { AcquiredResource, StoredImage } from '../contracts/acquired-resource';
 import { LANGUAGES, type SummaryLang } from '../contracts/languages';
 import { blobKey } from '../contracts/storage-keys';
-import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../services/ai-model';
+import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../lib/ai-model';
+import type { AcquiredResource, StoredImage } from './types';
 
 /** The picture a model reads: its longest side, which keeps small print legible without sending a camera's full frame. */
 const READ_IMAGE_SIDE = 1568;

@@ -1,5 +1,5 @@
 import { RESOURCE_KINDS, type ResourceKind } from '../contracts/resource-kinds';
-import { coreGatewayOptions } from '../services/ai-model';
+import { coreGatewayOptions } from '../lib/ai-model';
 
 export type SearchDocument = {
 	id: string;

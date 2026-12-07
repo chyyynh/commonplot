@@ -1,6 +1,7 @@
-import { sql } from 'drizzle-orm';
+import { type SQL, sql } from 'drizzle-orm';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
+import { type ResourceKindRule, resourceKindsWhere } from '../contracts/resource-kinds';
 
 /**
  * One short-lived pool per unit of work, ended even when the work throws. A pool, not one client: concurrent work
@@ -33,3 +34,13 @@ export async function lockKeys(tx: NodePgDatabase, prefix: string, keys: readonl
 		ORDER BY ordinal
 	`);
 }
+
+/** A `RESOURCE_KINDS` rule as SQL: `column IN (…)` over the kinds it selects, written as literals. */
+export function kindWhere(column: SQL, rule: ResourceKindRule, value = true): SQL {
+	const kinds = resourceKindsWhere(rule, value);
+	return kinds.length ? sql`${column} IN (${sql.raw(kinds.map((kind) => `'${kind}'`).join(', '))})` : sql`false`;
+}
+
+/** Whether a Resource has a readable original, over the `resource` alias. An untitled kind needs no title. */
+export const READABLE_ORIGINAL_SQL = sql`COALESCE((${kindWhere(sql`resource.kind`, 'titled', false)} OR BTRIM(resource.title) <> '')
+	AND EXISTS (SELECT 1 FROM resource_content body WHERE body.resource_id = resource.id), false)`;

@@ -1,12 +1,12 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
-import type { ReadDocument } from '../contracts/acquired-resource';
+import type { WorkCandidate } from '../acquire/paper/crossref';
+import type { ReadDocument } from '../acquire/types';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { PDF_MIME } from '../contracts/storage-keys';
-import type { WorkCandidate } from '../services/crossref';
-import { askJev, JEV_TEXT_CHARS, JUDGE_STEP, mostLikely } from '../services/jev';
-import { errorMessage } from '../services/response';
-import { stepJson } from '../services/workflow-step';
+import { askJev, JEV_TEXT_CHARS, JUDGE_STEP, mostLikely } from '../lib/jev';
+import { errorMessage } from '../lib/response';
+import { stepJson } from '../lib/workflow-step';
 
 /** An error or bot-check page fails its acquisition only when Jev is this sure; a wrong guess would fail a real page. */
 const ERROR_PAGE_CONFIDENCE = 0.8;
