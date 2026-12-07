@@ -372,7 +372,8 @@ export async function stagePaper(
 	const readFullText = async () => {
 		if (input.pdf) return checked(input.pdf, 'pdf');
 		const arxiv = identity.arxivId ? await stageArxivPdf(env, step, identity.arxivId, processingId) : null;
-		if (arxiv) return { text: arxiv, source: 'arxiv_pdf' as const };
+		// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
+		if (arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS) return { text: arxiv, source: 'arxiv_pdf' as const };
 		const { storedPdfHash } = input;
 		const stored = storedPdfHash
 			? await checked(await stageStoredPaperPdf(env, step, { pdfHash: storedPdfHash, processingId }), 'pdf')

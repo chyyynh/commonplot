@@ -29,22 +29,29 @@ const MAX_TITLE_CHARS = 500;
 const MAX_CAPTION_CHARS = 2_000;
 const MAX_RANGE = 50;
 
+const OcrImage = z.object({
+	id: z.string(),
+	top_left_x: z.number(),
+	top_left_y: z.number(),
+	bottom_right_x: z.number(),
+	bottom_right_y: z.number(),
+});
+
 const OcrPage = z.object({
 	index: z.number().int().nonnegative(),
 	markdown: z.string(),
+	// Drop unboxed images (null coordinates) at the boundary so downstream only sees valid boxes.
 	images: z
-		.array(
-			z.object({
-				id: z.string(),
-				top_left_x: z.number(),
-				top_left_y: z.number(),
-				bottom_right_x: z.number(),
-				bottom_right_y: z.number(),
+		.array(z.unknown())
+		.default([])
+		.transform((items) =>
+			items.flatMap((item) => {
+				const parsed = OcrImage.safeParse(item);
+				return parsed.success ? [parsed.data] : [];
 			}),
-		)
-		.default([]),
+		),
 	/** The raster the page was read from, in pixels: its boxes are measured on it. */
-	dimensions: z.object({ width: z.number().positive(), height: z.number().positive() }),
+	dimensions: z.object({ width: z.number().positive(), height: z.number().positive() }).nullish(),
 	header: z.string().nullish(),
 	footer: z.string().nullish(),
 });
@@ -77,13 +84,18 @@ function ocrRequestBody(pdf: ReadableStream<Uint8Array>, byteLength: number) {
 
 /** Reads a PDF of exactly `byteLength` bytes with Mistral OCR. */
 export async function recognizePdf(apiKey: string, pdf: ReadableStream<Uint8Array>, byteLength: number): Promise<OcrDocument> {
+	const key = apiKey?.trim();
+	if (!key) {
+		await pdf.cancel('MISTRAL_API_KEY is not configured');
+		throw new NonRetryableError('MISTRAL_API_KEY is not configured');
+	}
 	const response = await fetchOk(OCR_URL, {
 		label: 'Mistral OCR request',
 		timeoutMs: OCR_TIMEOUT_MS,
-		// An unreadable, oversized or unsupported document stays so.
-		permanent: [400, 413, 415, 422],
+		// An unreadable, oversized, unsupported or unauthenticated request stays so.
+		permanent: [400, 401, 403, 413, 415, 422],
 		method: 'POST',
-		headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+		headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
 		body: ocrRequestBody(pdf, byteLength),
 	});
 	// The same PDF answers the same size again: one too large is no reason to retry, and would not be kept.
@@ -118,6 +130,7 @@ const IMAGE_RUN = new RegExp(`(?:${PANEL})?${MARKER}(?:\\s+(?:${PANEL})?${MARKER
 function placePictures(document: OcrDocument, place: (crop: PdfPictureCrop) => string): string[] {
 	const ids = new Set<string>();
 	return document.pages.map((page) => {
+		if (!page.dimensions) return page.markdown.replace(IMAGE_RUN, '');
 		const boxes = new Map(page.images.map((image) => [image.id, image]));
 		const { width, height } = page.dimensions;
 		const side = (value: number, length: number, margin: number) =>
@@ -154,9 +167,17 @@ export function pdfPictureCrops(document: OcrDocument): PdfPictureCrop[] {
 /** Mistral writes TeX as `\(…\)` and `\[…\]`; the body's Markdown reads `$…$` and fenced `$$`. */
 function texDelimiters(markdown: string): string {
 	return markdown
-		.replace(/(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\]/g, (_, tex: string) => `\n\n$$\n${tex.trim()}\n$$\n\n`)
-		.replace(/(?<!\\)\\\(([\s\S]+?)(?<!\\)\\\)/g, (_, tex: string) => `$${tex.replace(/\s+/g, ' ').trim()}$`)
-		.replace(/^[ \t]*\$\$([^\n$][^\n]*?)\$\$[ \t]*$/gm, (_, tex: string) => `$$\n${tex.trim()}\n$$`);
+		.replace(/(?<!\\)((?:\\\\)*)\\\[([\s\S]+?)(?<!\\)((?:\\\\)*)\\\]/g, (whole, openSlash: string, tex: string, closeSlash: string) =>
+			// Markdown-escaped citation brackets (`\[1\]`, `\[1, 2\]`) are not display math.
+			!openSlash && !closeSlash && /^\s*\d+(?:\s*[,;–—−-]\s*\d+)*\s*$/u.test(tex)
+				? whole
+				: `${openSlash}\n\n$$\n${(tex + closeSlash).trim()}\n$$\n\n`,
+		)
+		.replace(
+			/(?<!\\)((?:\\\\)*)\\\(([\s\S]+?)(?<!\\)((?:\\\\)*)\\\)/g,
+			(_, openSlash: string, tex: string, closeSlash: string) => `${openSlash}$${(tex + closeSlash).replace(/\s+/g, ' ').trim()}$`,
+		)
+		.replace(/^[ \t]*\$\$((?:[^$\n]|(?<!\$)\$(?!\$))+?)\$\$[ \t]*$/gm, (_, tex: string) => `$$\n${tex.trim()}\n$$`);
 }
 
 /** Lines a page's footer shares with another page's (its journal, its running title), digits aside, are the page's. */
@@ -335,7 +356,7 @@ type CitationIndex = ReturnType<typeof citationIndex>;
 
 const BRACKET_MARKER = /\[([^[\]\n]{1,80})\]/g;
 const AUTHOR_YEAR =
-	/(?<![\p{L}])(\p{Lu}[\p{L}'’-]+)(?:\s+et\s+al\.?|\s+(?:and|&)\s+\p{Lu}[\p{L}'’-]+)?,?\s*\(?((?:19|20)\d{2})(\p{Ll})?(?!\d)/gu;
+	/(?<![\p{L}])(\p{Lu}[\p{L}'’-]+)(?:\s+et\s+al\.?|\s+(?:and|&)\s+\p{Lu}[\p{L}'’-]+)?,?\s*(?:\(((?:19|20)\d{2})(\p{Ll})?\)|((?:19|20)\d{2})(\p{Ll})?)(?!\d)/gu;
 const SUPERSCRIPT_MARKER = /^\s*\^\s*\{?\s*(\d[\d\s,–—−-]*?)\s*\}?\s*$/u;
 
 /** A text's printed citations as `cite`s: a bracketed marker is replaced by them, an author and year are followed by one. */
@@ -346,7 +367,9 @@ function citeText(value: string, index: CitationIndex): PhrasingContent[] | null
 	const flush = () => {
 		let last = 0;
 		for (const match of rest.matchAll(AUTHOR_YEAR)) {
-			const ordinal = index.authorYear(match[1]!, match[2]!, match[3] ?? '');
+			const year = match[2] ?? match[4];
+			const suffix = match[3] ?? match[5] ?? '';
+			const ordinal = index.authorYear(match[1]!, year!, suffix);
 			if (!ordinal) continue;
 			const end = match.index + match[0].length;
 			out.push({ type: 'text', value: rest.slice(last, end) }, citeOf(ordinal));
