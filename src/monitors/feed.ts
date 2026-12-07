@@ -6,7 +6,7 @@ import type { MonitorAdapter } from '.';
 import { cleanText } from '../contracts/markdown';
 import type { SourceResourceDraft } from '../contracts/processing-target';
 import { isTrackingParameter, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import { fetchOk, readBoundedResponseText } from '../services/response';
+import { fetchOk, readBoundedResponseText } from '../lib/response';
 
 const MAX_FEED_BYTES = 8 * 1024 * 1024;
 const MAX_FEED_ITEMS = 30;

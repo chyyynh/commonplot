@@ -85,7 +85,7 @@ declare module 'mdast' {
 /** A citation of the body's `resource_references` row whose ordinal is `identifier`. */
 export interface Cite extends Node {
 	type: 'cite';
-	kind: 'parenthetical' | 'narrative';
+	kind?: 'parenthetical';
 	identifier: string;
 	label: string;
 	/** The number the paper prints for it, when that is not the ordinal. */
@@ -93,9 +93,9 @@ export interface Cite extends Node {
 }
 
 /** Adjacent citations, `[19–21, 23]`. */
-export interface CiteGroup extends Parent {
+interface CiteGroup extends Parent {
 	type: 'citeGroup';
-	kind: 'parenthetical' | 'narrative';
+	kind?: 'parenthetical';
 	children: Cite[];
 }
 
@@ -245,10 +245,10 @@ function cellPhrasing(content: readonly Nodes[]): PhrasingContent[] {
 }
 
 /** A cell as its source describes it: whether it heads, what it spans, and the blocks it holds. */
-export type TableCellSource = Readonly<{ header: boolean; colspan?: number; rowspan?: number; content: readonly Nodes[] }>;
+type TableCellSource = Readonly<{ header: boolean; colspan?: number; rowspan?: number; content: readonly Nodes[] }>;
 
 /** A table of these rows. The one way a table is built, so every source's tables have one shape. */
-export function tableOf(rows: readonly (readonly TableCellSource[])[]): Table {
+function tableOf(rows: readonly (readonly TableCellSource[])[]): Table {
 	return {
 		type: 'table',
 		children: rows.map((cells) => ({
@@ -337,21 +337,11 @@ export function autolinkLiterals(tree: Nodes): void {
 	for (const transform of GFM_TRANSFORMS) transform(tree as Root);
 }
 
-/** Each body's Markdown, written out once: a body is not changed after it is built, a changed one is a new root. */
-const WRITTEN = new WeakMap<Root, string>();
-
 /**
  * `tree` as Markdown, leaving it as it is. A bare URL in its text is escaped to `https\://`, so a body has its own
  * linked already (`resourceBody`).
  */
 export function stringifyMarkdown(tree: Nodes): string {
-	if (tree.type !== 'root') return writeMarkdown(tree);
-	let markdown = WRITTEN.get(tree);
-	if (markdown === undefined) WRITTEN.set(tree, (markdown = writeMarkdown(tree)));
-	return markdown;
-}
-
-function writeMarkdown(tree: Nodes): string {
 	return toMarkdown(tree, {
 		bullet: '-',
 		extensions: [MATH_TO_MARKDOWN, GFM_TO_MARKDOWN, CJK_MARKDOWN, cjkFriendlyGfmStrikethroughToMarkdown()],
@@ -379,17 +369,24 @@ function writeMarkdown(tree: Nodes): string {
 }
 
 /**
- * Unwrap bold inside bold and italics inside italics. Editors leave such runs (`<strong><strong>…`); they mean nothing
- * more than one, and their generated Markdown would alternate markers.
+ * Unwrap carried custom inline nodes, collapse bold inside bold / italics inside italics (editors leave
+ * `<strong><strong>…` runs whose Markdown alternates markers), and strip parser positions and `data` in one walk.
  */
-function collapseNestedAttention(node: Parents, open: ReadonlySet<'strong' | 'emphasis'>): void {
-	node.children = (node.children as Nodes[]).flatMap((child): Nodes[] => {
+function normalizeHastMdast(node: Parents, open: ReadonlySet<'strong' | 'emphasis'> = new Set()): void {
+	delete node.position;
+	delete node.data;
+	node.children = (node.children as Nodes[]).flatMap((rawChild): Nodes[] => {
+		const child = (rawChild.type === 'footnoteReference' && (rawChild as Partial<Carrier>).data?.carried) || rawChild;
 		if (child.type === 'strong' || child.type === 'emphasis') {
 			const nested = open.has(child.type);
-			collapseNestedAttention(child, nested ? open : new Set([...open, child.type]));
+			normalizeHastMdast(child, nested ? open : new Set([...open, child.type]));
 			return nested ? child.children : [child];
 		}
-		if ('children' in child) collapseNestedAttention(child, open);
+		if ('children' in child) normalizeHastMdast(child, open);
+		else {
+			delete child.position;
+			delete child.data;
+		}
 		return [child];
 	}) as typeof node.children;
 }
@@ -422,14 +419,6 @@ export function carried(node: PhrasingContent): FootnoteReference {
 	return carrier;
 }
 
-function withCarried(node: Parents): void {
-	node.children = (node.children as Nodes[]).map((child) => {
-		const own = (child.type === 'footnoteReference' && (child as Partial<Carrier>).data?.carried) || child;
-		if ('children' in own) withCarried(own);
-		return own;
-	}) as typeof node.children;
-}
-
 /** A table's rows in reading order, with whether each is in its `<thead>`; a nested table's rows are its own. */
 function tableRowElements(node: Element, head = false): { row: Element; head: boolean }[] {
 	return node.children.flatMap((child) => {
@@ -447,7 +436,8 @@ const htmlTableHandle: Handle = (state, node) => {
 	// A table inside a cell is that cell's text.
 	if (state.inTable) return { type: 'text', value: toText(node) };
 	state.inTable = true;
-	const rows = tableRowElements(node).map(({ row, head }) =>
+	const rowElements = tableRowElements(node);
+	const rows = rowElements.map(({ row, head }) =>
 		row.children.flatMap((cell): TableCellSource[] =>
 			cell.type === 'element' && (cell.tagName === 'th' || cell.tagName === 'td')
 				? [
@@ -466,7 +456,7 @@ const htmlTableHandle: Handle = (state, node) => {
 	state.inTable = false;
 	const table = tableOf(rows.filter((cells) => cells.length));
 	if (!table.children.length) return undefined;
-	const align = (tableRowElements(node)[0]?.row.children ?? []).flatMap((cell) => {
+	const align = (rowElements[0]?.row.children ?? []).flatMap((cell) => {
 		if (cell.type !== 'element' || (cell.tagName !== 'th' && cell.tagName !== 'td')) return [];
 		const value = String(cell.properties.align ?? '');
 		return Array.from({ length: Number(cell.properties.colSpan) || 1 }, () =>
@@ -497,8 +487,7 @@ function hastToMdast(hast: HastNodes, options: ToMdastOptions = {}): Root {
 		},
 		nodeHandlers: { comment() {}, ...options.nodeHandlers },
 	}) as Root;
-	withCarried(tree);
-	collapseNestedAttention(tree, new Set());
+	normalizeHastMdast(tree);
 	return tree;
 }
 

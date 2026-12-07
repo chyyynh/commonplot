@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import pg from 'pg';
 import { stringifyMarkdown } from '../src/contracts/markdown.ts';
-import { MONITOR_QUALITY_MIN, QUALITY_QUESTION, qualityState } from '../src/contracts/quality.ts';
+import { MONITOR_QUALITY_MIN, QUALITY_QUESTION, qualityState } from '../src/judge/quality-criteria.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const gold = JSON.parse(readFileSync(join(root, 'scripts/quality-gold.json'), 'utf8'));

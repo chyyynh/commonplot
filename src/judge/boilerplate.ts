@@ -4,8 +4,8 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import type { Nodes, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import type { ResourceKind } from '../contracts/resource-kinds';
-import { askJev, JUDGE_STEP, type JevNoulQuestion } from '../services/jev';
-import { errorMessage } from '../services/response';
+import { askJev, JUDGE_STEP, type JevNoulQuestion } from '../lib/jev';
+import { errorMessage } from '../lib/response';
 import { withCoreDb } from '../store/db';
 import { loadStoredBody, replaceStoredBody } from '../store/resources';
 
@@ -155,7 +155,7 @@ export async function cleanStoredArticle(env: CoreEnv, resourceId: string): Prom
 	const found = await findBoilerplate(env, stored.title, stored.tree, `clean-${resourceId}`);
 	const tree = withoutBlocks(stored.tree, found.removed);
 	if (!tree) return { asked: found.asked, removed: 0 };
-	const written = await withCoreDb(env, (db) => replaceStoredBody(db, resourceId, stored.textHash, tree, found.removed));
+	const written = await withCoreDb(env, (db) => replaceStoredBody(db, resourceId, stored.revision, tree, found.removed));
 	if (!written) return { asked: found.asked, removed: 0 };
 	await env.RESOURCE_SEARCH_SYNC_QUEUE.send({ resourceId });
 	return { asked: found.asked, removed: found.removed.length };

@@ -5,8 +5,7 @@ import { z } from 'zod';
 import { SUMMARY_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { RESOURCE_KIND_NAMES, type ResourceKind } from '../contracts/resource-kinds';
-import { withCoreDb } from '../store/db';
-import { READABLE_ORIGINAL_SQL } from '../store/kind-sql';
+import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
 import {
 	type CorpusHit,
 	documentVectorId,
@@ -95,7 +94,7 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 
 /** Compact fingerprint of everything indexed for `resource`, so post-sync checks never reload full bodies. */
 const SEARCH_FINGERPRINT_SQL = sql`MD5(jsonb_build_array(
-	resource.kind, resource.text_hash, resource.published_date, resource.source_name, resource.subject_resource_id,
+	resource.kind, resource.revision, resource.updated_at, resource.published_date, resource.source_name, resource.subject_resource_id,
 	(SELECT jsonb_agg(jsonb_build_array(card.lang, card.updated_at) ORDER BY card.lang)
 	 FROM resource_derivations card
 	 WHERE card.resource_id = resource.id AND card.kind = 'summary' AND card.status = 'done' AND ${inArray(sql`card.lang`, SUMMARY_LANGS)})

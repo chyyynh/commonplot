@@ -1,15 +1,15 @@
 import type { WorkflowStep } from 'cloudflare:workers';
+import type { Root } from 'mdast';
 import { stringifyMarkdown } from '../contracts/markdown';
-import type { NormalizedResource } from '../contracts/normalize-resource';
-import { QUALITY_QUESTION, qualityState } from '../contracts/quality';
-import { askJev, JUDGE_STEP } from '../services/jev';
-import { errorMessage } from '../services/response';
+import { askJev, JUDGE_STEP } from '../lib/jev';
+import { errorMessage } from '../lib/response';
+import { QUALITY_QUESTION, qualityState } from './quality-criteria';
 
 /** How likely a thoughtful reader is to save the Resource, judged on its full text up to Jev's limit: null when Jev fails, so a failure never keeps an entry out. */
 export async function stageQuality(
 	env: CoreEnv,
 	step: WorkflowStep,
-	resource: NormalizedResource,
+	resource: Readonly<{ title: string | null; tree: Root }>,
 	processingId: string,
 ): Promise<number | null> {
 	return step

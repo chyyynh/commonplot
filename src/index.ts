@@ -1,29 +1,28 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { z } from 'zod';
+import { stagePaperPage } from './acquire/paper/pdf';
 import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { IMPORT_WORKFLOW_PREFIX, ResourceImportDispatchSchema } from './contracts/processing-target';
 import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
+import { matchEntities } from './derive/entities';
+import { rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
+import { admitRequests, reconcileRequests } from './ingest/requests';
 import { cleanStoredArticle } from './judge/boilerplate';
+import { deleteOwnedImages } from './lib/image-rehosting';
 import { runMonitors } from './monitors';
 import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
 import { consumeSearchSyncBatch } from './search/sync-consumer';
-import { deleteOwnedImages } from './services/image-rehosting';
 import { withCoreDb } from './store/db';
 import { importProgress } from './store/derivations';
 import { deleteResource, findResourcesByUrls } from './store/resources';
-import { rederiveEntities, requestContentTranslation, sweepDerivations } from './workflows/derivation';
-import { matchEntities } from './workflows/entities';
-import { stagePaperPage } from './workflows/paper-page';
-import { admitRequests, reconcileRequests } from './workflows/requests';
 
-export { PdfRender } from './services/pdf-service';
+export { PdfRender } from './acquire/paper/pdf';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
-export { ResourceProcessingV2Workflow } from './workflows/processing';
-export { ResourceDerivationWorkflow } from './workflows/derivation';
-export { PageFetcher } from './services/page-fetcher';
-export { YouTubeCaptionFetcher } from './services/youtube-captions';
+export { ResourceProcessingV2Workflow } from './ingest/workflow';
+export { ResourceDerivationWorkflow } from './derive/workflow';
+export { PageFetcher } from './lib/page-fetcher';
 
 export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	override fetch(_request: Request): Response {
@@ -83,15 +82,15 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	}
 
 	/** What Web's ready imports show for their cards and content translations, by Resource. */
-	async importTranslations(input: { resourceId: string; textHash: string }[]) {
+	async importTranslations(input: { resourceId: string; revision: number }[]) {
 		const items = z
-			.array(z.strictObject({ resourceId: z.uuid(), textHash: z.string().min(1) }))
+			.array(z.strictObject({ resourceId: z.uuid(), revision: z.number().int().positive() }))
 			.max(50)
 			.parse(input);
 		return withCoreDb(this.env, async (db) =>
 			Object.fromEntries(
 				await Promise.all(
-					items.map(async ({ resourceId, textHash }) => [resourceId, await importProgress(db, resourceId, textHash)] as const),
+					items.map(async ({ resourceId, revision }) => [resourceId, await importProgress(db, resourceId, revision)] as const),
 				),
 			),
 		);

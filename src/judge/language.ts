@@ -2,9 +2,9 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import type { Root } from 'mdast';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { DETECTED_LANGUAGES } from '../contracts/resource-language';
-import { askJev, JEV_TEXT_CHARS, JUDGE_STEP, mostLikely } from '../services/jev';
-import { errorMessage } from '../services/response';
-import { stepJson } from '../services/workflow-step';
+import { askJev, JEV_TEXT_CHARS, JUDGE_STEP, mostLikely } from '../lib/jev';
+import { errorMessage } from '../lib/response';
+import { stepJson } from '../lib/workflow-step';
 
 /**
  * The language an original is written in, as Jev reads its title and text: a detected language, `und` for any other

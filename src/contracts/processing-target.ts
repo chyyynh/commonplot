@@ -28,7 +28,7 @@ const RequestTargetSchema = z.discriminatedUnion('kind', [StoredBlobTargetSchema
 export type RequestTarget = z.infer<typeof RequestTargetSchema>;
 
 /** Who asked for a Resource: a monitor, a carrier for its subject, a user's import or upload, or a resync. */
-export const REQUESTERS = ['monitor', 'subject', 'user', 'resync'] as const;
+const REQUESTERS = ['monitor', 'subject', 'user', 'resync'] as const;
 
 const lead = { requestId: z.uuid(), requester: z.enum(REQUESTERS) };
 
@@ -43,7 +43,7 @@ export type ResourceProcessingTarget = z.infer<typeof ResourceProcessingTargetSc
 
 /** Web's handle for one import; its UUID is the import's request id. */
 export const IMPORT_WORKFLOW_PREFIX = 'app-ingest-v1-';
-export const ImportWorkflowIdSchema = z.string().pipe(z.templateLiteral([IMPORT_WORKFLOW_PREFIX, z.uuidv4()]));
+const ImportWorkflowIdSchema = z.string().pipe(z.templateLiteral([IMPORT_WORKFLOW_PREFIX, z.uuidv4()]));
 
 export const ResourceImportDispatchSchema = z.strictObject({
 	workflowId: ImportWorkflowIdSchema,

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { MonitorAdapter } from '.';
 import type { SourceResourceDraft } from '../contracts/processing-target';
-import { crawlerUserAgent } from '../services/response';
+import { crawlerUserAgent, errorMessage, fetchJson } from '../lib/response';
 
 /**
  * An X account's own posts, read from FxTwitter's listing of the account: free, and in the shape the adapter already
@@ -48,12 +48,14 @@ async function listPage(handle: string, since: number, cursor: string | null) {
 		if (attempt > 1) await scheduler.wait(ATTEMPT_DELAY_MS);
 		try {
 			// FxTwitter rejects requests without an identifying User-Agent (HTTP 401).
-			const response = await fetch(url, { headers: { 'user-agent': crawlerUserAgent() }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-			if (response.status === 204) return null;
-			if (response.ok) return ListingSchema.parse(await response.json());
-			failure = `HTTP ${response.status}`;
+			return await fetchJson(url, ListingSchema, {
+				label: `FxTwitter listing @${handle}`,
+				timeoutMs: REQUEST_TIMEOUT_MS,
+				missing: [204],
+				headers: { 'user-agent': crawlerUserAgent() },
+			});
 		} catch (error) {
-			failure = String(error);
+			failure = errorMessage(error);
 		}
 	}
 	throw new Error(`FxTwitter listing of @${handle} failed ${PAGE_ATTEMPTS} times: ${failure}`);

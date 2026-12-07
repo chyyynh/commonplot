@@ -1,8 +1,32 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { normalizeEntityName, type ResourceEntity } from '../contracts/resource';
 import type { EntityIdentitySource, EntityType } from '../contracts/resource-kinds';
 import { lockKeys } from './db';
+
+/**
+ * Case, width, spacing, dashes and punctuation never tell two entities apart. A parenthetical qualifier,
+ * the maker, does only for a single bare word ("Pi (Inflection AI)"); a longer or versioned name is
+ * already specific, so "GPT-6 Astra (OpenAI)" is "GPT-6 Astra".
+ */
+export function normalizeEntityName(name: string): string {
+	const normalized = name.normalize('NFKC').toLowerCase().trim();
+	const bare = normalized.replace(/\s*\([^)]*\)\s*$/u, '');
+	const specific = bare !== normalized && (/\s/u.test(bare) || /\d/u.test(bare));
+	return (specific ? bare : normalized).replace(/[\s\p{Pd}_.·・'’"]+/gu, '');
+}
+
+/** `subject`: the Resource is mainly about the entity, rather than naming it in passing. */
+export type ResourceEntity = Readonly<{
+	name: string;
+	type: EntityType;
+	subject: boolean;
+	/** The stored entity it is, when the text's name was settled as one. */
+	id?: string;
+	/** For a name that is no stored entity, the stored ones written alike that were judged different: it never becomes one of them. */
+	rejected?: readonly string[];
+	/** The names the text wrote it with, which find it again in later texts. */
+	names: readonly string[];
+}>;
 
 /** An entity waiting to be matched against the others: one an account became, or one Resources name. */
 export type UnmatchedEntity = Readonly<{

@@ -1,12 +1,12 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
-import type { ReadDocument } from '../contracts/acquired-resource';
+import type { WorkCandidate } from '../acquire/paper/crossref';
+import type { ReadDocument } from '../acquire/types';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { PDF_MIME } from '../contracts/storage-keys';
-import type { WorkCandidate } from '../services/crossref';
-import { askJev, JEV_TEXT_CHARS, JUDGE_STEP, mostLikely } from '../services/jev';
-import { errorMessage } from '../services/response';
-import { stepJson } from '../services/workflow-step';
+import { askJev, JEV_TEXT_CHARS, JUDGE_STEP, mostLikely } from '../lib/jev';
+import { errorMessage } from '../lib/response';
+import { stepJson } from '../lib/workflow-step';
 
 /** An error or bot-check page fails its acquisition only when Jev is this sure; a wrong guess would fail a real page. */
 const ERROR_PAGE_CONFIDENCE = 0.8;
@@ -89,7 +89,7 @@ export async function stageIdentify(
 		printed: printedWork !== null,
 	});
 	// An upload is its owner's file whatever it reads as.
-	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && document.url !== null) {
+	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && document.url) {
 		throw new NonRetryableError(
 			`${answer === 'error' ? 'gone' : 'blocked'}: the page reads as ${answer === 'error' ? 'an error' : 'a blocked'} page (${confidence.toFixed(2)})`,
 		);

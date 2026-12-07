@@ -94,7 +94,8 @@ export const coreWorker = defineWorker(() => ({
 	exports: {
 		/** Code reaches these Durable Objects and Workflows through `exports` from `cloudflare:workers`. */
 		PdfRender: exports.durableObject({ storage: 'sqlite', container: pdfRender }),
-		YouTubeCaptionFetcher: exports.durableObject({ storage: 'sqlite' }),
+		/** Replaced by `PageFetcher`; remove once a deploy reports it safe to remove. */
+		YouTubeCaptionFetcher: exports.durableObject({ state: 'deleted' }),
 		PageFetcher: exports.durableObject({ storage: 'sqlite' }),
 		ResourceProcessingV2Workflow: exports.workflow({
 			name: 'newsence-resource-processing-v2',

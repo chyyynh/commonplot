@@ -1,0 +1,172 @@
+import type { WorkflowStep } from 'cloudflare:workers';
+import { NonRetryableError } from 'cloudflare:workflows';
+import { paperIdentifiersFromIdentity } from '../contracts/paper-identity';
+import type { ResourceIdentifier } from '../contracts/resource';
+import type { ResourcePlatform } from '../contracts/resource-kinds';
+import { RESOURCE_PLATFORMS, type ResolvedResourceUrl, resolveResourceUrl } from '../contracts/resource-url';
+import { PDF_MIME } from '../contracts/storage-keys';
+import { stageIdentify } from '../judge/identify';
+import { errorMessage } from '../lib/response';
+import { stageHackerNewsAcquisition } from './hackernews';
+import { stageStoredImage } from './image';
+import { stageLessWrongAcquisition } from './lesswrong';
+import { normalizeAcquiredResource } from './normalize';
+import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
+import { stagePdfDocument } from './paper/pdf.ts';
+import { stageTwitterAcquisition } from './twitter';
+import type { AcquiredResource, AcquisitionInput, ExtraResourceKey, ExtractionResult, PlatformResource, ReadDocument } from './types';
+import { stageWebAcquisition } from './web';
+import { stageYouTubeAcquisition } from './youtube';
+
+const MAX_REDIRECTS = 3;
+
+type UrlContext = Readonly<{
+	env: CoreEnv;
+	step: WorkflowStep;
+	processingId: string;
+	detected: ResolvedResourceUrl;
+	identifiers: readonly ResourceIdentifier[];
+	storedPdfHash?: string;
+}>;
+
+type UrlExtractor = (context: UrlContext) => Promise<ExtractionResult | null>;
+
+/** Wraps an extractor backed by a registered `ResourcePlatform`, stamping its canonical identity onto the output. */
+function platformExtractor(
+	platform: ResourcePlatform,
+	run: (
+		env: CoreEnv,
+		step: WorkflowStep,
+		id: string,
+	) => Promise<PlatformResource | { redirect: string; extraKeys?: readonly ExtraResourceKey[] }>,
+): UrlExtractor {
+	return async ({ env, step, detected }) => {
+		if (detected.resourcePlatform !== platform) return null;
+		const id = detected.identifiers[0]!.value;
+		const acquired = await run(env, step, id);
+		if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect, extraKeys: acquired.extraKeys };
+		return {
+			outcome: 'resource',
+			resource: {
+				...acquired,
+				resourcePlatform: platform,
+				resourceIdentifiers: detected.identifiers,
+				url: RESOURCE_PLATFORMS[platform].url(id),
+			},
+		};
+	};
+}
+
+/**
+ * Ordered URL extractors tried before generic web fetch. Site-specific extractors that need no DB
+ * `ResourcePlatform` identity plug in right alongside platform extractors.
+ */
+const URL_EXTRACTORS: readonly UrlExtractor[] = [
+	platformExtractor('hackernews', (_env, step, id) => stageHackerNewsAcquisition(step, id)),
+	platformExtractor('lesswrong', (_env, step, id) => stageLessWrongAcquisition(step, id)),
+	platformExtractor('twitter', (_env, step, id) => stageTwitterAcquisition(step, id)),
+	platformExtractor('youtube', stageYouTubeAcquisition),
+	async ({ env, step, detected, identifiers, storedPdfHash, processingId }) => {
+		if (!identifiers.length) return null;
+		const paper = await stagePaper(env, step, {
+			identifiers,
+			readPage: () => readPaperPage(env, step, detected.url, processingId),
+			...(storedPdfHash ? { storedPdfHash } : {}),
+			processingId,
+		});
+		if (!paper) throw new NonRetryableError(`No full text found for ${detected.url}`);
+		return { outcome: 'resource', resource: paper };
+	},
+	({ env, step, detected }) => stageWebAcquisition(env, step, detected.url),
+];
+
+/**
+ * A page or PDF is a paper only when it is the full text of a work it names: one it prints whose record carries its title,
+ * or one Jev confirms. Otherwise its kind is what Jev reads it as and its identity is its URL, or for an upload its bytes,
+ * which stays its owner's file.
+ */
+async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDocument, processingId: string): Promise<AcquiredResource> {
+	const { printed, ...read } = document;
+	const candidates = printed ? await stageWorkCandidates(step, printed, read.tree, processingId) : [];
+	const printedWork = printed ? printedWorkMatch(printed, candidates) : null;
+	const { kind, work } = await stageIdentify(env, step, document, printedWork ? [] : candidates, printedWork, processingId);
+	if (work) {
+		const identifiers = paperIdentifiersFromIdentity({ doi: work.doi });
+		const source = read.fileType === PDF_MIME ? { pdf: read } : { readPage: async () => read };
+		const paper = await stagePaper(env, step, { identifiers, ...source, candidate: work, processingId });
+		if (paper) return paper;
+	}
+	return { ...read, kind };
+}
+
+/** The page a paper's link opens, when it opens one; the page failing or being a redirect only means this source has nothing. */
+async function readPaperPage(env: CoreEnv, step: WorkflowStep, url: string, processingId: string) {
+	try {
+		const page = await stageWebAcquisition(env, step, url);
+		return page.outcome === 'document' ? page.document : null;
+	} catch (error) {
+		console.error({ tag: 'PAPER_CONTENT', event: 'page_failed', processing_id: processingId, error: errorMessage(error) });
+		return null;
+	}
+}
+
+async function stageUrlAcquisition(
+	env: CoreEnv,
+	step: WorkflowStep,
+	input: { processingId: string; url: string; identifiers?: ResourceIdentifier[]; storedPdfHash?: string },
+): Promise<AcquiredResource> {
+	let current = input.url;
+	let identifiers = input.identifiers ?? [];
+	let storedPdfHash = input.storedPdfHash;
+	const extraKeys: ExtraResourceKey[] = [];
+
+	for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+		const detected = resolveResourceUrl(current);
+		if (!detected) throw new NonRetryableError('Resource URL must be HTTP(S) without credentials');
+		const context: UrlContext = {
+			env,
+			step,
+			processingId: input.processingId,
+			detected,
+			identifiers: detected.resourcePlatform ? detected.identifiers : [...identifiers, ...detected.identifiers],
+			storedPdfHash,
+		};
+		let result: ExtractionResult | null = null;
+		for (const extract of URL_EXTRACTORS) {
+			result = await extract(context);
+			if (result) break;
+		}
+		if (!result) throw new NonRetryableError(`No extractor matched ${detected.url}`);
+		if (result.outcome === 'redirect') {
+			if (result.extraKeys) extraKeys.push(...result.extraKeys);
+			current = result.url;
+			identifiers = [];
+			storedPdfHash = undefined;
+			continue;
+		}
+		const resource = result.outcome === 'resource' ? result.resource : await stageDocument(env, step, result.document, input.processingId);
+		return extraKeys.length ? { ...resource, extraKeys: [...(resource.extraKeys ?? []), ...extraKeys] } : resource;
+	}
+	throw new NonRetryableError(`Resource ${input.url} redirects more than ${MAX_REDIRECTS} times`);
+}
+
+/** The acquired Resource, normalized; its language is identified apart, so its images can be hosted meanwhile. */
+export async function stageResourceAcquisition(env: CoreEnv, step: WorkflowStep, input: AcquisitionInput, processingId: string) {
+	const resource =
+		input.kind === 'url'
+			? await stageUrlAcquisition(env, step, { ...input, processingId })
+			: input.kind === 'storedImage'
+				? await stageStoredImage(env, step, input.image, processingId)
+				: await stageDocument(
+						env,
+						step,
+						await stagePdfDocument(env, step, {
+							url: null,
+							fileName: input.pdf.fileName,
+							inputContentHash: input.pdf.contentHash,
+							sourceLabel: `Stored PDF ${input.objectId}`,
+						}),
+						processingId,
+					);
+	return normalizeAcquiredResource(resource, input.kind === 'url' ? input.sourceHints : undefined);
+}
