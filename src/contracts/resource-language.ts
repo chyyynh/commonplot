@@ -98,7 +98,7 @@ export function contentTranslationState(
 	translation: { status: string | null; revision: number | null; hasContent: boolean } | undefined,
 	lang: SummaryLang,
 ): ContentTranslationState {
-	if (!resource.revision || !resource.characters || !isTranslatable(resource, lang)) return 'none';
+	if (!resource.characters || !isTranslatable(resource, lang)) return 'none';
 	if (translation?.status === 'done' && translation.hasContent) return 'ready';
 	if (translation?.revision !== resource.revision) return 'available';
 	// Of this revision: on its way, or done with nothing to write, which asking again would find done and wait forever.

@@ -6,6 +6,7 @@ import { stringifyMarkdown } from '../contracts/markdown';
 import type { ResourceKind, ResourcePlatform } from '../contracts/resource-kinds';
 import { contentTranslationState, isTranslatable, MAX_AUTOMATIC_CONTENT_CHARACTERS } from '../contracts/resource-language';
 import type { TranslatedContent } from '../derive/translation';
+import { READABLE_ORIGINAL_SQL } from './db';
 import { replaceResourceEntities, type ResourceEntity } from './entities';
 
 /**
@@ -99,7 +100,7 @@ export async function syncDerivations(
 		       CASE WHEN required.kind = 'translation' THEN NULL ELSE ${runId} END,
 		       CASE WHEN required.kind = 'translation' THEN NOW() END, NULL, NOW()
 		FROM resources resource JOIN required ON true
-		WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
+		WHERE resource.id = ${resourceId}::uuid
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
 			(revision, status, attempts, run_id, retry_at, error, updated_at) =
 			(EXCLUDED.revision, 'pending', 0, EXCLUDED.run_id, EXCLUDED.retry_at, NULL, NOW()),
@@ -233,7 +234,7 @@ export async function claimEntities(db: NodePgDatabase, resourceId: string): Pro
 		INSERT INTO resource_derivations AS derivation (resource_id, kind, lang, revision, status, attempts, run_id, retry_at, error, updated_at)
 		SELECT resource.id, 'entities', '', resource.revision, 'pending', 1, ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), NULL, NULL, NOW()
 		FROM resources resource
-		WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
+		WHERE resource.id = ${resourceId}::uuid AND ${READABLE_ORIGINAL_SQL}
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
 			(status, run_id, attempts, retry_at, error, updated_at) = ('pending', EXCLUDED.run_id, 1, NULL, NULL, NOW())
 		WHERE derivation.run_id IS NULL AND derivation.revision = EXCLUDED.revision
@@ -393,7 +394,7 @@ export async function loadTranslationCandidate(db: NodePgDatabase, resourceId: s
 		LEFT JOIN resource_content original ON original.resource_id = resource.id
 		LEFT JOIN resource_derivations translation
 		  ON translation.resource_id = resource.id AND translation.kind = 'translation' AND translation.lang = ${lang}
-		WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
+		WHERE resource.id = ${resourceId}::uuid
 	`);
 	const row = rows[0];
 	return row && isTranslatable(row, lang)
@@ -429,8 +430,7 @@ export async function claimTranslations(
 			FROM resources resource
 			LEFT JOIN resource_content original ON original.resource_id = resource.id
 			CROSS JOIN unnest(${sql.param(automaticLangs)}::text[]) AS lang
-			WHERE ${!explicit}::boolean AND resource.id = ${resourceId}::uuid AND resource.revision > 0
-			  AND ${AUTOMATIC_CONTENT_TRANSLATION_SQL}
+			WHERE ${!explicit}::boolean AND resource.id = ${resourceId}::uuid AND ${AUTOMATIC_CONTENT_TRANSLATION_SQL}
 		)
 		INSERT INTO resource_derivations AS current
 			(resource_id, kind, lang, revision, status, attempts, run_id, retry_at, error, updated_at)
@@ -438,7 +438,7 @@ export async function claimTranslations(
 		       ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), NULL, NULL, NOW()
 		FROM resources resource JOIN due ON true
 		WHERE resource.id = ${resourceId}::uuid
-		  AND (${revision}::integer IS NULL AND resource.revision > 0 OR resource.revision = ${revision}::integer)
+		  AND (${revision}::integer IS NULL OR resource.revision = ${revision}::integer)
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
 			(revision, status, run_id, retry_at, error, updated_at) =
 			(EXCLUDED.revision, 'pending', EXCLUDED.run_id, NULL, NULL, NOW()),

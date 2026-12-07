@@ -254,7 +254,7 @@ async function writeCanonicalResource(
 	// derived from the previous one is made again. Block IDs are no part of the text.
 	const changed = (previousBody ? stringifyMarkdown(previousBody.tree) : '') !== content;
 	const revision = existing
-		? sql`CASE WHEN revision = 0 OR ${rederive || changed}::boolean
+		? sql`CASE WHEN ${rederive || changed}::boolean
 		          OR original_lang IS DISTINCT FROM ${resource.originalLang}::text OR title IS DISTINCT FROM ${resource.title}::text
 		      THEN revision + 1 ELSE revision END`
 		: sql`1`;
@@ -387,7 +387,7 @@ export async function loadStoredBody(db: NodePgDatabase, resourceId: string) {
 	const { rows } = await db.execute<{ kind: ResourceKind; title: string | null; revision: number; tree: Root }>(sql`
 		SELECT resource.kind, resource.title, resource.revision, body.tree
 		FROM resources resource JOIN resource_content body ON body.resource_id = resource.id
-		WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
+		WHERE resource.id = ${resourceId}::uuid
 	`);
 	return rows[0] ?? null;
 }
@@ -671,7 +671,6 @@ async function writeOriginal(
 }
 
 function committed(stored: StoredResource, outcome: PersistOutcome) {
-	if (!stored.revision) throw new Error(`Resource ${stored.id} has no recorded original revision`);
 	return { ...stored, outcome };
 }
 

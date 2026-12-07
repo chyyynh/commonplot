@@ -207,7 +207,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			...withHostedImages(owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource, owned.resourceId, owned.images),
 			qualityScore: quality,
 		};
-		const persistence = await step.do('persist-resolved-resource-v10', STORAGE_STEP, () =>
+		const persistence = await step.do('persist-resolved-resource-v11', STORAGE_STEP, () =>
 			withCoreDb(this.env, async (db) => {
 				const committed = await persistResolvedResource(
 					db,
