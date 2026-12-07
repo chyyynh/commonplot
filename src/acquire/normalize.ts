@@ -3,7 +3,7 @@ import type { Heading, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import { resourceBody, stringifyMarkdown } from '../contracts/markdown';
 import { isPaperIdentifierScheme } from '../contracts/paper-identity';
-import { ResourceIdentifiersSchema } from '../contracts/resource';
+import { ResourceIdentifierSchema, ResourceIdentifiersSchema } from '../contracts/resource';
 import { RESOURCE_KINDS, RESOURCE_PLATFORM_KINDS, ResourceCreatorsSchema } from '../contracts/resource-kinds';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import type { AcquiredResource, SourceHints } from './types';
@@ -87,10 +87,19 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	const publishedDate = Number.isNaN(parsedDate) ? (hints?.publishedDate ?? null) : new Date(parsedDate).toISOString();
 	// A date in the future is a provider error; the Resource was published by today at the latest.
 	const today = new Date().toISOString().slice(0, 10);
+	const extraKeys = [
+		...new Map(
+			(resource.extraKeys ?? [])
+				.map((key) => ResourceIdentifierSchema.parse({ ...key, preferred: false }))
+				.filter((key) => !identifiers.some((id) => id.scheme === key.scheme && id.value === key.value))
+				.map((key) => [`${key.scheme}:${key.value}`, key] as const),
+		).values(),
+	];
 	return {
 		...resource,
 		resourcePlatform,
 		resourceIdentifiers: identifiers,
+		extraKeys,
 		title,
 		summary,
 		tree,

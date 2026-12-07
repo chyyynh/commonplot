@@ -18,7 +18,7 @@ import { readDiscourseTopic } from './discourse';
 import { embedOf } from './links';
 import { withoutPageHeading } from './normalize';
 import { stagePdfDocument, storePublicPdfResponse } from './paper/pdf.ts';
-import type { ReadDocument } from './types';
+import type { ExtractionResult, HtmlEnhancer, ReadDocument } from './types';
 
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
@@ -283,6 +283,17 @@ function decodeHtml(bytes: Uint8Array, contentType: string): string {
 	}
 }
 
+/** Post-fetch HTML enhancers for self-hosted CMS/forum engines detected from page markup rather than fixed hostnames. */
+const HTML_ENHANCERS: readonly HtmlEnhancer[] = [readDiscourseTopic];
+
+async function enhanceHtml(html: string, url: string) {
+	for (const enhance of HTML_ENHANCERS) {
+		const match = await enhance(html, url);
+		if (match) return match;
+	}
+	return null;
+}
+
 type WebAcquisition = Redirect | ReadDocument | Awaited<ReturnType<typeof storePublicPdfResponse>>;
 
 /**
@@ -320,16 +331,21 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 	const bytes = await readBoundedBytes(response, GENERIC_HTML_MAX_BYTES, 'HTML response', true);
 	if (!bytes.byteLength) throw new NonRetryableError('Fetched page has no body');
 	const html = decodeHtml(new Uint8Array(bytes), contentType);
-	const topic = await readDiscourseTopic(html, resolved.url);
-	return { ...(await acquireHtmlArticle(html, resolved.url, topic?.cooked)), ...topic?.read };
+	const enhanced = await enhanceHtml(html, resolved.url);
+	return { ...(await acquireHtmlArticle(html, resolved.url, enhanced?.bodyHtml)), ...enhanced?.read };
 }
 
-/** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own adapter. */
-export async function stageWebAcquisition(env: CoreEnv, step: WorkflowStep, url: string): Promise<Redirect | ReadDocument> {
+/** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own extractor. */
+export async function stageWebAcquisition(
+	env: CoreEnv,
+	step: WorkflowStep,
+	url: string,
+): Promise<Extract<ExtractionResult, { outcome: 'redirect' | 'document' }>> {
 	const acquired = await stepJson(step, 'acquire-web-v22', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
 		acquireWebResource(env, url),
 	);
-	if ('redirect' in acquired) return acquired;
+	if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect };
 	// A stored PDF reads on as a document.
-	return 'inputContentHash' in acquired ? stagePdfDocument(env, step, acquired) : acquired;
+	const document = 'inputContentHash' in acquired ? await stagePdfDocument(env, step, acquired) : acquired;
+	return { outcome: 'document', document };
 }

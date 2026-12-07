@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { errorMessage, fetchJson } from '../lib/response';
-import type { ReadDocument } from './types';
+import type { HtmlEnhancer } from './types';
 
 /** Every Discourse site names itself in its pages, whatever its domain. */
 const GENERATOR = /<meta\s+name="generator"\s+content="Discourse\b/i;
@@ -23,10 +23,7 @@ const TopicSchema = z.object({
  * Returns that post's HTML (with formulas as MathML carrying their TeX) and metadata; null for any other page or
  * when the topic JSON cannot be read.
  */
-export async function readDiscourseTopic(
-	html: string,
-	url: string,
-): Promise<{ cooked: string; read: Pick<ReadDocument, 'creators' | 'publishedDate'> } | null> {
+export const readDiscourseTopic: HtmlEnhancer = async (html, url) => {
 	const { origin, pathname } = new URL(url);
 	const [, folder, id] = TOPIC_PATH.exec(pathname) ?? [];
 	if (!id || !GENERATOR.test(html)) return null;
@@ -38,13 +35,13 @@ export async function readDiscourseTopic(
 		});
 		const post = topic.post_stream.posts.find(({ post_number }) => post_number === 1);
 		if (!post?.cooked.trim()) return null;
-		const cooked = post.cooked.replace(
+		const bodyHtml = post.cooked.replace(
 			UNDRAWN_MATH,
 			(_, tag: string, tex: string) =>
 				`<math data-latex="${tex.trim().replace(/"/g, '&quot;')}" display="${tag === 'div' ? 'block' : 'inline'}">${tex}</math>`,
 		);
 		return {
-			cooked,
+			bodyHtml,
 			read: {
 				creators: [{ role: 'author', literal: post.name?.trim() || post.username }],
 				publishedDate: topic.created_at,
@@ -54,4 +51,4 @@ export async function readDiscourseTopic(
 		console.warn({ tag: 'DISCOURSE', event: 'topic_unread', url, error: errorMessage(error) });
 		return null;
 	}
-}
+};

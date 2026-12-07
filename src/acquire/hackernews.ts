@@ -8,7 +8,7 @@ import { htmlToMdast, paragraphsTree } from '../contracts/markdown';
 import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { fetchJson } from '../lib/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
-import type { PlatformResource } from './types';
+import type { ExtraResourceKey, PlatformResource } from './types';
 
 const HN_ITEM_API = 'https://hacker-news.firebaseio.com/v0/item';
 
@@ -30,7 +30,7 @@ const HackerNewsItemSchema = z.object({
  * A link submission is the page it links to, read in its place; a text thread is the submitter's own words. Comments are
  * never read.
  */
-async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { redirect: string; hackerNewsId: string }> {
+async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { redirect: string; extraKeys: readonly ExtraResourceKey[] }> {
 	console.info({ tag: 'HN', msg: 'Fetching item', itemId });
 	const item = await fetchJson(`${HN_ITEM_API}/${itemId}.json`, HackerNewsItemSchema.nullable(), {
 		label: 'Hacker News item',
@@ -42,7 +42,8 @@ async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { re
 	if ([item.deleted, item.dead].includes(true)) throw new NonRetryableError(`Hacker News item ${itemId} is unavailable`);
 	const linkedUrl = ResourceUrlSchema.safeParse(item.url).data;
 	// A link back to Hacker News is read as the thread it is.
-	if (linkedUrl && resolveResourceUrl(linkedUrl)?.resourcePlatform !== 'hackernews') return { redirect: linkedUrl, hackerNewsId: itemId };
+	if (linkedUrl && resolveResourceUrl(linkedUrl)?.resourcePlatform !== 'hackernews')
+		return { redirect: linkedUrl, extraKeys: [{ scheme: 'hackernews', value: itemId }] };
 	if (!item.title && !item.text) throw new NonRetryableError(`Hacker News item ${itemId} has no content`);
 
 	// HN titles are HTML, but the Resource title is plain text, not Markdown.

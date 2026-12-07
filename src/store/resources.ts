@@ -274,7 +274,7 @@ async function writeCanonicalResource(
 	const keys = [
 		...(resource.normalizedUrl ? [{ scheme: 'url', value: resource.normalizedUrl, preferred: true }] : []),
 		...resource.resourceIdentifiers,
-		...(resource.hackerNewsId ? [{ scheme: 'hackernews', value: resource.hackerNewsId, preferred: false }] : []),
+		...resource.extraKeys,
 	];
 	const hasAccountCreators = resource.creators.some((creator) => creator.account != null);
 	const plainCreators = hasAccountCreators
@@ -469,10 +469,12 @@ export async function persistResolvedResource(
 				...(await fulfillRequests(tx, requestId, claim.resourceId, resource.qualityScore)),
 			};
 		const written = await writeOriginal(tx, resource, target, claim, requestId);
-		if (!written && resource.hackerNewsId)
+		if (!written && resource.extraKeys.length)
 			await tx.execute(sql`
-				INSERT INTO resource_keys AS stored (resource_id, scheme, value) VALUES (${claim.resourceId}::uuid, 'hackernews', ${resource.hackerNewsId})
-				-- A thread Resource reacquired as its linked page no longer has the thread as its own id.
+				INSERT INTO resource_keys AS stored (resource_id, scheme, value)
+				SELECT ${claim.resourceId}::uuid, key.scheme, key.value
+				FROM jsonb_to_recordset(${JSON.stringify(resource.extraKeys)}::jsonb) AS key(scheme text, value text)
+				-- A redirect's origin key belongs to the target Resource, no longer as its own preferred id.
 				ON CONFLICT (scheme, value) DO UPDATE SET preferred = false WHERE stored.resource_id = EXCLUDED.resource_id
 			`);
 		const fulfilled = await fulfillRequests(tx, requestId, claim.resourceId, resource.qualityScore);

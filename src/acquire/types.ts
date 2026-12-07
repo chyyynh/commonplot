@@ -47,13 +47,16 @@ export type AcquiredResource = {
 	pdfHash?: string;
 	previewImageUrl?: string | null;
 	subjectUrl?: string | null;
-	/** The Hacker News thread a link was acquired through; it becomes a key of the linked Resource, not a Resource. */
-	hackerNewsId?: string;
+	/** Non-preferred alias keys carried across redirects (e.g. a Hacker News thread pointing at a linked article). */
+	extraKeys?: readonly ExtraResourceKey[];
 	/** Only YouTube videos carry a transcript. */
 	youtube?: YouTubeTranscript;
 };
 
-/** A platform adapter's Resource; acquisition names it from the URL it read, by the platform's own id. */
+/** An alias key attached to a Resource without claiming its primary platform identity. */
+export type ExtraResourceKey = Readonly<Pick<ResourceIdentifier, 'scheme' | 'value'>>;
+
+/** A platform extractor's Resource; `platformExtractor` stamps its registered platform, identifiers, and canonical URL. */
 export type PlatformResource = Omit<AcquiredResource, 'resourcePlatform' | 'resourceIdentifiers' | 'url'>;
 
 /** A web page or a PDF as read, before acquisition decides what it is and which work it is. */
@@ -61,6 +64,15 @@ export type ReadDocument = Omit<AcquiredResource, 'kind' | 'resourcePlatform' | 
 	/** What a PDF prints on its first page, or a page in its `citation_*` tags: the DOI or arXiv id and title its work is looked up by. */
 	printed?: Pick<PaperIdentity, 'doi' | 'arxivId'> & { title: string | null };
 };
+
+/** What any URL or response extractor returns to the acquisition pipeline. */
+export type ExtractionResult =
+	| { outcome: 'resource'; resource: AcquiredResource }
+	| { outcome: 'document'; document: ReadDocument }
+	| { outcome: 'redirect'; url: string; extraKeys?: readonly ExtraResourceKey[] };
+
+/** Post-fetch HTML enhancer for CMS/forum software detected from page HTML (e.g. Discourse) rather than fixed hostnames. */
+export type HtmlEnhancer = (html: string, url: string) => Promise<{ bodyHtml: string; read?: Partial<ReadDocument> } | null>;
 
 /** Hints a source monitor or a subject carrier already resolved for a draft. */
 export type SourceHints = Readonly<{ summary?: string; publishedDate?: string }>;

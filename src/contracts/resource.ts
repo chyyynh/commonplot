@@ -11,7 +11,7 @@ function canonicalIdentifierValue(scheme: z.infer<typeof ResourceIdentifierSchem
 	return identifier.success ? identifier.data : null;
 }
 
-const ResourceIdentifierSchema = z
+export const ResourceIdentifierSchema = z
 	.strictObject({ preferred: z.boolean(), scheme: ResourceIdentifierSchemeSchema, value: z.string() })
 	.refine(
 		(identifier) => canonicalIdentifierValue(identifier.scheme, identifier.value) === identifier.value,
