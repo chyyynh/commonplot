@@ -1,6 +1,7 @@
-// Draws areas of a PDF's pages as PNGs: figures at twice their printed size and a paper's first page.
-// POST /render takes the PDF as its body and the areas in `x-pdf-areas`, each `{ id, page, box }` where `box` is
-// `[left, top, right, bottom]` as fractions of the page, and answers one NDJSON row per area: `{ id, pngBase64 }`,
+// Draws areas of a PDF's pages as images: figures and a paper's first page.
+// POST /render takes the PDF as its body and the areas in `x-pdf-areas`, each `{ id, page, box, scale }` where `box`
+// is `[left, top, right, bottom]` as fractions of the page and `scale` how many pixels a printed point becomes, and
+// answers one NDJSON row per area: `{ id, imageBase64 }`, a PNG or, where that is too large (a photograph), a JPEG,
 // or `{ id, error, retryable }` for one that could not be drawn.
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -12,11 +13,11 @@ const PORT = 8080;
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_AREAS = 8;
 const MAX_PENDING = 4;
-/** Twice a page's printed size, as a reader shows it on a sharp screen. */
-const SCALE = 2;
+const MAX_SCALE = 4;
 const MAX_SIDE = 8192;
 const MAX_PIXELS = 16 * 1024 * 1024;
-const MAX_PNG_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const JPEG_QUALITY = 90;
 const LOAD_TIMEOUT_MS = 30_000;
 const AREA_TIMEOUT_MS = 45_000;
 const DESTROY_TIMEOUT_MS = 10_000;
@@ -52,6 +53,9 @@ function validAreas(areas) {
 				/^[a-zA-Z0-9_.-]{1,160}$/.test(area.id) &&
 				Number.isInteger(area.page) &&
 				area.page >= 0 &&
+				Number.isFinite(area.scale) &&
+				area.scale > 0 &&
+				area.scale <= MAX_SCALE &&
 				Array.isArray(area.box) &&
 				area.box.length === 4 &&
 				area.box.every((value) => Number.isFinite(value) && value >= 0 && value <= 1) &&
@@ -89,7 +93,7 @@ async function readBody(request) {
 	return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
 }
 
-async function renderArea(document, { page: pageIndex, box: [left, top, right, bottom] }, signal) {
+async function renderArea(document, { page: pageIndex, box: [left, top, right, bottom], scale: wanted }, signal) {
 	if (pageIndex >= document.numPages) throw new HttpError(422, `The PDF has no page ${pageIndex + 1}.`);
 	const page = await document.getPage(pageIndex + 1);
 	try {
@@ -97,7 +101,7 @@ async function renderArea(document, { page: pageIndex, box: [left, top, right, b
 		const width = (right - left) * printed.width;
 		const height = (bottom - top) * printed.height;
 		if (!(width > 0 && height > 0)) throw new HttpError(422, 'PDF page has no drawable area.');
-		const scale = Math.min(SCALE, MAX_SIDE / width, MAX_SIDE / height, Math.sqrt(MAX_PIXELS / width / height));
+		const scale = Math.min(wanted, MAX_SIDE / width, MAX_SIDE / height, Math.sqrt(MAX_PIXELS / width / height));
 		const viewport = page.getViewport({ scale });
 		const canvas = createCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
 		const context = canvas.getContext('2d');
@@ -112,8 +116,10 @@ async function renderArea(document, { page: pageIndex, box: [left, top, right, b
 		});
 		await bounded(renderTask.promise, AREA_TIMEOUT_MS, { signal, onAbort: () => renderTask.cancel(), label: 'PDF page render' });
 		const png = await canvas.encode('png');
-		if (png.length > MAX_PNG_BYTES) throw new HttpError(422, `Rendered PNG exceeds ${MAX_PNG_BYTES} bytes.`);
-		return png;
+		if (png.length <= MAX_IMAGE_BYTES) return png;
+		const jpeg = await canvas.encode('jpeg', JPEG_QUALITY);
+		if (jpeg.length > MAX_IMAGE_BYTES) throw new HttpError(422, `Rendered image exceeds ${MAX_IMAGE_BYTES} bytes.`);
+		return jpeg;
 	} finally {
 		page.cleanup();
 	}
@@ -167,7 +173,7 @@ async function render(request, response) {
 			if (abort.signal.aborted || response.destroyed) return;
 			let row;
 			try {
-				row = { id: area.id, pngBase64: (await renderArea(document, area, abort.signal)).toString('base64') };
+				row = { id: area.id, imageBase64: (await renderArea(document, area, abort.signal)).toString('base64') };
 			} catch (error) {
 				if (abort.signal.aborted) return;
 				row = { id: area.id, error: String(error?.message ?? error).slice(0, 1000), retryable: !(error instanceof HttpError) };
