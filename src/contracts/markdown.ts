@@ -33,11 +33,13 @@ import { type Handler as ToHastHandler, type Options as ToHastOptions, toHast } 
 import { toMarkdown } from 'mdast-util-to-markdown';
 import { cjkFriendlyToMarkdown } from 'mdast-util-to-markdown-cjk-friendly';
 import { cjkFriendlyGfmStrikethroughToMarkdown } from 'mdast-util-to-markdown-cjk-friendly-gfm-strikethrough';
+import { toString } from 'mdast-util-to-string';
 import { cjkFriendlyExtension } from 'micromark-extension-cjk-friendly';
 import { gfmStrikethroughCjkFriendly } from 'micromark-extension-cjk-friendly-gfm-strikethrough';
 import { gfm } from 'micromark-extension-gfm';
 import { math } from 'micromark-extension-math';
 import { visit } from 'unist-util-visit';
+import { storedBlockId } from './block-ids';
 import { isHostedImageUrl } from './image-mapping';
 
 /*
@@ -651,6 +653,37 @@ export function resourceBody(tree: Root): Root {
 /** Plain text as a body: one paragraph per blank-line-separated block, its single line breaks kept as written. */
 export function plainTextTree(text: string): Root {
 	return paragraphsTree(text.split(/\n\s*\n/).map((block) => block.trim()));
+}
+
+/**
+ * A transcript line as a body holds it: a paragraph that also says when it is spoken (`start`, in seconds) and whether
+ * a new speaker begins it (`turn`). Like a block's ID, neither is part of its text.
+ */
+type TranscriptParagraph = Paragraph & { start: number; turn?: true };
+
+/** A transcript as a body: one paragraph per line, so a highlight, a reference or a translation names one line. */
+export function transcriptTree(lines: readonly Readonly<{ text: string; startTime: number; speakerTurn: boolean }>[]): Root {
+	return {
+		type: 'root',
+		children: lines
+			.filter(({ text }) => text)
+			.map(({ text, startTime, speakerTurn }): TranscriptParagraph => ({
+				type: 'paragraph',
+				start: startTime,
+				...(speakerTurn ? { turn: true as const } : {}),
+				children: [{ type: 'text', value: text }],
+			})),
+	};
+}
+
+/** A body's transcript lines, in order, with their blocks' IDs; none for a body that is no transcript. */
+export function transcriptLines(tree: Root): { block: string | null; startTime: number; speakerTurn: boolean; text: string }[] {
+	return tree.children.flatMap((node) => {
+		const { start, turn } = node as Partial<TranscriptParagraph>;
+		if (node.type !== 'paragraph' || typeof start !== 'number') return [];
+		const id = storedBlockId(node);
+		return [{ block: id === undefined ? null : String(id), startTime: start, speakerTurn: turn === true, text: toString(node) }];
+	});
 }
 
 /** One paragraph per text, never split, so a list of lines keeps one block per line. */
