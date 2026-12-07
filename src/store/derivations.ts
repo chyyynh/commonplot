@@ -54,8 +54,9 @@ const MAX_RUNNING_TRANSLATIONS = 200;
 
 /**
  * In the transaction that writes an original: opens the cards, entities and translations it needs (automatic ones and
- * any language a reader already paid for) and drops any other. Inline cards/entities get a `DERIVATION_LEASE` grace
- * window before the sweep retries them; translations are due immediately.
+ * any language a reader already paid for); obsolete derivations for an existing row were already pruned by the write's
+ * clear CTE. Inline cards/entities get a `DERIVATION_LEASE` grace window before the sweep retries them; translations
+ * are due immediately.
  */
 export async function syncDerivations(
 	tx: NodePgDatabase,
@@ -67,17 +68,6 @@ export async function syncDerivations(
 ) {
 	const baseKinds = base.map(({ kind }) => kind);
 	const baseLangs = base.map(({ lang }) => lang);
-	if (existing) {
-		await tx.execute(sql`
-			WITH keep AS (
-				SELECT kind, lang FROM unnest(${sql.param(baseKinds)}::text[], ${sql.param(baseLangs)}::text[]) AS base(kind, lang)
-				UNION
-				SELECT 'translation', lang FROM unnest(${sql.param([...translatableLangs])}::text[]) AS lang
-			)
-			DELETE FROM resource_derivations
-			WHERE resource_id = ${resourceId}::uuid AND (kind, lang) NOT IN (SELECT kind, lang FROM keep)
-		`);
-	}
 	const { rows } = await tx.execute<{ kind: Derivation['kind']; lang: string }>(sql`
 		WITH required AS (
 			SELECT kind, lang FROM unnest(${sql.param(baseKinds)}::text[], ${sql.param(baseLangs)}::text[]) AS base(kind, lang)
