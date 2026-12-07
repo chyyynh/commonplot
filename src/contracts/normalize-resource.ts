@@ -38,7 +38,7 @@ export function withoutPageHeading(tree: Root): Root {
 }
 
 /** The body without that heading, unless it is all there is. Removed only once Core has resolved the title. */
-export function bodyWithoutTitle(tree: Root, title: string): Root {
+function bodyWithoutTitle(tree: Root, title: string): Root {
 	if (!repeatsTitle(tree.children[0], title) || tree.children.length < 2) return tree;
 	return { ...tree, children: tree.children.slice(1) };
 }

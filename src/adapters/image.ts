@@ -54,7 +54,7 @@ function lines(block: string): PhrasingContent[] {
 }
 
 /** An image's body: what it shows, then the text written in it as a quotation. */
-export function imageBody(caption: string, text: string): Root {
+function imageBody(caption: string, text: string): Root {
 	const quoted = text
 		.slice(0, IMAGE_TEXT_MAX_CHARS)
 		.split(/\n{2,}/)

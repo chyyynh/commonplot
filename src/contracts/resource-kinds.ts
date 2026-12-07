@@ -96,7 +96,7 @@ export const RESOURCE_KINDS = {
 >;
 
 export type ResourceKind = keyof typeof RESOURCE_KINDS;
-export type ResourceMedium = 'text' | 'video' | 'image';
+type ResourceMedium = 'text' | 'video' | 'image';
 export type ResourceKindMetadata = z.infer<(typeof RESOURCE_KINDS)[ResourceKind]['metadata']>;
 export const RESOURCE_KIND_NAMES = Object.keys(RESOURCE_KINDS) as ResourceKind[];
 

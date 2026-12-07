@@ -83,7 +83,7 @@ export async function deriveResource(
 type ResourceDerivationPayload = Derivation & { resourceId: string; inputHash: string };
 
 /** The instance of a derivation run; its id is the run's, so a run started twice is the same instance. */
-export function derivationInstance({ runId, resourceId, inputHash, ...derivation }: DerivationRun) {
+function derivationInstance({ runId, resourceId, inputHash, ...derivation }: DerivationRun) {
 	return {
 		id: runId,
 		params: { resourceId, inputHash, ...(derivation as Derivation) } satisfies ResourceDerivationPayload,

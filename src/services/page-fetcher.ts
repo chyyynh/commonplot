@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { coreExports } from '../exports.ts';
+import { attemptCaptions } from './youtube-captions.ts';
 
 /**
  * Some sites answer 429 to whole Cloudflare egress machines, which many Workers share, rather than to us. A fresh
@@ -20,6 +21,10 @@ async function fetchPageHere(url: string, { headers, timeoutMs }: PageRequest): 
 export class PageFetcher extends DurableObject<CoreEnv> {
 	attempt(url: string, request: PageRequest): Promise<FetchedPage> {
 		return fetchPageHere(url, request);
+	}
+
+	youtubeCaptions(videoId: string, audioLanguage: string | null) {
+		return attemptCaptions(videoId, audioLanguage);
 	}
 }
 

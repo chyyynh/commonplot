@@ -18,7 +18,7 @@ export const OCR_ARTIFACT_VERSION = `${OCR_MODEL}-v1`;
 const OCR_URL = 'https://api.mistral.ai/v1/ocr';
 const OCR_TIMEOUT_MS = 240_000;
 export const MAX_OCR_RESPONSE_BYTES = 32 * 1024 * 1024;
-export const MAX_PDF_PICTURES = 64;
+const MAX_PDF_PICTURES = 64;
 /** Raster pixels: a box smaller than this on either side is a mark (a logo, an icon), not a figure. */
 const MIN_PICTURE_PIXELS = 24;
 /** Of a page's side: Mistral's boxes are tight, and a figure's outermost labels sit on their edge. */

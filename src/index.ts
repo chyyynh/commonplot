@@ -23,7 +23,6 @@ export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflo
 export { ResourceProcessingV2Workflow } from './workflows/processing';
 export { ResourceDerivationWorkflow } from './workflows/derivation';
 export { PageFetcher } from './services/page-fetcher';
-export { YouTubeCaptionFetcher } from './services/youtube-captions';
 
 export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	override fetch(_request: Request): Response {

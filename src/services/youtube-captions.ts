@@ -1,8 +1,7 @@
-import { DurableObject } from 'cloudflare:workers';
 import { z } from 'zod';
 import type { YouTubeTranscriptLine } from '../contracts/acquired-resource.ts';
 import { coreExports } from '../exports.ts';
-import { errorMessage, fetchOk } from './response.ts';
+import { errorMessage, fetchJson, fetchOk, readBoundedResponseText } from './response.ts';
 
 const CAPTION_FETCH_TIMEOUT_MS = 8_000;
 /**
@@ -46,28 +45,24 @@ const PlayerResponseSchema = z.object({
 });
 type PlayerResponse = z.infer<typeof PlayerResponseSchema>;
 
-function captionFetch(input: string, init: RequestInit = {}) {
-	return fetch(input, { ...init, signal: AbortSignal.timeout(CAPTION_FETCH_TIMEOUT_MS) });
-}
-
-async function innerTubePlayer(videoId: string): Promise<PlayerResponse | string> {
-	const response = await captionFetch(INNERTUBE_PLAYER_URL, {
+function innerTubePlayer(videoId: string): Promise<PlayerResponse> {
+	return fetchJson(INNERTUBE_PLAYER_URL, PlayerResponseSchema, {
+		label: 'InnerTube',
+		timeoutMs: CAPTION_FETCH_TIMEOUT_MS,
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json', 'User-Agent': ANDROID_USER_AGENT },
 		body: JSON.stringify({ context: { client: { clientName: 'ANDROID', clientVersion: ANDROID_CLIENT_VERSION } }, videoId }),
 	});
-	if (!response.ok) {
-		await response.body?.cancel();
-		return `InnerTube HTTP ${response.status}`;
-	}
-	return PlayerResponseSchema.parse(await response.json());
 }
 
 /** The watch page inlines the same player response as `var ytInitialPlayerResponse = {...};</script>`. */
 async function watchPagePlayer(videoId: string): Promise<PlayerResponse | string> {
-	const response = await captionFetch(`https://www.youtube.com/watch?v=${videoId}`, { headers: { 'User-Agent': WEB_USER_AGENT } });
-	const html = await response.text();
-	if (!response.ok) return `watch page HTTP ${response.status}`;
+	const response = await fetchOk(`https://www.youtube.com/watch?v=${videoId}`, {
+		label: 'watch page',
+		timeoutMs: CAPTION_FETCH_TIMEOUT_MS,
+		headers: { 'User-Agent': WEB_USER_AGENT },
+	});
+	const html = await readBoundedResponseText(response, 8 * 1024 * 1024, 'YouTube watch page');
 	if (html.includes('class="g-recaptcha"')) return 'watch page recaptcha';
 	const json = /var ytInitialPlayerResponse = (\{.*?\});(?:var |<\/script>)/s.exec(html)?.[1];
 	if (!json) return 'watch page without player response';
@@ -117,12 +112,12 @@ async function fetchCaptionCues(videoId: string, track: CaptionTrack): Promise<Y
 	const url = new URL(track.baseUrl);
 	if (!url.hostname.endsWith('.youtube.com')) throw new Error(`YouTube caption track ${videoId} points outside youtube.com`);
 	url.searchParams.set('fmt', 'json3');
-	const response = await fetchOk(url, {
+	const timedText = await fetchJson(url, TimedTextSchema, {
 		label: `YouTube timedtext ${videoId}`,
 		timeoutMs: CAPTION_FETCH_TIMEOUT_MS,
 		headers: { 'User-Agent': WEB_USER_AGENT },
 	});
-	return TimedTextSchema.parse(await response.json()).events.flatMap(({ tStartMs, dDurationMs, segs }) => {
+	return timedText.events.flatMap(({ tStartMs, dDurationMs, segs }) => {
 		const text = segs
 			?.map((segment) => segment.utf8)
 			.join('')
@@ -143,7 +138,7 @@ function unplayable(status: PlayerResponse['playabilityStatus']) {
 }
 
 /** One attempt from the current machine; a withheld or unplayable player is a result, not an error. */
-async function attemptCaptions(videoId: string, audioLanguage: string | null): Promise<CaptionAttempt> {
+export async function attemptCaptions(videoId: string, audioLanguage: string | null): Promise<CaptionAttempt> {
 	const withheld: string[] = [];
 	for (const load of [innerTubePlayer, watchPagePlayer]) {
 		const player = await load(videoId).catch((error: unknown) => errorMessage(error));
@@ -165,13 +160,6 @@ async function attemptCaptions(videoId: string, audioLanguage: string | null): P
 	return { status: 'withheld', reason: withheld.join('; ') };
 }
 
-/** Stateless: each instance exists only to run an attempt from another egress machine. */
-export class YouTubeCaptionFetcher extends DurableObject<CoreEnv> {
-	attempt(videoId: string, audioLanguage: string | null): Promise<CaptionAttempt> {
-		return attemptCaptions(videoId, audioLanguage);
-	}
-}
-
 /**
  * Captions in the video's spoken language. Returns no cues when the video has none or cannot be played, and null when
  * YouTube's bot check withheld them on every attempt, so whether it has any is unknown.
@@ -185,10 +173,7 @@ export async function fetchYouTubeCaptions(videoId: string, audioLanguage: strin
 		return (
 			!hint
 				? attemptCaptions(videoId, audioLanguage)
-				: coreExports.YouTubeCaptionFetcher.get(coreExports.YouTubeCaptionFetcher.newUniqueId(), { locationHint: hint }).attempt(
-						videoId,
-						audioLanguage,
-					)
+				: coreExports.PageFetcher.get(coreExports.PageFetcher.newUniqueId(), { locationHint: hint }).youtubeCaptions(videoId, audioLanguage)
 		)
 			.catch((error: unknown): CaptionAttempt => ({ status: 'withheld', reason: errorMessage(error) }))
 			.then((result) => ({ attempt, where: hint ?? 'workflow', result }));
