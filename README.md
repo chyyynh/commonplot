@@ -92,16 +92,18 @@ flowchart LR
 
 ## Layout
 
-`src/` is layered; each directory imports only the ones above it.
+`src/` is grouped by what the code does to a Resource. `contracts/` imports
+nothing outside itself, which is what lets other Workers read it.
 
 ```
 src/
 ├── contracts/   schemas and pure rules: resource identity, kinds, languages, Markdown
-├── services/    external systems: AI Gateway, Jev, Crossref, Images, Mistral OCR, PDF renderer, YouTube captions
-├── judge/       what Jev is asked about a document: what it is, its language, its quality
-├── adapters/    one file per platform, acquisition only, no database
-├── store/       all SQL: requests, resources, derivations, translations, entities, references, monitors
-├── workflows/   processing, derivation, translation, entities, references, paper pages, request intake
+├── lib/         shared clients and limits: AI Gateway, Jev, page fetching, image hosting, bounded HTTP, Workflow steps
+├── acquire/     one file per platform; `paper/` reads PDFs (Mistral OCR, the PDF renderer) and resolves references (Crossref)
+├── judge/       what Jev is asked about a document: what it is, its language, its quality, what its site added
+├── derive/      what is made from a stored original: summaries, entities, translations, and the Workflow that runs them
+├── ingest/      request intake and the processing Workflow
+├── store/       persistence: requests, resources, derivations, entities, references, monitors
 ├── monitors/    feed and X monitors and their runner
 ├── search/      corpus vectors, the Queue consumer, retrieval, backfill
 └── index.ts     service RPC, cron and Queue entrypoints
@@ -109,8 +111,8 @@ src/
 
 ### Adding a platform
 
-1. An adapter in `src/adapters/` that turns the provider's data into the shared
-   acquired-resource contract.
+1. An adapter in `src/acquire/`, called from `src/acquire/index.ts`, that
+   turns the provider's data into the shared acquired-resource contract.
 2. Its identity: the URL pattern in `src/contracts/resource-url.ts`, its `kind`
    and `platform` in `src/contracts/resource-kinds.ts`, with a matching
    database constraint.
