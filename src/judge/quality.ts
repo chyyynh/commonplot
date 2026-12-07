@@ -1,5 +1,5 @@
 import type { WorkflowStep } from 'cloudflare:workers';
-import type { NormalizedResource } from '../acquire/normalize';
+import type { Root } from 'mdast';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { askJev, JUDGE_STEP } from '../lib/jev';
 import { errorMessage } from '../lib/response';
@@ -9,7 +9,7 @@ import { QUALITY_QUESTION, qualityState } from './quality-criteria';
 export async function stageQuality(
 	env: CoreEnv,
 	step: WorkflowStep,
-	resource: NormalizedResource,
+	resource: Readonly<{ title: string | null; tree: Root }>,
 	processingId: string,
 ): Promise<number | null> {
 	return step

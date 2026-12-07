@@ -28,8 +28,7 @@ import {
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
 } from '../store/resources';
-import { enqueueMonitorDrafts } from './requests';
-import { admitRequests } from './requests';
+import { admitRequests, enqueueMonitorDrafts } from './requests';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
 function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
@@ -61,24 +60,32 @@ type IngestRun = {
 	boilerplateAsked?: number;
 	boilerplateRemoved?: number;
 	writtenAt?: number;
+	dbRttMs?: number;
 };
+
+/** One query's round trip on an already-open DB connection. */
+async function measureDbRtt(db: Parameters<Parameters<typeof withCoreDb>[1]>[0]): Promise<number> {
+	const startedAt = performance.now();
+	await db.execute(sql`SELECT 1`);
+	return Math.round(performance.now() - startedAt);
+}
 
 /**
  * Where this run executed and how far that is from the database: the colo Cloudflare reports for an outbound request,
- * and one query's round trip on an open connection. Each is null when it cannot be read; the log line never waits long.
+ * and one query's round trip (reusing `knownRtt` from the persist connection when available).
  */
-async function measurePlacement(env: CoreEnv): Promise<{ colo: string | null; db_rtt_ms: number | null }> {
+async function measurePlacement(env: CoreEnv, knownRtt?: number): Promise<{ colo: string | null; db_rtt_ms: number | null }> {
 	const [colo, rtt] = await Promise.allSettled([
 		fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(2_000) })
 			.then((response) => response.text())
 			.then((text) => /^colo=(\w+)$/m.exec(text)?.[1] ?? null),
-		withCoreDb(env, async (db) => {
-			// The first query opens the connection; the second is one round trip.
-			await db.execute(sql`SELECT 1`);
-			const startedAt = performance.now();
-			await db.execute(sql`SELECT 1`);
-			return Math.round(performance.now() - startedAt);
-		}),
+		knownRtt !== undefined
+			? Promise.resolve(knownRtt)
+			: withCoreDb(env, async (db) => {
+					// The first query opens the connection; the second is one round trip.
+					await db.execute(sql`SELECT 1`);
+					return measureDbRtt(db);
+				}),
 	]);
 	return {
 		colo: colo.status === 'fulfilled' ? colo.value : null,
@@ -93,7 +100,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const run: IngestRun = {};
 		const record = (outcome: string, error?: string) =>
 			step.do('record-ingest-run-v1', async () => {
-				const placement = await measurePlacement(this.env);
+				const placement = await measurePlacement(this.env, run.dbRttMs);
 				console.info({
 					tag: 'INGEST',
 					event: 'ingest_run',
@@ -140,32 +147,40 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const loaded = await this.loadInput(target, instanceId, step);
 		if (!loaded) return { outcome: 'superseded' };
 		// An uploaded PDF identified as a paper publishes that paper, read from the upload.
-		const cleaned = await stageBoilerplate(
-			this.env,
-			step,
-			await stageResourceAcquisition(this.env, step, loaded.input, instanceId),
-			instanceId,
-		);
-		// What a site adds to an article's page is gone before anything reads the article: its language, quality, images, links and cards.
-		const acquired = cleaned.resource;
+		const raw = await stageResourceAcquisition(this.env, step, loaded.input, instanceId);
 		// Images are kept for the Resource they belong to, so its id is settled before any is hosted.
-		const hostImages = async () => {
+		// Boilerplate removal never drops blocks containing images, so image hosting can overlap with it.
+		const hostImages = async (source: typeof raw) => {
 			const owner = await step.do('claim-image-owner-v1', STORAGE_STEP, () =>
-				withCoreDb(this.env, (db) => claimImageOwner(db, existingResource(target, acquired.kind), acquired)),
+				withCoreDb(this.env, (db) => claimImageOwner(db, existingResource(target, source.kind), source)),
 			);
 			// A site's default card is no page's own picture: it is not hosted.
-			const pictured = owner.siteDefaultPreview ? { ...acquired, previewImageUrl: null } : acquired;
+			const pictured = owner.siteDefaultPreview ? { ...source, previewImageUrl: null } : source;
 			const images = await stageResourceImages(this.env, step, instanceId, resourceImageSources(pictured, owner.resourceId));
 			return { ...owner, images };
 		};
-		// A monitor's entry is judged before its images are hosted, so a rejected one stores none. Whoever else asked chose it
-		// already: its images are hosted while its language is identified.
-		const [originalLang, earlyImages] = await Promise.all([
-			stageLanguage(this.env, step, acquired, instanceId),
-			target.requester === 'monitor' ? null : hostImages(),
-		]);
-		const resource = { ...acquired, originalLang };
-		const quality = target.requester === 'monitor' ? await stageQuality(this.env, step, resource, instanceId) : null;
+		// A monitor entry cleans boilerplate first, then runs language + quality in parallel before hosting images so a
+		// rejected entry stores none. Non-monitor requests already chose the Resource: clean, detect language, and host
+		// images all in parallel.
+		let cleaned: Awaited<ReturnType<typeof stageBoilerplate<typeof raw>>>;
+		let originalLang: string;
+		let quality: number | null;
+		let earlyImages: Awaited<ReturnType<typeof hostImages>> | null = null;
+		if (target.requester === 'monitor') {
+			cleaned = await stageBoilerplate(this.env, step, raw, instanceId);
+			[originalLang, quality] = await Promise.all([
+				stageLanguage(this.env, step, cleaned.resource, instanceId),
+				stageQuality(this.env, step, cleaned.resource, instanceId),
+			]);
+		} else {
+			[cleaned, originalLang, earlyImages] = await Promise.all([
+				stageBoilerplate(this.env, step, raw, instanceId),
+				stageLanguage(this.env, step, raw, instanceId),
+				hostImages(raw),
+			]);
+			quality = null;
+		}
+		const resource = { ...cleaned.resource, originalLang };
 		Object.assign(run, {
 			resourceKind: resource.kind,
 			resourcePlatform: resource.resourcePlatform,
@@ -178,7 +193,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
 		if (quality !== null && quality < MONITOR_QUALITY_MIN && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
 			return { outcome: 'rejected', quality };
-		const owned = earlyImages ?? (await hostImages());
+		const owned = earlyImages ?? (await hostImages(resource));
 		const persistenceTarget = this.persistenceTarget(target, resource.kind, owned.resourceId, loaded.fence);
 		console.info({
 			tag: 'WORKFLOW',
@@ -192,20 +207,21 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			...withHostedImages(owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource, owned.resourceId, owned.images),
 			qualityScore: quality,
 		};
-		const persistence = await step.do('persist-resolved-resource-v10', STORAGE_STEP, async () => ({
-			...(await withCoreDb(this.env, (db) =>
-				persistResolvedResource(
+		const persistence = await step.do('persist-resolved-resource-v10', STORAGE_STEP, () =>
+			withCoreDb(this.env, async (db) => {
+				const committed = await persistResolvedResource(
 					db,
 					hosted,
 					persistenceTarget,
 					target.requestId,
 					instanceId,
 					async (contentHash) => (await this.env.R2.head(blobKey(contentHash))) !== null,
-				),
-			)),
-			// Read in the step, so a replayed run reports when the write landed rather than when it replayed.
-			writtenAt: Date.now(),
-		}));
+				);
+				// Read in the step, so a replayed run reports when the write landed and its warm DB round trip.
+				return { ...committed, writtenAt: Date.now(), dbRttMs: await measureDbRtt(db).catch(() => undefined) };
+			}),
+		);
+		run.dbRttMs = persistence.dbRttMs;
 		if (persistence.outcome === 'superseded') return { outcome: 'superseded' };
 		// Another run wrote this Resource under its own id first, and this one's original was kept out: the images it
 		// hosted under the id it chose belong to no row.
