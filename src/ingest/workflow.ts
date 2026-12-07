@@ -12,9 +12,7 @@ import type { ResourceKind } from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
 import { blobKey } from '../contracts/storage-keys';
 import { admitPendingTranslations, deriveResource } from '../derive/workflow';
-import { stageBoilerplate } from '../judge/boilerplate';
-import { stageLanguage } from '../judge/language';
-import { stageQuality } from '../judge/quality';
+import { stageJudge } from '../judge';
 import { MONITOR_QUALITY_MIN } from '../judge/quality-criteria';
 import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
@@ -147,9 +145,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const loaded = await this.loadInput(target, instanceId, step);
 		if (!loaded) return { outcome: 'superseded' };
 		// An uploaded PDF identified as a paper publishes that paper, read from the upload.
-		const raw = await stageResourceAcquisition(this.env, step, loaded.input, instanceId);
-		// Images are kept for the Resource they belong to, so its id is settled before any is hosted.
-		// Boilerplate removal never drops blocks containing images, so image hosting can overlap with it.
+		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, loaded.input, instanceId);
 		const hostImages = async (source: typeof raw) => {
 			const owner = await step.do('claim-image-owner-v1', STORAGE_STEP, () =>
 				withCoreDb(this.env, (db) => claimImageOwner(db, existingResource(target, source.kind), source)),
@@ -159,36 +155,35 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			const images = await stageResourceImages(this.env, step, instanceId, resourceImageSources(pictured, owner.resourceId));
 			return { ...owner, images };
 		};
-		// A monitor entry cleans boilerplate first, then runs language + quality in parallel before hosting images so a
-		// rejected entry stores none. Non-monitor requests already chose the Resource: clean, detect language, and host
-		// images all in parallel.
-		let cleaned: Awaited<ReturnType<typeof stageBoilerplate<typeof raw>>>;
-		let originalLang: string;
-		let quality: number | null;
+		const judge = () => stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId);
+		// Monitor entries judge before hosting images so rejected entries store none; non-monitor requests overlap the
+		// single Jev judge pass with image hosting, dropping any speculative fresh images if the page is rejected.
+		let judged: Awaited<ReturnType<typeof judge>>;
 		let earlyImages: Awaited<ReturnType<typeof hostImages>> | null = null;
 		if (target.requester === 'monitor') {
-			cleaned = await stageBoilerplate(this.env, step, raw, instanceId);
-			[originalLang, quality] = await Promise.all([
-				stageLanguage(this.env, step, cleaned.resource, instanceId),
-				stageQuality(this.env, step, cleaned.resource, instanceId),
-			]);
+			judged = await judge();
 		} else {
-			[cleaned, originalLang, earlyImages] = await Promise.all([
-				stageBoilerplate(this.env, step, raw, instanceId),
-				stageLanguage(this.env, step, raw, instanceId),
-				hostImages(raw),
-			]);
-			quality = null;
+			const [judgeResult, imageResult] = await Promise.allSettled([judge(), hostImages(raw)]);
+			if (judgeResult.status === 'rejected') {
+				if (imageResult.status === 'fulfilled' && imageResult.value.fresh)
+					await step.do('drop-rejected-images-v1', async () => ({
+						deleted: await deleteOwnedImages(this.env.IMAGES, imageResult.value.resourceId),
+					}));
+				throw judgeResult.reason;
+			}
+			if (imageResult.status === 'rejected') throw imageResult.reason;
+			judged = judgeResult.value;
+			earlyImages = imageResult.value;
 		}
-		const resource = { ...cleaned.resource, originalLang };
+		const { resource, quality, boilerplateAsked, boilerplateRemoved } = judged;
 		Object.assign(run, {
 			resourceKind: resource.kind,
 			resourcePlatform: resource.resourcePlatform,
 			contentSource: resource.contentSource,
 			chars: stringifyMarkdown(resource.tree).length,
 			quality,
-			boilerplateAsked: cleaned.asked,
-			boilerplateRemoved: cleaned.removed,
+			boilerplateAsked,
+			boilerplateRemoved,
 		});
 		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
 		if (quality !== null && quality < MONITOR_QUALITY_MIN && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))

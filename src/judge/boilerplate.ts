@@ -1,11 +1,9 @@
 // What a site adds to its article pages (a subscription prompt, an author bio, a copyright line) is not the article:
 // candidate selection, Jev judgement, tree cleanup, and in-place cleaning of stored articles.
-import type { WorkflowStep } from 'cloudflare:workers';
 import type { Nodes, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import type { ResourceKind } from '../contracts/resource-kinds';
-import { askJev, JUDGE_STEP, type JevNoulQuestion } from '../lib/jev';
-import { errorMessage } from '../lib/response';
+import { askJev, type JevNoulQuestion } from '../lib/jev';
 import { withCoreDb } from '../store/db';
 import { loadStoredBody, replaceStoredBody } from '../store/resources';
 
@@ -27,7 +25,7 @@ const MAX_ASKED_BLOCKS = 12;
 /** How much of a block the question quotes. */
 const QUOTED_CHARS = 300;
 /** How much of the article Jev reads beside the question. */
-const STATE_CHARS = 20_000;
+export const BOILERPLATE_STATE_CHARS = 20_000;
 /** Jev's probability that a block is the article's own, below which it is removed; measured on jev-1.13.0. */
 const BOILERPLATE_MAX_OWN = 0.1;
 /** An article that would lose this share of its text is left whole: its text is what the site adds, or Jev misread it. */
@@ -45,7 +43,7 @@ function linkedChars(node: Nodes): number {
 }
 
 /** The top-level blocks worth asking about: the first and last few, and short ones that are mostly a link; never a picture or the line under one. */
-function boilerplateCandidates(tree: Root): Array<{ index: number; text: string }> {
+export function boilerplateCandidates(tree: Root): Array<{ index: number; text: string }> {
 	const blocks = tree.children;
 	return blocks
 		.flatMap((node, index) => {
@@ -63,7 +61,7 @@ function boilerplateCandidates(tree: Root): Array<{ index: number; text: string 
 /** What Jev reads beside the questions: the title, then the article. */
 function boilerplateState(title: string | null, tree: Root): string {
 	const body = tree.children.map((node) => squash(toString(node))).filter(Boolean);
-	return [title, ...body].filter(Boolean).join('\n\n').slice(0, STATE_CHARS);
+	return [title, ...body].filter(Boolean).join('\n\n').slice(0, BOILERPLATE_STATE_CHARS);
 }
 
 /**
@@ -78,8 +76,26 @@ function boilerplateQuestion(text: string): JevNoulQuestion {
 	};
 }
 
+export type BoilerplateCandidate = Readonly<{ index: number; text: string }>;
+
+/** The Jev `questions` map (`b0..bN`) for a set of boilerplate candidates. */
+export function boilerplateQuestions(candidates: readonly BoilerplateCandidate[]): Record<string, JevNoulQuestion> {
+	return Object.fromEntries(candidates.map(({ text }, position) => [`b${position}`, boilerplateQuestion(text)]));
+}
+
+/** Candidate block indexes Jev judged below `BOILERPLATE_MAX_OWN`. */
+export function removedBlockIndexes(
+	candidates: readonly BoilerplateCandidate[],
+	answers: Record<string, { noul: number } | { choice: string } | undefined>,
+): number[] {
+	return candidates.flatMap(({ index }, position) => {
+		const answer = answers[`b${position}`];
+		return answer && 'noul' in answer && answer.noul < BOILERPLATE_MAX_OWN ? [index] : [];
+	});
+}
+
 /** The tree without the blocks at `indexes`, or null when that leaves it whole or removes too much. */
-function withoutBlocks(tree: Root, indexes: readonly number[]): Root | null {
+export function withoutBlocks(tree: Root, indexes: readonly number[]): Root | null {
 	if (!indexes.length) return null;
 	const gone = new Set(indexes);
 	const chars = (nodes: Root['children']) => nodes.reduce((sum, node) => sum + squash(toString(node)).length, 0);
@@ -95,19 +111,13 @@ type Boilerplate = Readonly<{ asked: number; removed: number[] }>;
 async function findBoilerplate(env: CoreEnv, title: string | null, tree: Root, processingId: string): Promise<Boilerplate> {
 	const candidates = boilerplateCandidates(tree);
 	if (!candidates.length) return { asked: 0, removed: [] };
-	const questions: Record<string, JevNoulQuestion> = Object.fromEntries(
-		candidates.map(({ text }, position) => [`b${position}`, boilerplateQuestion(text)]),
-	);
 	const { answers, model } = await askJev(
 		env,
 		{ feature: 'resource-boilerplate', processing_id: processingId },
 		boilerplateState(title, tree),
-		questions,
+		boilerplateQuestions(candidates),
 	);
-	const removed = candidates.flatMap(({ index }, position) => {
-		const noul = answers[`b${position}`]?.noul;
-		return noul !== undefined && noul < BOILERPLATE_MAX_OWN ? [index] : [];
-	});
+	const removed = removedBlockIndexes(candidates, answers);
 	console.info({
 		tag: 'IDENTIFY',
 		event: 'boilerplate_judged',
@@ -121,29 +131,6 @@ async function findBoilerplate(env: CoreEnv, title: string | null, tree: Root, p
 
 /** Only an article carries a site's furniture: a post, a paper, a video or a file is its own text. */
 const hasBoilerplate = (resource: { kind: ResourceKind }) => resource.kind === 'blog';
-
-/**
- * An acquired article without what its site added to the page, and what was asked and removed. A failed judgement
- * leaves the article whole: cleaning never keeps one out.
- */
-export async function stageBoilerplate<T extends { kind: ResourceKind; title: string | null; tree: Root }>(
-	env: CoreEnv,
-	step: WorkflowStep,
-	resource: T,
-	processingId: string,
-): Promise<{ resource: T; asked: number; removed: number }> {
-	if (!hasBoilerplate(resource)) return { resource, asked: 0, removed: 0 };
-	// The step returns indexes, not the tree, so its checkpoint stays small.
-	const found = await step
-		.do('remove-boilerplate-v1', JUDGE_STEP, () => findBoilerplate(env, resource.title, resource.tree, processingId))
-		.catch((error: unknown) => {
-			console.error({ tag: 'IDENTIFY', event: 'boilerplate_failed', processing_id: processingId, error: errorMessage(error) });
-			return { asked: 0, removed: [] } satisfies Boilerplate;
-		});
-	const tree = withoutBlocks(resource.tree, found.removed);
-	if (!tree) return { resource, asked: found.asked, removed: 0 };
-	return { resource: { ...resource, tree }, asked: found.asked, removed: found.removed.length };
-}
 
 /**
  * Cleans a stored article where it is, without acquiring it again: what its site added to the page leaves its body

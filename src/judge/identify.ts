@@ -24,7 +24,29 @@ const DOCUMENT_KINDS = {
 	blocked: 'A blocked page: a login wall, paywall, captcha or bot check instead of the content',
 } as const;
 
+export const KIND_QUESTION = {
+	type: 'choice',
+	instructions: 'What kind of document is this?',
+	criteria: DOCUMENT_KINDS,
+} as const;
+
 type Identification = { kind: 'blog' | 'document' | 'page'; work: WorkCandidate | null };
+
+/** Interprets a Jev `kind` probability map into a Resource kind, throwing on confident error or blocked web pages. */
+export function parseKindAnswer(
+	probabilities: Record<string, number>,
+	url: string | null | undefined,
+	fileType?: string | null,
+): Identification['kind'] {
+	const [answer = 'article', confidence = 0] = mostLikely(probabilities) ?? [];
+	// An upload is its owner's file whatever it reads as.
+	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && url) {
+		throw new NonRetryableError(
+			`${answer === 'error' ? 'gone' : 'blocked'}: the page reads as ${answer === 'error' ? 'an error' : 'a blocked'} page (${confidence.toFixed(2)})`,
+		);
+	}
+	return fileType === PDF_MIME ? 'document' : answer === 'page' ? 'page' : 'blog';
+}
 
 /**
  * One Jev call answers what a document is and, when the document names works it may be, which one. A kind is what the
@@ -40,11 +62,9 @@ export async function stageIdentify(
 	printedWork: WorkCandidate | null,
 	processingId: string,
 ): Promise<Identification> {
-	const kindOf = (answer?: string): Identification['kind'] =>
-		document.fileType === PDF_MIME ? 'document' : answer === 'page' ? 'page' : 'blog';
 	const answers = await stepJson(step, 'identify-document-v1', JUDGE_STEP, async () => {
 		const questions = {
-			kind: { type: 'choice' as const, instructions: 'What kind of document is this?', criteria: DOCUMENT_KINDS },
+			kind: KIND_QUESTION,
 			...(candidates.length
 				? {
 						work: {
@@ -71,12 +91,11 @@ export async function stageIdentify(
 		console.error({ tag: 'IDENTIFY', event: 'identify_failed', processing_id: processingId, error: errorMessage(error) });
 		return null;
 	});
-	if (!answers) return { kind: kindOf(), work: printedWork };
+	if (!answers) return { kind: document.fileType === PDF_MIME ? 'document' : 'blog', work: printedWork };
 	const [picked, workConfidence = 0] = mostLikely(answers.work) ?? [];
 	const work =
 		printedWork ??
 		(picked && picked !== 'none' && workConfidence >= WORK_CONFIDENCE ? (candidates[Number(picked.slice(1))] ?? null) : null);
-	const [answer = 'article', confidence = 0] = mostLikely(answers.kind) ?? [];
 	console.info({
 		tag: 'IDENTIFY',
 		event: 'document_identified',
@@ -88,11 +107,5 @@ export async function stageIdentify(
 		picked: work?.doi ?? null,
 		printed: printedWork !== null,
 	});
-	// An upload is its owner's file whatever it reads as.
-	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && document.url) {
-		throw new NonRetryableError(
-			`${answer === 'error' ? 'gone' : 'blocked'}: the page reads as ${answer === 'error' ? 'an error' : 'a blocked'} page (${confidence.toFixed(2)})`,
-		);
-	}
-	return { kind: kindOf(answer), work };
+	return { kind: parseKindAnswer(answers.kind, document.url, document.fileType), work };
 }
