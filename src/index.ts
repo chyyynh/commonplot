@@ -82,15 +82,15 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	}
 
 	/** What Web's ready imports show for their cards and content translations, by Resource. */
-	async importTranslations(input: { resourceId: string; textHash: string }[]) {
+	async importTranslations(input: { resourceId: string; revision: number }[]) {
 		const items = z
-			.array(z.strictObject({ resourceId: z.uuid(), textHash: z.string().min(1) }))
+			.array(z.strictObject({ resourceId: z.uuid(), revision: z.number().int().positive() }))
 			.max(50)
 			.parse(input);
 		return withCoreDb(this.env, async (db) =>
 			Object.fromEntries(
 				await Promise.all(
-					items.map(async ({ resourceId, textHash }) => [resourceId, await importProgress(db, resourceId, textHash)] as const),
+					items.map(async ({ resourceId, revision }) => [resourceId, await importProgress(db, resourceId, revision)] as const),
 				),
 			),
 		);

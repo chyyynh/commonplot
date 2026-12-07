@@ -21,10 +21,10 @@ export type Derivation = Readonly<
 /** A `summary` row's text. */
 export type SummaryCard = Readonly<{ title?: string; summary: string }>;
 
-/** In a re-opened derivation's upsert: the text it has stays only while it read the same input. */
-const KEEP_TEXT_OF_SAME_INPUT_SQL = sql`title = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.title END,
-			summary = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.summary END,
-			tree = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.tree END`;
+/** In a re-opened derivation's upsert: the text it has stays only while it read the same revision. */
+const KEEP_TEXT_OF_SAME_REVISION_SQL = sql`title = CASE WHEN current.revision = EXCLUDED.revision THEN current.title END,
+			summary = CASE WHEN current.revision = EXCLUDED.revision THEN current.summary END,
+			tree = CASE WHEN current.revision = EXCLUDED.revision THEN current.tree END`;
 
 /**
  * Monitor discoveries, and the subjects their carriers point at, translate in full into the automatic languages at the
@@ -65,7 +65,6 @@ export async function syncDerivations(
 	automaticLangs: readonly ContentTranslationLang[],
 	translatableLangs: readonly ContentTranslationLang[],
 	existing: boolean,
-	rederive = false,
 ) {
 	const baseKinds = base.map(({ kind }) => kind);
 	const baseLangs = base.map(({ lang }) => lang);
@@ -95,18 +94,17 @@ export async function syncDerivations(
 			WHERE ${existing}::boolean AND existing.resource_id = ${resourceId}::uuid
 			  AND existing.kind = 'translation' AND existing.lang = ANY(${sql.param([...translatableLangs])}::text[])
 		)
-		INSERT INTO resource_derivations AS current (resource_id, kind, lang, input_hash, status, attempts, run_id, retry_at, error, updated_at)
-		SELECT resource.id, required.kind, required.lang, resource.text_hash, 'pending', 0,
+		INSERT INTO resource_derivations AS current (resource_id, kind, lang, revision, status, attempts, run_id, retry_at, error, updated_at)
+		SELECT resource.id, required.kind, required.lang, resource.revision, 'pending', 0,
 		       CASE WHEN required.kind = 'translation' THEN NULL ELSE ${runId} END,
 		       CASE WHEN required.kind = 'translation' THEN NOW() END, NULL, NOW()
 		FROM resources resource JOIN required ON true
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
+		WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
-			(input_hash, status, attempts, run_id, retry_at, error, updated_at) =
-			(EXCLUDED.input_hash, 'pending', 0, EXCLUDED.run_id, EXCLUDED.retry_at, NULL, NOW()),
-			${KEEP_TEXT_OF_SAME_INPUT_SQL}
-		WHERE ${rederive}::boolean
-		   OR current.input_hash <> EXCLUDED.input_hash
+			(revision, status, attempts, run_id, retry_at, error, updated_at) =
+			(EXCLUDED.revision, 'pending', 0, EXCLUDED.run_id, EXCLUDED.retry_at, NULL, NOW()),
+			${KEEP_TEXT_OF_SAME_REVISION_SQL}
+		WHERE current.revision <> EXCLUDED.revision
 		   OR current.status = 'failed'
 		   OR (current.status = 'pending' AND (current.kind <> 'translation' OR current.run_id IS NULL))
 		RETURNING kind, lang, run_id AS "runId"
@@ -154,11 +152,11 @@ export async function completeTranslation(
 	return rows.length > 0;
 }
 
-/** Records a card of the text `inputHash` names in one round trip; false when replaced or no longer held. */
+/** Records a card for `revision` in one round trip; false when replaced or no longer held. */
 export async function completeSummary(
 	db: NodePgDatabase,
 	resourceId: string,
-	inputHash: string,
+	revision: number,
 	runId: string,
 	lang: SummaryLang,
 	card: SummaryCard,
@@ -170,24 +168,24 @@ export async function completeSummary(
 		FROM resources resource
 		WHERE derivation.resource_id = ${resourceId}::uuid
 		  AND derivation.kind = 'summary' AND derivation.lang = ${lang} AND derivation.run_id = ${runId}
-		  AND resource.id = derivation.resource_id AND resource.text_hash = ${inputHash}
+		  AND resource.id = derivation.resource_id AND resource.revision = ${revision}
 		RETURNING derivation.kind
 	`);
 	return rows.length > 0;
 }
 
-/** Replaces what a Resource is about; false when its text was replaced or run `runId` no longer holds it. */
+/** Replaces what a Resource is about; false when its revision changed or run `runId` no longer holds it. */
 export async function completeEntities(
 	db: NodePgDatabase,
 	resourceId: string,
-	inputHash: string,
+	revision: number,
 	runId: string,
 	entities: readonly ResourceEntity[],
 ) {
 	return db.transaction(async (tx) => {
 		const { rows } = await tx.execute<{ kind: string }>(sql`
 			WITH locked AS (
-				SELECT id FROM resources WHERE id = ${resourceId}::uuid AND text_hash = ${inputHash} FOR UPDATE
+				SELECT id FROM resources WHERE id = ${resourceId}::uuid AND revision = ${revision} FOR UPDATE
 			), settled AS (
 				UPDATE resource_derivations SET
 					status = 'done', run_id = NULL, retry_at = NULL, error = NULL, updated_at = NOW()
@@ -220,25 +218,25 @@ export async function failDerivation(db: NodePgDatabase, resourceId: string, { k
 }
 
 /** A derivation and the run that holds it, or is to hold it. */
-export type DerivationRun = Derivation & Readonly<{ resourceId: string; inputHash: string; runId: string }>;
+export type DerivationRun = Derivation & Readonly<{ resourceId: string; revision: number; runId: string }>;
 
 const RUN_COLUMNS = sql`derivation.resource_id::text AS "resourceId", derivation.kind, derivation.lang,
-	derivation.input_hash AS "inputHash", derivation.run_id AS "runId"`;
+	derivation.revision, derivation.run_id AS "runId"`;
 
 /**
- * Gives a Resource's entities to a new run, to derive them again from the text it has; the entities it has stay until
+ * Gives a Resource's entities to a new run, to derive them again from the revision it has; the entities it has stay until
  * that run replaces them. One whose entities were never asked for (it came in before they were) is asked for them
- * here. Null when a run holds them already, they wait for another text, or the Resource has no text.
+ * here. Null when a run holds them already, they wait for another revision, or the Resource has no original.
  */
 export async function claimEntities(db: NodePgDatabase, resourceId: string): Promise<DerivationRun | null> {
 	const { rows } = await db.execute<DerivationRun>(sql`
-		INSERT INTO resource_derivations AS derivation (resource_id, kind, lang, input_hash, status, attempts, run_id, retry_at, error, updated_at)
-		SELECT resource.id, 'entities', '', resource.text_hash, 'pending', 1, ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), NULL, NULL, NOW()
+		INSERT INTO resource_derivations AS derivation (resource_id, kind, lang, revision, status, attempts, run_id, retry_at, error, updated_at)
+		SELECT resource.id, 'entities', '', resource.revision, 'pending', 1, ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), NULL, NULL, NOW()
 		FROM resources resource
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
+		WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
 			(status, run_id, attempts, retry_at, error, updated_at) = ('pending', EXCLUDED.run_id, 1, NULL, NULL, NOW())
-		WHERE derivation.run_id IS NULL AND derivation.input_hash = EXCLUDED.input_hash
+		WHERE derivation.run_id IS NULL AND derivation.revision = EXCLUDED.revision
 		RETURNING ${RUN_COLUMNS}
 	`);
 	return rows[0] ?? null;
@@ -280,12 +278,12 @@ export async function claimDueDerivations(db: NodePgDatabase, limit: number): Pr
 		FROM (
 			SELECT due.resource_id, due.kind, due.lang
 			FROM resource_derivations due
-			JOIN resources resource ON resource.id = due.resource_id AND resource.text_hash = due.input_hash
+			JOIN resources resource ON resource.id = due.resource_id AND resource.revision = due.revision
 			WHERE due.run_id IS NULL AND due.status <> 'done' AND due.retry_at <= NOW() AND due.attempts < ${MAX_DERIVATION_ATTEMPTS}
 			  AND (due.kind <> 'translation' OR (due.resource_id, due.lang) IN (
 			    SELECT waiting.resource_id, waiting.lang
 			    FROM resource_derivations waiting
-			    JOIN resources translated ON translated.id = waiting.resource_id AND translated.text_hash = waiting.input_hash
+			    JOIN resources translated ON translated.id = waiting.resource_id AND translated.revision = waiting.revision
 			    WHERE waiting.kind = 'translation' AND waiting.run_id IS NULL AND waiting.status <> 'done'
 			      AND waiting.retry_at <= NOW() AND waiting.attempts < ${MAX_DERIVATION_ATTEMPTS}
 			      -- A translation reads its language's card for the names to keep, so it waits while that card is being written.
@@ -325,8 +323,8 @@ export type DerivationSource = Readonly<{
 	content: string;
 }>;
 
-/** The stored original a derivation reads, while it is still the text that derivation was required for. */
-export async function loadDerivationSource(db: NodePgDatabase, resourceId: string, inputHash: string) {
+/** The stored original a derivation reads, while it is still at `revision`. */
+export async function loadDerivationSource(db: NodePgDatabase, resourceId: string, revision: number) {
 	const { rows } = await db.execute<Omit<DerivationSource, 'content'> & { tree: Root | null }>(sql`
 		SELECT resource.kind, resource.resource_platform AS "resourcePlatform", resource.original_lang AS "originalLang",
 		       COALESCE(resource.source_name, '') AS source,
@@ -334,7 +332,7 @@ export async function loadDerivationSource(db: NodePgDatabase, resourceId: strin
 		       resource.title, resource.description, body.tree
 		FROM resources resource
 		LEFT JOIN resource_content body ON body.resource_id = resource.id
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${inputHash}
+		WHERE resource.id = ${resourceId}::uuid AND resource.revision = ${revision}
 	`);
 	const row = rows[0];
 	if (!row) return null;
@@ -342,26 +340,21 @@ export async function loadDerivationSource(db: NodePgDatabase, resourceId: strin
 	return { ...source, content: tree ? stringifyMarkdown(tree).slice(0, DERIVATION_SOURCE_MAX_CHARS) : '' };
 }
 
-/** What an import shows for the cards and content translations of the text `textHash` names: running while one is open, failed once one failed. */
-export async function importProgress(db: NodePgDatabase, resourceId: string, textHash: string): Promise<'running' | 'failed' | null> {
+/** What an import shows for the cards and content translations of `revision`: running while one is open, failed once one failed. */
+export async function importProgress(db: NodePgDatabase, resourceId: string, revision: number): Promise<'running' | 'failed' | null> {
 	const { rows } = await db.execute<{ status: 'pending' | 'done' | 'failed' }>(sql`
 		SELECT status FROM resource_derivations
-		WHERE resource_id = ${resourceId}::uuid AND kind IN ('summary', 'translation') AND input_hash = ${textHash}
+		WHERE resource_id = ${resourceId}::uuid AND kind IN ('summary', 'translation') AND revision = ${revision}
 	`);
 	const states = rows.map(({ status }) => status);
 	return states.includes('pending') ? 'running' : states.includes('failed') ? 'failed' : null;
 }
 
 type TranslationCandidate = Readonly<{ kind: ResourceKind; originalLang: string }>;
-const CANDIDATE_COLUMNS = sql`resource.id::text, resource.text_hash AS "textHash", resource.kind, resource.original_lang AS "originalLang"`;
+const CANDIDATE_COLUMNS = sql`resource.id::text, resource.revision, resource.kind, resource.original_lang AS "originalLang"`;
 
-/** What a translation of the text `inputHash` names reads; null once replaced or no longer translatable. */
-export async function loadResourceTranslationInput(
-	db: NodePgDatabase,
-	resourceId: string,
-	inputHash: string,
-	lang: ContentTranslationLang,
-) {
+/** What a translation of `revision` reads; null once replaced or no longer translatable. */
+export async function loadResourceTranslationInput(db: NodePgDatabase, resourceId: string, revision: number, lang: ContentTranslationLang) {
 	const { rows } = await db.execute<TranslationCandidate & { id: string; title: string; summary: string | null; tree: Root | null }>(sql`
 		SELECT ${CANDIDATE_COLUMNS},
 		       COALESCE(NULLIF(BTRIM(card.title), ''), resource.title, '') AS title,
@@ -371,7 +364,7 @@ export async function loadResourceTranslationInput(
 		LEFT JOIN resource_content original ON original.resource_id = resource.id
 		LEFT JOIN resource_derivations card
 		  ON card.resource_id = resource.id AND card.kind = 'summary' AND card.lang = ${lang} AND card.status = 'done'
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash = ${inputHash}
+		WHERE resource.id = ${resourceId}::uuid AND resource.revision = ${revision}
 	`);
 	const row = rows[0];
 	return row && isTranslatable(row, lang) ? row : null;
@@ -382,10 +375,10 @@ export async function loadTranslationCandidate(db: NodePgDatabase, resourceId: s
 	const { rows } = await db.execute<
 		TranslationCandidate & {
 			id: string;
-			textHash: string;
+			revision: number;
 			characters: number;
 			status: string | null;
-			inputHash: string | null;
+			translationRevision: number | null;
 			hasContent: boolean;
 			automatic: boolean;
 		}
@@ -393,33 +386,38 @@ export async function loadTranslationCandidate(db: NodePgDatabase, resourceId: s
 		SELECT ${CANDIDATE_COLUMNS},
 		       COALESCE(original.characters, 0) AS characters,
 		       translation.status,
-		       translation.input_hash AS "inputHash",
+		       translation.revision AS "translationRevision",
 		       translation.tree IS NOT NULL AS "hasContent",
 		       ${(AUTOMATIC_TRANSLATION_LANGS as readonly string[]).includes(lang) ? AUTOMATIC_CONTENT_TRANSLATION_SQL : sql`false`} AS automatic
 		FROM resources resource
 		LEFT JOIN resource_content original ON original.resource_id = resource.id
 		LEFT JOIN resource_derivations translation
 		  ON translation.resource_id = resource.id AND translation.kind = 'translation' AND translation.lang = ${lang}
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
+		WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
 	`);
 	const row = rows[0];
-	return row && isTranslatable(row, lang) ? { ...row, state: contentTranslationState(row, row, lang) } : null;
+	return row && isTranslatable(row, lang)
+		? {
+				...row,
+				state: contentTranslationState(row, { status: row.status, revision: row.translationRevision, hasContent: row.hasContent }, lang),
+			}
+		: null;
 }
 
 /**
- * Claims content translations for `resourceId`: either one explicit reader-requested `lang` at `textHash`, or every
+ * Claims content translations for `resourceId`: either one explicit reader-requested `lang` at `revision`, or every
  * pending + automatic translation due after an acquisition write.
  */
 export async function claimTranslations(
 	db: NodePgDatabase,
 	resourceId: string,
-	target: Readonly<{ lang: ContentTranslationLang; textHash: string }> | Readonly<{ automaticLangs: readonly ContentTranslationLang[] }>,
+	target: Readonly<{ lang: ContentTranslationLang; revision: number }> | Readonly<{ automaticLangs: readonly ContentTranslationLang[] }>,
 ) {
 	const explicit = 'lang' in target;
 	const explicitLang = explicit ? target.lang : null;
-	const textHash = explicit ? target.textHash : null;
+	const revision = explicit ? target.revision : null;
 	const automaticLangs = explicit ? [] : [...target.automaticLangs];
-	const { rows } = await db.execute<{ lang: ContentTranslationLang; inputHash: string; runId: string }>(sql`
+	const { rows } = await db.execute<{ lang: ContentTranslationLang; revision: number; runId: string }>(sql`
 		WITH due AS (
 			SELECT ${explicitLang}::text AS lang WHERE ${explicit}::boolean
 			UNION
@@ -431,23 +429,23 @@ export async function claimTranslations(
 			FROM resources resource
 			LEFT JOIN resource_content original ON original.resource_id = resource.id
 			CROSS JOIN unnest(${sql.param(automaticLangs)}::text[]) AS lang
-			WHERE ${!explicit}::boolean AND resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
+			WHERE ${!explicit}::boolean AND resource.id = ${resourceId}::uuid AND resource.revision > 0
 			  AND ${AUTOMATIC_CONTENT_TRANSLATION_SQL}
 		)
 		INSERT INTO resource_derivations AS current
-			(resource_id, kind, lang, input_hash, status, attempts, run_id, retry_at, error, updated_at)
-		SELECT resource.id, 'translation', due.lang, resource.text_hash, 'pending', 1,
+			(resource_id, kind, lang, revision, status, attempts, run_id, retry_at, error, updated_at)
+		SELECT resource.id, 'translation', due.lang, resource.revision, 'pending', 1,
 		       ${DERIVATION_RUN_PREFIX} || gen_random_uuid(), NULL, NULL, NOW()
 		FROM resources resource JOIN due ON true
 		WHERE resource.id = ${resourceId}::uuid
-		  AND (${textHash}::text IS NULL AND resource.text_hash IS NOT NULL OR resource.text_hash = ${textHash})
+		  AND (${revision}::integer IS NULL AND resource.revision > 0 OR resource.revision = ${revision}::integer)
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
-			(input_hash, status, run_id, retry_at, error, updated_at) =
-			(EXCLUDED.input_hash, 'pending', EXCLUDED.run_id, NULL, NULL, NOW()),
-			attempts = CASE WHEN current.input_hash = EXCLUDED.input_hash THEN current.attempts + 1 ELSE 1 END,
-			${KEEP_TEXT_OF_SAME_INPUT_SQL}
-		WHERE current.input_hash <> EXCLUDED.input_hash OR (current.run_id IS NULL AND current.status <> 'done')
-		RETURNING lang, input_hash AS "inputHash", run_id AS "runId"
+			(revision, status, run_id, retry_at, error, updated_at) =
+			(EXCLUDED.revision, 'pending', EXCLUDED.run_id, NULL, NULL, NOW()),
+			attempts = CASE WHEN current.revision = EXCLUDED.revision THEN current.attempts + 1 ELSE 1 END,
+			${KEEP_TEXT_OF_SAME_REVISION_SQL}
+		WHERE current.revision <> EXCLUDED.revision OR (current.run_id IS NULL AND current.status <> 'done')
+		RETURNING lang, revision, run_id AS "runId"
 	`);
 	return rows;
 }

@@ -12,7 +12,7 @@ import { lockKeys, READABLE_ORIGINAL_SQL } from './db';
  */
 type Requester =
 	| Readonly<{ requester: 'monitor'; monitorId: string }>
-	| Readonly<{ requester: 'subject'; parentResourceId: string; parentTextHash: string }>
+	| Readonly<{ requester: 'subject'; parentResourceId: string; parentRevision: number }>
 	| Readonly<{ requester: 'user'; id: string; userId: string }>
 	| Readonly<{ requester: 'resync' }>;
 
@@ -73,7 +73,7 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 		hints: hints === null ? null : JSON.stringify(hints),
 		monitorId: request.requester === 'monitor' ? request.monitorId : null,
 		parentResourceId: request.requester === 'subject' ? request.parentResourceId : null,
-		parentTextHash: request.requester === 'subject' ? request.parentTextHash : null,
+		parentRevision: request.requester === 'subject' ? request.parentRevision : null,
 		resourceId: target.kind === 'reacquire' ? target.resourceId : null,
 		userId: request.requester === 'user' ? request.userId : null,
 	};
@@ -82,11 +82,11 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 	// A revived request waits again: its old workflow is settled, and claimLead gives it a fresh one.
 	const { rows } = await tx.execute<RequestRow>(sql`
 		INSERT INTO resource_requests
-			(id, target_key, url, stored_object_id, hints, requester, monitor_id, parent_resource_id, parent_text_hash, resource_id,
+			(id, target_key, url, stored_object_id, hints, requester, monitor_id, parent_resource_id, parent_revision, resource_id,
 			 user_id)
 		VALUES (
 			COALESCE(${columns.id}::uuid, gen_random_uuid()), ${request.key}, ${columns.url}, ${objectId}::uuid, ${columns.hints}::jsonb,
-			${request.requester}, ${columns.monitorId}::uuid, ${columns.parentResourceId}::uuid, ${columns.parentTextHash},
+			${request.requester}, ${columns.monitorId}::uuid, ${columns.parentResourceId}::uuid, ${columns.parentRevision}::integer,
 			${columns.resourceId}::uuid, ${columns.userId}
 		)
 		${
@@ -96,8 +96,8 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 					WHERE resource_requests.status = 'failed'`
 				: request.requester === 'subject'
 					? sql`ON CONFLICT (parent_resource_id, target_key) WHERE requester = 'subject' DO UPDATE SET
-						(status, workflow_id, parent_text_hash, url, hints, resource_id, error, retry_after, updated_at) =
-						('pending', NULL, EXCLUDED.parent_text_hash, EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW())
+						(status, workflow_id, parent_revision, url, hints, resource_id, error, retry_after, updated_at) =
+						('pending', NULL, EXCLUDED.parent_revision, EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW())
 						WHERE resource_requests.status <> 'pending'`
 					: sql`ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id`
 		}
@@ -255,7 +255,7 @@ export async function fulfillRequests(tx: NodePgDatabase, requestId: string, res
 	if (!key) return { carriers: [], imports: [] };
 	const { rows } = await tx.execute<{ carriers: string[]; imports: string[] }>(sql`
 		WITH waiting AS MATERIALIZED (
-			SELECT id, requester, parent_resource_id, parent_text_hash
+			SELECT id, requester, parent_resource_id, parent_revision
 			FROM resource_requests
 			WHERE target_key = ${key} AND status = 'pending'
 			ORDER BY created_at
@@ -271,7 +271,7 @@ export async function fulfillRequests(tx: NodePgDatabase, requestId: string, res
 			FROM waiting
 			WHERE waiting.requester = 'subject'
 			  AND resource.id = waiting.parent_resource_id
-			  AND resource.text_hash = waiting.parent_text_hash
+			  AND resource.revision = waiting.parent_revision
 			  AND ${READABLE_ORIGINAL_SQL}
 			  AND resource.id <> ${resourceId}::uuid
 			RETURNING resource.id

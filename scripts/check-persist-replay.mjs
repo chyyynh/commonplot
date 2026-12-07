@@ -58,10 +58,10 @@ const hosted = (text) => ({
 	previewImageHeight: null,
 	qualityScore: null,
 });
-const view = ({ id, outcome, derivations, imports, carriers, textHash }) => ({
+const view = ({ id, outcome, derivations, imports, carriers, revision }) => ({
 	id,
 	outcome,
-	textHash,
+	revision,
 	derivations: derivations.map((d) => `${d.kind}:${d.lang}`).sort(),
 	imports,
 	carriers,
@@ -106,10 +106,38 @@ const resynced = await persistResolvedResource(db, hosted('a second, different t
 const resyncedAgain = await persistResolvedResource(db, hosted('a second, different text'), target, leadC.id, leadC.workflowId, blob);
 check(
 	'resync: writes new text',
-	resynced.outcome === 'written' && resynced.textHash !== first.textHash && resynced.derivations.length > 0,
+	resynced.outcome === 'written' && resynced.revision === first.revision + 1 && resynced.derivations.length > 0,
 	view(resynced),
 );
 check('resync: replay answers the same', same(resynced, resyncedAgain), { resynced: view(resynced), resyncedAgain: view(resyncedAgain) });
+
+// 3b. A minor non-forced resync updates the body without bumping revision or re-opening settled derivations.
+await db.execute(sql`UPDATE resource_derivations SET status = 'done', run_id = NULL WHERE resource_id = ${first.id}::uuid`);
+const [leadMinor] = await recordRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: first.id } }]);
+const minorFence = await claimAcquisitionFence(db, first.id);
+const minorTarget = { kind: 'existing', resourceId: first.id, fence: minorFence };
+const minor = await persistResolvedResource(
+	db,
+	hosted('a second, slightly tweaked'),
+	minorTarget,
+	leadMinor.id,
+	leadMinor.workflowId,
+	blob,
+);
+const minorAgain = await persistResolvedResource(
+	db,
+	hosted('a second, slightly tweaked'),
+	minorTarget,
+	leadMinor.id,
+	leadMinor.workflowId,
+	blob,
+);
+check(
+	'minor resync: keeps revision and settled derivations',
+	minor.outcome === 'written' && minor.revision === resynced.revision && minor.derivations.length === 0,
+	view(minor),
+);
+check('minor resync: replay answers the same', same(minor, minorAgain), { minor: view(minor), minorAgain: view(minorAgain) });
 
 // 4. An older attempt that commits after a newer one is superseded, on replay too.
 const [leadD] = await recordRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: first.id } }]);

@@ -45,7 +45,7 @@ type StoredResource = Readonly<{
 	originalChars: number;
 	committedSeq: number;
 	subjectResourceId: string | null;
-	textHash: string | null;
+	revision: number;
 	kind: ResourceKind;
 	fileType: string | null;
 	resourcePlatform: ResourcePlatform | null;
@@ -113,7 +113,7 @@ async function lockResourceIfAny(db: NodePgDatabase, resourceId: string): Promis
 		       COALESCE((SELECT body.characters FROM resource_content body WHERE body.resource_id = resource.id), 0)
 		         AS "originalChars",
 		       resource.committed_seq AS "committedSeq",
-		       resource.text_hash AS "textHash"
+		       resource.revision
 		FROM resources resource
 		WHERE resource.id = ${resourceId}::uuid
 		FOR UPDATE OF resource
@@ -212,6 +212,7 @@ async function writeCanonicalResource(
 	resource: HostedResource,
 	content: string,
 	existing: boolean,
+	bumpRevision: boolean,
 	subjectResourceId: string | null,
 	fence: number | null,
 	requestId: string,
@@ -220,7 +221,7 @@ async function writeCanonicalResource(
 ): Promise<{ stored: StoredResource; derivations: Derivation[] }> {
 	const columns = sql`
 		kind, resource_platform, source_name, title, description, url, file_type, pdf_hash, original_lang, published_date,
-		og_image_url, og_image_width, og_image_height, kind_metadata, subject_resource_id, text_hash, quality_score,
+		og_image_url, og_image_width, og_image_height, kind_metadata, subject_resource_id, revision, quality_score,
 		scraped_date, updated_at
 	`;
 	const preview = await articlePreview(db, resourceId, resource);
@@ -237,7 +238,7 @@ async function writeCanonicalResource(
 				: sql`${preview.url}, ${preview.width}, ${preview.height}`
 		},
 		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${subjectResourceId}::uuid,
-		(SELECT MD5(jsonb_build_array(lang, title, content)::text) FROM incoming),
+		${existing ? sql`CASE WHEN ${bumpRevision}::boolean THEN revision + 1 ELSE revision END` : sql`1`},
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
 	`;
 	// A block the stored body already holds keeps its ID; the row is locked, so no other write numbers it meanwhile.
@@ -285,7 +286,7 @@ async function writeCanonicalResource(
 	// One data-modifying CTE writes the Resource, its content, keys, plain creators, references and links in a single round trip.
 	const { rows } = await db.execute<StoredResource & { heldKeys: { scheme: string; value: string; holder: string }[] }>(sql`
 		WITH incoming AS (
-			SELECT ${resource.originalLang}::text AS lang, ${resource.title}::text AS title, ${content}::text AS content
+			SELECT ${content}::text AS content
 		), written_resource AS (
 			${
 				!existing
@@ -294,7 +295,7 @@ async function writeCanonicalResource(
 					: sql`UPDATE resources SET (${columns}) = (${values}), committed_seq = COALESCE(${fence}::integer, committed_seq)
 					      WHERE id = ${resourceId}::uuid`
 			}
-			RETURNING id, kind, url, original_lang, file_type, resource_platform, subject_resource_id, committed_seq, text_hash
+			RETURNING id, kind, url, original_lang, file_type, resource_platform, subject_resource_id, committed_seq, revision
 		), written_content AS (
 			INSERT INTO resource_content (resource_id, tree, characters, next_block_id, transcript, chapters)
 			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content), ${body.next}::integer,
@@ -347,7 +348,7 @@ async function writeCanonicalResource(
 		SELECT r.id::text, r.kind, r.url, r.original_lang AS "originalLang", r.file_type AS "fileType",
 		       r.resource_platform AS "resourcePlatform", r.subject_resource_id::text AS "subjectResourceId",
 		       true AS "hasOriginal", char_length(${content}::text)::integer AS "originalChars",
-		       r.committed_seq AS "committedSeq", r.text_hash AS "textHash",
+		       r.committed_seq AS "committedSeq", r.revision,
 		       COALESCE((
 		         SELECT jsonb_agg(jsonb_build_object('scheme', stored.scheme, 'value', stored.value, 'holder', stored.resource_id::text))
 		         FROM resource_keys stored
@@ -373,27 +374,25 @@ function originalDerivations(kind: ResourceKind): Derivation[] {
 	];
 }
 
-/** A stored article's title and body, with the text they are, for cleaning it where it is. */
+/** A stored article's title and body, with the revision they are, for cleaning it where it is. */
 export async function loadStoredBody(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ kind: ResourceKind; title: string | null; textHash: string; tree: Root }>(sql`
-		SELECT resource.kind, resource.title, resource.text_hash AS "textHash", body.tree
+	const { rows } = await db.execute<{ kind: ResourceKind; title: string | null; revision: number; tree: Root }>(sql`
+		SELECT resource.kind, resource.title, resource.revision, body.tree
 		FROM resources resource JOIN resource_content body ON body.resource_id = resource.id
-		WHERE resource.id = ${resourceId}::uuid AND resource.text_hash IS NOT NULL
+		WHERE resource.id = ${resourceId}::uuid AND resource.revision > 0
 	`);
 	return rows[0] ?? null;
 }
 
 /**
  * Replaces a stored original's body with `tree`, which is that body without its blocks at `removed`, while it is
- * still the text `textHash` names. The links that left with those blocks go. What was derived from the old text
- * stays and now names the new one: a card and entities read the article, which is all still there, and a
- * translation, which matches its original block for block, loses the same blocks. False when the original changed
- * meanwhile.
+ * still at `revision`. The links that left with those blocks go. Its revision stays unchanged so cards and entities
+ * remain valid, and each translation at that revision loses the same blocks. False when the original changed meanwhile.
  */
 export async function replaceStoredBody(
 	db: NodePgDatabase,
 	resourceId: string,
-	textHash: string,
+	revision: number,
 	tree: Root,
 	removed: readonly number[],
 ): Promise<boolean> {
@@ -402,30 +401,28 @@ export async function replaceStoredBody(
 	const blocksBefore = tree.children.length + removed.length;
 	const { rows } = await db.execute<{ id: string }>(sql`
 		WITH updated_resource AS (
-			UPDATE resources SET text_hash = MD5(jsonb_build_array(original_lang, title, ${content}::text)::text), updated_at = NOW()
-			WHERE id = ${resourceId}::uuid AND text_hash = ${textHash}
-			RETURNING id, text_hash
+			UPDATE resources SET updated_at = NOW()
+			WHERE id = ${resourceId}::uuid AND revision = ${revision}
+			RETURNING id
 		), updated_content AS (
 			UPDATE resource_content SET (tree, characters) = (${JSON.stringify(tree)}::jsonb, char_length(${content}::text))
 			WHERE resource_id = (SELECT id FROM updated_resource)
 		), pruned_links AS (
 			DELETE FROM resource_links
 			WHERE source_resource_id = (SELECT id FROM updated_resource) AND normalized_url <> ALL(${sql.param(remaining)}::text[])
-		), updated_derivations AS (
+		), updated_translations AS (
 			UPDATE resource_derivations derivation SET
-				input_hash = updated_resource.text_hash,
-				tree = CASE
-					WHEN derivation.kind = 'translation' AND jsonb_array_length(derivation.tree->'children') = ${blocksBefore}::integer
-					THEN jsonb_set(derivation.tree, '{children}', COALESCE((
-						SELECT jsonb_agg(kept.block ORDER BY kept.position)
-						FROM jsonb_array_elements(derivation.tree->'children') WITH ORDINALITY AS kept(block, position)
-						WHERE kept.position - 1 <> ALL(${sql.param([...removed])}::integer[])
-					), '[]'::jsonb))
-					ELSE derivation.tree
-				END,
+				tree = jsonb_set(derivation.tree, '{children}', COALESCE((
+					SELECT jsonb_agg(kept.block ORDER BY kept.position)
+					FROM jsonb_array_elements(derivation.tree->'children') WITH ORDINALITY AS kept(block, position)
+					WHERE kept.position - 1 <> ALL(${sql.param([...removed])}::integer[])
+				), '[]'::jsonb)),
 				updated_at = NOW()
 			FROM updated_resource
-			WHERE derivation.resource_id = updated_resource.id AND derivation.input_hash = ${textHash}
+			WHERE derivation.resource_id = updated_resource.id
+			  AND derivation.revision = ${revision}
+			  AND derivation.kind = 'translation'
+			  AND jsonb_array_length(derivation.tree->'children') = ${blocksBefore}::integer
 		)
 		SELECT id::text FROM updated_resource
 	`);
@@ -489,7 +486,6 @@ export async function persistResolvedResource(
 					AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
 					CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
 					claim.root !== null,
-					target.kind === 'existing' && !!target.rederive,
 				)
 			: { derivations: [], pendingTranslations: [] as ContentTranslationLang[] };
 		return {
@@ -632,12 +628,22 @@ async function writeOriginal(
 	if (outcome === 'written') {
 		const subject = soleOwner(subjectCandidates);
 		const subjectResourceId = subject && subject.id !== resourceId && (await lockResource(tx, subject.id)).hasOriginal ? subject.id : null;
+		// Only bump revision when derivations should regenerate: first write, language change, explicit force/rederive,
+		// upload re-read, or a body that grew to at least 2× the stored length (e.g., stub/abstract replaced by full text).
+		const bumpRevision =
+			!root ||
+			root.revision === 0 ||
+			target.kind === 'upload' ||
+			resource.originalLang !== root.originalLang ||
+			(target.kind === 'existing' && (!!target.force || !!target.rederive)) ||
+			(content.length > 0 && content.length >= root.originalChars * 2);
 		return writeCanonicalResource(
 			tx,
 			resourceId,
 			resource,
 			content,
 			root !== null,
+			bumpRevision,
 			subjectResourceId,
 			target.kind === 'existing' ? target.fence : null,
 			requestId,
@@ -666,8 +672,8 @@ async function writeOriginal(
 }
 
 function committed(stored: StoredResource, outcome: PersistOutcome) {
-	if (!stored.textHash) throw new Error(`Resource ${stored.id} has no recorded original revision`);
-	return { ...stored, textHash: stored.textHash, outcome };
+	if (!stored.revision) throw new Error(`Resource ${stored.id} has no recorded original revision`);
+	return { ...stored, outcome };
 }
 
 /** Issue the next fencing token for reacquiring an existing Resource; call it inside the attempt's first durable step. */

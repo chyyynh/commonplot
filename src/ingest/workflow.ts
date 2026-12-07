@@ -41,7 +41,7 @@ const PAPER_PAGE_STEP = { retries: { limit: 1, delay: '30 seconds', backoff: 'co
 
 /** The published Resource, or a run a newer attempt replaced. */
 type ResourceProcessingOutput =
-	| { outcome: 'ready'; resourceId: string; textHash: string }
+	| { outcome: 'ready'; resourceId: string; revision: number }
 	| { outcome: 'superseded' }
 	| { outcome: 'rejected'; quality: number };
 
@@ -230,7 +230,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		run.writtenAt = persistence.writtenAt;
 		await this.followUp(step, instanceId, hosted, persistence);
 		console.info({ tag: 'WORKFLOW', msg: 'Completed', resource_id: persistence.id, target_kind: target.kind });
-		return { outcome: 'ready', resourceId: persistence.id, textHash: persistence.textHash };
+		return { outcome: 'ready', resourceId: persistence.id, revision: persistence.revision };
 	}
 
 	/**
@@ -327,7 +327,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	 * so a lost follow-up is logged rather than failing the import that already landed.
 	 */
 	private async followUp(step: WorkflowStep, instanceId: string, hosted: PublishedSource, persistence: Persistence) {
-		const { id: resourceId, subjectResourceId, textHash, carriers, imports } = persistence;
+		const { id: resourceId, subjectResourceId, revision, carriers, imports } = persistence;
 		const written = persistence.outcome === 'written';
 		const derivations = persistence.derivations.map((derivation) => ({
 			derivation,
@@ -335,7 +335,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				this.env,
 				step,
 				resourceId,
-				textHash,
+				revision,
 				{
 					...hosted,
 					content: stringifyMarkdown(hosted.tree),
@@ -393,7 +393,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 								{
 									requester: 'subject',
 									parentResourceId: resourceId,
-									parentTextHash: textHash,
+									parentRevision: revision,
 									target: {
 										kind: 'draft',
 										url: subjectUrl!,
