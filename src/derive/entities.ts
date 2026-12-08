@@ -23,10 +23,10 @@ import {
 
 const FASTINO_URL = 'https://api.fastino.ai/v1/chat/completions';
 const NER_MODEL = 'fastino/gliner2.5-multi-v1';
-const ENTITY_TEXT_MAX_LENGTH = 20_000;
-/** GLiNER reads 4,096 tokens at most; sentences are packed up to this many characters. */
-const NER_CHUNK_LENGTH = 1_500;
-const NER_CONCURRENCY = 4;
+/** Main subjects appear in the title and opening prose; reading further only adds passing mentions. */
+const ENTITY_TEXT_MAX_LENGTH = 6_000;
+/** GLiNER 2.5 reads 4,096 tokens at most; sentences are packed up to this many characters (at most 2 chunks). */
+const NER_CHUNK_LENGTH = 3_000;
 const LEAD_LENGTH = 400;
 const MAX_CANDIDATES = 10;
 /** Leading and most repeated spans looked up against stored entities before picking the subjects to ask Jev about. */
@@ -180,7 +180,10 @@ function collectSpans(chunks: readonly FoundNames[]) {
 				};
 				span.count++;
 				span.handle ||= name.trim().startsWith('@');
-				span.confidence = Math.max(span.confidence, confidence);
+				if (confidence > span.confidence) {
+					span.confidence = confidence;
+					span.type = type;
+				}
 				spans.set(key, span);
 			}
 	const people = [...spans.values()].filter(({ type, text }) => type === 'person' && text.includes(' '));
@@ -342,8 +345,7 @@ export async function extractResourceEntities(
 	const startedAt = performance.now();
 	const text = `${resource.title ?? ''}\n${resource.content}`.trim().slice(0, ENTITY_TEXT_MAX_LENGTH);
 	if (!text) return [];
-	const limit = pLimit(NER_CONCURRENCY);
-	const chunks = await Promise.all(textChunks(text).map((chunk) => limit(() => findNames(chunk, env))));
+	const chunks = await Promise.all(textChunks(text).map((chunk) => findNames(chunk, env)));
 	const spans = collectSpans(chunks.map(({ found }) => found));
 	const shortlisted = await attachCandidates(spans, text, env);
 	const link = await settleSpans(shortlisted, text, env, processingId);

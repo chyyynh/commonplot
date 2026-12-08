@@ -239,7 +239,7 @@ export async function claimDueDerivations(db: NodePgDatabase, limit: number): Pr
 }
 
 /** Maximum characters entity extraction reads, so a long original never bloats the step's checkpoint. */
-const DERIVATION_SOURCE_MAX_CHARS = 20_000;
+const DERIVATION_SOURCE_MAX_CHARS = 6_000;
 
 /** What entity extraction reads from a stored original. */
 export type DerivationSource = Readonly<{
