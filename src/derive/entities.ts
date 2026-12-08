@@ -252,8 +252,15 @@ const NER_MODEL = 'fastino/gliner2.5-multi-v1';
 const NER_THRESHOLD = 0.5;
 /** Main subjects appear in the title and opening prose; reading further only adds passing mentions. */
 export const ENTITY_TEXT_MAX_LENGTH = 6_000;
-/** GLiNER 2.5 reads 4,096 tokens at most; sentences are packed up to this many characters (at most 2 chunks). */
-const NER_CHUNK_LENGTH = 3_000;
+/**
+ * GLiNER 2.5 reads 4,096 tokens at most. A Latin character is about a quarter of a token and a CJK one a token or more,
+ * so sentences are packed up to this weight, a character outside Latin weighing `WIDE_CHAR_WEIGHT`: 3,000 Latin
+ * characters or 1,500 CJK ones.
+ */
+const NER_CHUNK_WEIGHT = 3_000;
+const WIDE_CHAR_WEIGHT = 2;
+const WIDE_CHARS = /[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/gu;
+const chunkWeight = (text: string) => text.length + (WIDE_CHAR_WEIGHT - 1) * (text.match(WIDE_CHARS)?.length ?? 0);
 const LEAD_LENGTH = 400;
 const MAX_CANDIDATES = 10;
 /** Leading and most repeated spans looked up against stored entities before picking the subjects to ask Jev about. */
@@ -348,10 +355,11 @@ function textChunks(text: string) {
 	let current = '';
 	let currentOffset = 0;
 	for (const { segment, index } of sentences.segment(text)) {
-		// Code or unpunctuated text forms one long sentence; cut it at the chunk length.
-		for (let start = 0; start < segment.length; start += NER_CHUNK_LENGTH) {
-			const piece = segment.slice(start, start + NER_CHUNK_LENGTH);
-			if (current && current.length + piece.length > NER_CHUNK_LENGTH) {
+		// Code or unpunctuated text forms one long sentence; cut it where a piece stays within the weight.
+		const step = chunkWeight(segment) > segment.length ? NER_CHUNK_WEIGHT / WIDE_CHAR_WEIGHT : NER_CHUNK_WEIGHT;
+		for (let start = 0; start < segment.length; start += step) {
+			const piece = segment.slice(start, start + step);
+			if (current && chunkWeight(current) + chunkWeight(piece) > NER_CHUNK_WEIGHT) {
 				chunks.push({ text: current, offset: currentOffset });
 				current = '';
 			}
@@ -393,6 +401,7 @@ async function findNames(chunk: { text: string; offset: number }, env: CoreEnv) 
 	const body = NerResponseSchema.parse(await response.json());
 	return {
 		found: NerEntitiesSchema.parse(JSON.parse(body.choices[0].message.content)).entities,
+		text: chunk.text,
 		offset: chunk.offset,
 		tokens: body.usage.total_tokens,
 	};
@@ -402,7 +411,7 @@ const REGEX_META = /[.*+?^${}()|[\]\\]/g;
 const LATIN_START = /^[\p{Script=Latin}\p{N}]/u;
 const LATIN_END = /[\p{Script=Latin}\p{N}]$/u;
 
-/** Fallback lead check when GLiNER omits `start`: word-bounded for Latin/alphanumeric names so "Go" never matches "going". */
+/** Lead check when GLiNER's `start` does not point at the name: word-bounded for Latin/alphanumeric names so "Go" never matches "going". */
 function appearsInLead(lead: string, key: string) {
 	const before = LATIN_START.test(key) ? '(?<![\\p{Script=Latin}\\p{N}])' : '';
 	const after = LATIN_END.test(key) ? '(?![\\p{Script=Latin}\\p{N}])' : '';
@@ -411,9 +420,9 @@ function appearsInLead(lead: string, key: string) {
 }
 
 /** Each distinct name across the chunks, with a surname alone folded into the one full name it shortens. */
-function collectSpans(chunks: readonly { found: FoundNames; offset: number }[], lead: string) {
+function collectSpans(chunks: readonly { found: FoundNames; text: string; offset: number }[], lead: string) {
 	const spans = new Map<string, Span>();
-	for (const { found, offset } of chunks)
+	for (const { found, text, offset } of chunks)
 		for (const { name: type } of NAMED_TYPES)
 			for (const { text: name, confidence, start } of found[type] ?? []) {
 				const key = spanKey(name);
@@ -430,7 +439,9 @@ function collectSpans(chunks: readonly { found: FoundNames; offset: number }[], 
 				};
 				span.count++;
 				span.handle ||= name.trim().startsWith('@');
-				span.lead ||= start !== undefined ? offset + start < LEAD_LENGTH : appearsInLead(lead, key);
+				// `start` is trusted only where the chunk has the name there: its unit (UTF-16, code points) is Fastino's to say.
+				const at = start !== undefined && text.startsWith(name, start) ? offset + start : undefined;
+				span.lead ||= at !== undefined ? at < LEAD_LENGTH : appearsInLead(lead, key);
 				if (confidence > span.confidence) {
 					span.confidence = confidence;
 					span.type = type;
