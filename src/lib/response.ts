@@ -8,6 +8,8 @@ const DEFAULT_MAX_JSON_BYTES = 8 * 1024 * 1024;
 
 /** An identifying User-Agent: product token, site and contact inbox. */
 export const crawlerUserAgent = (product = 'commonplot') => `${product}/1.0 (+${CRAWLER_SITE}; mailto:${CRAWLER_CONTACT})`;
+/** Browser-like User-Agent for web pages and feeds that block default crawler tokens. */
+export const BROWSER_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36';
 
 export function limitByteStream(input: ReadableStream<Uint8Array>, maxBytes: number, error: () => Error): ReadableStream<Uint8Array> {
 	let byteLength = 0;

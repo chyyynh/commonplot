@@ -11,7 +11,7 @@ import {
 } from '../contracts/processing-target';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { coreExports, createInstances } from '../exports.ts';
-import { lockKeys } from '../store/db';
+import { lockKeys, REQUEST_LOCK } from '../store/db';
 import { findResourcesByUrls } from '../store/resources';
 
 /**
@@ -160,7 +160,7 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
 	return db.transaction(async (tx) => {
 		await lockKeys(
 			tx,
-			'commonplot:request:',
+			REQUEST_LOCK,
 			keyed.map(({ key }) => key),
 		);
 		const leads: RequestLead[] = [];
@@ -187,7 +187,7 @@ async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): P
 	if (!due.length) return [];
 	return db.transaction(async (tx) => {
 		const keys = [...new Set(due.map(({ targetKey }) => targetKey))];
-		await lockKeys(tx, 'commonplot:request:', keys);
+		await lockKeys(tx, REQUEST_LOCK, keys);
 		// Under the keys' locks: revive due failed rows and elect one lead per key that has no active lead.
 		const { rows } = await tx.execute<RequestRow>(sql`
 			WITH candidates AS (
@@ -217,7 +217,7 @@ async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): P
 /** Takes the lead's key lock so settling never races a joiner; returns the locked key. */
 async function lockLeadKey(tx: NodePgDatabase, requestId: string): Promise<string | null> {
 	const { rows } = await tx.execute<{ key: string }>(sql`
-		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended('commonplot:request:' || target_key, 0))
+		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended(${REQUEST_LOCK}::text || target_key, 0))
 		FROM resource_requests WHERE id = ${requestId}::uuid
 	`);
 	return rows[0]?.key ?? null;
@@ -287,7 +287,7 @@ async function failStaleLeads(db: NodePgDatabase, limit: number): Promise<number
 	if (!stale.length) return 0;
 	return db.transaction(async (tx) => {
 		const keys = [...new Set(stale.map(({ targetKey }) => targetKey))];
-		await lockKeys(tx, 'commonplot:request:', keys);
+		await lockKeys(tx, REQUEST_LOCK, keys);
 		const { rows } = await tx.execute<{ id: string }>(sql`
 			WITH timed_out AS (
 				SELECT target_key FROM resource_requests
@@ -322,7 +322,7 @@ async function promoteOrphanRequests(db: NodePgDatabase, limit: number): Promise
 	return db.transaction(async (tx) => {
 		await lockKeys(
 			tx,
-			'commonplot:request:',
+			REQUEST_LOCK,
 			orphans.map(({ targetKey }) => targetKey),
 		);
 		const { rows } = await tx.execute<RequestRow>(sql`

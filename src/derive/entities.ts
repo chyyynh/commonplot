@@ -251,7 +251,7 @@ const NER_MODEL = 'fastino/gliner2.5-multi-v1';
 /** Keep 0.5 so stored entities with modest NER confidence (e.g. abbreviations or CJK) still link; new entities require `NAMED_CONFIDENCE`. */
 const NER_THRESHOLD = 0.5;
 /** Main subjects appear in the title and opening prose; reading further only adds passing mentions. */
-const ENTITY_TEXT_MAX_LENGTH = 6_000;
+export const ENTITY_TEXT_MAX_LENGTH = 6_000;
 /** GLiNER 2.5 reads 4,096 tokens at most; sentences are packed up to this many characters (at most 2 chunks). */
 const NER_CHUNK_LENGTH = 3_000;
 const LEAD_LENGTH = 400;

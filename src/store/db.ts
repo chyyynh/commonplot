@@ -25,6 +25,9 @@ export async function withCoreDb<T>(env: CoreEnv, work: (db: NodePgDatabase) => 
 	}
 }
 
+/** Advisory lock namespace shared by every request admission and settlement on a target key. */
+export const REQUEST_LOCK = 'commonplot:request:';
+
 /** Takes the transaction's advisory locks on `prefix`-namespaced keys, deduplicated and sorted so every caller locks in one order. */
 export async function lockKeys(tx: NodePgDatabase, prefix: string, keys: readonly string[]) {
 	if (!keys.length) return;

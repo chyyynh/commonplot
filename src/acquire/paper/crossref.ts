@@ -7,7 +7,6 @@ const CROSSREF_USER_AGENT = crawlerUserAgent();
 const CROSSREF_TIMEOUT_MS = 12_000;
 const MAX_CITATION_QUERY_CHARS = 600;
 const MAX_CROSSREF_SEARCH_BYTES = 256 * 1024;
-const MAX_CROSSREF_WORK_BYTES = 8 * 1024 * 1024;
 const CROSSREF_ROWS = 3;
 
 // Some agencies (Airiti) give date parts as strings.
@@ -96,7 +95,7 @@ async function fetchCrossref<Schema extends z.ZodType>(
 		timeoutMs: CROSSREF_TIMEOUT_MS,
 		permanent: [400, 401, 403, 404, 410, 422],
 		missing: doi ? [404] : [],
-		maxBytes: doi ? MAX_CROSSREF_WORK_BYTES : MAX_CROSSREF_SEARCH_BYTES,
+		maxBytes: doi ? undefined : MAX_CROSSREF_SEARCH_BYTES,
 		headers: { Accept: 'application/json', 'User-Agent': CROSSREF_USER_AGENT },
 	});
 }
@@ -190,7 +189,6 @@ export async function lookupDoiWork(doi: string): Promise<WorkCandidate | null> 
 		timeoutMs: CROSSREF_TIMEOUT_MS,
 		permanent: [400, 401, 403, 404, 406, 410],
 		missing: [404],
-		maxBytes: MAX_CROSSREF_WORK_BYTES,
 		headers: { Accept: 'application/vnd.citationstyles.csl+json', 'User-Agent': CROSSREF_USER_AGENT },
 	});
 	return work && workCandidate(work);

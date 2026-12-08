@@ -25,7 +25,7 @@ import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resour
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
 import { normalizeEntityName } from '../derive/entities';
 import { pendingDerivations, syncDerivations } from '../derive/workflow';
-import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
+import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL, REQUEST_LOCK } from './db';
 
 /**
  * In the transaction that wrote or kept the Resource: locks the lead's key so no joiner races this settle, settles
@@ -33,7 +33,7 @@ import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from
  */
 async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, qualityScore: number | null = null) {
 	const { rows: locked } = await tx.execute<{ key: string }>(sql`
-		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended('commonplot:request:' || target_key, 0))
+		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended(${REQUEST_LOCK}::text || target_key, 0))
 		FROM resource_requests WHERE id = ${requestId}::uuid
 	`);
 	const key = locked[0]?.key ?? null;

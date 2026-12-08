@@ -14,7 +14,7 @@ import { AI_STEP } from '../lib/ai-model';
 import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, stepJson } from '../lib/workflow-step';
 import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
-import { extractResourceEntities, replaceResourceEntities, type ResourceEntity } from './entities';
+import { ENTITY_TEXT_MAX_LENGTH, extractResourceEntities, replaceResourceEntities, type ResourceEntity } from './entities';
 import { failureReason, translateContent, type TranslatedContent } from './translation';
 
 /**
@@ -56,8 +56,6 @@ const TRANSLATION_LEASE = sql`interval '20 minutes'`;
 const MAX_DERIVATION_ATTEMPTS = 5;
 /** A translation makes many model calls at once, so at most this many automatic ones run together. */
 const MAX_RUNNING_TRANSLATIONS = 200;
-/** Maximum characters entity extraction reads, so a long original never bloats the step's checkpoint. */
-const DERIVATION_SOURCE_MAX_CHARS = 6_000;
 /** Kinds whose content can be translated (every non-image kind). */
 const TRANSLATABLE_KINDS = RESOURCE_KIND_NAMES.filter((kind) => RESOURCE_KINDS[kind].medium !== 'image');
 
@@ -224,7 +222,7 @@ async function loadDerivationSource(db: NodePgDatabase, resourceId: string, revi
 	const row = rows[0];
 	if (!row) return null;
 	const { tree, ...source } = row;
-	return { ...source, content: tree ? stringifyMarkdown(tree).slice(0, DERIVATION_SOURCE_MAX_CHARS) : '' };
+	return { ...source, content: tree ? stringifyMarkdown(tree).slice(0, ENTITY_TEXT_MAX_LENGTH) : '' };
 }
 
 /** What a translation of `revision` reads; null once replaced or no longer translatable. */

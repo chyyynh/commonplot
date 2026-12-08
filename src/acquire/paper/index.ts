@@ -29,7 +29,6 @@ const PAPER_METADATA_STEP = { retries: { limit: 2, delay: '15 seconds', backoff:
 
 const OPENALEX_BASE = 'https://api.openalex.org';
 const REQUEST_TIMEOUT_MS = 8_000;
-const MAX_OPENALEX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const CONTENT_REQUEST_TIMEOUT_MS = 90_000;
 const TITLE_CHECK_CHARS = 6_000;
 /** Less text than this is an abstract or a stub, whatever it names. */
@@ -165,7 +164,6 @@ async function resolveOpenAlexPaper(input: { apiKey?: string; identifiers: reado
 		timeoutMs: REQUEST_TIMEOUT_MS,
 		permanent: [400, 401, 403, 410, 422],
 		missing: [404],
-		maxBytes: MAX_OPENALEX_RESPONSE_BYTES,
 		headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
 	});
 	return work && normalizeOpenAlexWork(work, input.identifiers);

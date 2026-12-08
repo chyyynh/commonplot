@@ -6,12 +6,11 @@ import type { MonitorAdapter } from '.';
 import { cleanText } from '../contracts/markdown';
 import type { SourceResourceDraft } from '../contracts/processing-target';
 import { isTrackingParameter, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import { fetchOk, readBoundedResponseText } from '../lib/response';
+import { BROWSER_USER_AGENT, fetchOk, readBoundedResponseText } from '../lib/response';
 
 const MAX_FEED_BYTES = 8 * 1024 * 1024;
 const MAX_FEED_ITEMS = 30;
 const FEED_SUMMARY_MAX_CHARS = 500;
-const RSS_FETCH_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36';
 
 /** What a feed last answered with, sent back so an unchanged feed answers 304. */
 const FeedStateSchema = z.object({ etag: z.string().optional(), lastModified: z.string().optional() });
@@ -103,7 +102,7 @@ async function readFeed(url: string, state: FeedState): Promise<{ entries: FeedE
 		timeoutMs: 15_000,
 		missing: [304],
 		headers: {
-			'User-Agent': RSS_FETCH_USER_AGENT,
+			'User-Agent': BROWSER_USER_AGENT,
 			Accept: 'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml, */*',
 			...(state.etag ? { 'If-None-Match': state.etag } : {}),
 			...(state.lastModified ? { 'If-Modified-Since': state.lastModified } : {}),
