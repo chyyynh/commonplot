@@ -3,7 +3,7 @@ import pLimit from 'p-limit';
 import { z } from 'zod';
 import { cleanText } from '../contracts/markdown';
 import { type EntityIdentitySource, type EntityType } from '../contracts/resource-kinds';
-import { askJev, type JevChoiceQuestion, type JevNoulQuestion, type JevQuestion } from '../lib/jev';
+import { askJev, JEV_MAX_QUESTIONS, type JevChoiceQuestion, type JevNoulQuestion, type JevQuestion } from '../lib/jev';
 import { withCoreDb } from '../store/db';
 import type { DerivationSource } from '../store/derivations';
 import {
@@ -23,6 +23,8 @@ import {
 
 const FASTINO_URL = 'https://api.fastino.ai/v1/chat/completions';
 const NER_MODEL = 'fastino/gliner2.5-multi-v1';
+/** Keep 0.5 so stored entities with modest NER confidence (e.g. abbreviations or CJK) still link; new entities require `NAMED_CONFIDENCE`. */
+const NER_THRESHOLD = 0.5;
 /** Main subjects appear in the title and opening prose; reading further only adds passing mentions. */
 const ENTITY_TEXT_MAX_LENGTH = 6_000;
 /** GLiNER 2.5 reads 4,096 tokens at most; sentences are packed up to this many characters (at most 2 chunks). */
@@ -31,8 +33,8 @@ const LEAD_LENGTH = 400;
 const MAX_CANDIDATES = 10;
 /** Leading and most repeated spans looked up against stored entities before picking the subjects to ask Jev about. */
 const MAX_CANDIDATE_SPANS = 32;
-/** Names asked whether they are a main subject: the leading and most repeated ones, where subjects are. */
-const MAX_SUBJECT_QUESTIONS = 16;
+/** Names asked whether they are a main subject: at most 3 questions each (`s`, `q`, `n`), well within `JEV_MAX_QUESTIONS` (64). */
+const MAX_SUBJECT_QUESTIONS = Math.min(16, Math.floor(JEV_MAX_QUESTIONS / 3));
 /**
  * Jev is this sure a name is one of the text's main subjects before it is one. Asked that way both parties of a deal
  * score near 1, where "mainly about" split them under any threshold; people quoted in it reach 0.8, so the bar is 0.9.
@@ -117,20 +119,23 @@ function mayBe(span: Span, candidate: EntityCandidate) {
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' });
 
 function textChunks(text: string) {
-	const chunks: string[] = [];
+	const chunks: { text: string; offset: number }[] = [];
 	let current = '';
-	for (const { segment } of sentences.segment(text)) {
+	let currentOffset = 0;
+	for (const { segment, index } of sentences.segment(text)) {
 		// Code or unpunctuated text forms one long sentence; cut it at the chunk length.
 		for (let start = 0; start < segment.length; start += NER_CHUNK_LENGTH) {
 			const piece = segment.slice(start, start + NER_CHUNK_LENGTH);
 			if (current && current.length + piece.length > NER_CHUNK_LENGTH) {
-				chunks.push(current);
+				chunks.push({ text: current, offset: currentOffset });
 				current = '';
 			}
+			if (!current) currentOffset = index + start;
 			current += piece;
 		}
 	}
-	return [...chunks, current].filter((chunk) => chunk.trim());
+	if (current) chunks.push({ text: current, offset: currentOffset });
+	return chunks.filter((chunk) => chunk.text.trim());
 }
 
 const NerResponseSchema = z.object({
@@ -138,34 +143,54 @@ const NerResponseSchema = z.object({
 	usage: z.object({ total_tokens: z.number() }),
 });
 const NerEntitiesSchema = z.object({
-	entities: z.partialRecord(z.enum(NAMED_TYPES.map(({ name }) => name)), z.array(z.object({ text: z.string(), confidence: z.number() }))),
+	entities: z.partialRecord(
+		z.enum(NAMED_TYPES.map(({ name }) => name)),
+		z.array(z.object({ text: z.string(), confidence: z.number(), start: z.number().int().nonnegative().optional() })),
+	),
 });
 type FoundNames = z.infer<typeof NerEntitiesSchema>['entities'];
 
-/** Names GLiNER finds in one chunk, with their types. */
-async function findNames(chunk: string, env: CoreEnv) {
+/** Names GLiNER finds in one chunk, with their types and character offsets. */
+async function findNames(chunk: { text: string; offset: number }, env: CoreEnv) {
 	const response = await fetch(FASTINO_URL, {
 		method: 'POST',
 		headers: { authorization: `Bearer ${env.FASTINO_API_KEY}`, 'content-type': 'application/json' },
 		body: JSON.stringify({
 			model: NER_MODEL,
 			store: false,
-			messages: [{ role: 'user', content: chunk }],
+			threshold: NER_THRESHOLD,
+			messages: [{ role: 'user', content: chunk.text }],
 			schema: { entities: NAMED_TYPES },
 		}),
 		signal: AbortSignal.timeout(30_000),
 	});
 	if (!response.ok) throw new Error(`Fastino NER failed with ${response.status}: ${(await response.text()).slice(0, 200)}`);
 	const body = NerResponseSchema.parse(await response.json());
-	return { found: NerEntitiesSchema.parse(JSON.parse(body.choices[0].message.content)).entities, tokens: body.usage.total_tokens };
+	return {
+		found: NerEntitiesSchema.parse(JSON.parse(body.choices[0].message.content)).entities,
+		offset: chunk.offset,
+		tokens: body.usage.total_tokens,
+	};
+}
+
+const REGEX_META = /[.*+?^${}()|[\]\\]/g;
+const LATIN_START = /^[\p{Script=Latin}\p{N}]/u;
+const LATIN_END = /[\p{Script=Latin}\p{N}]$/u;
+
+/** Fallback lead check when GLiNER omits `start`: word-bounded for Latin/alphanumeric names so "Go" never matches "going". */
+function appearsInLead(lead: string, key: string) {
+	const before = LATIN_START.test(key) ? '(?<![\\p{Script=Latin}\\p{N}])' : '';
+	const after = LATIN_END.test(key) ? '(?![\\p{Script=Latin}\\p{N}])' : '';
+	if (!before && !after) return lead.includes(key);
+	return new RegExp(`${before}${key.replace(REGEX_META, '\\$&')}${after}`, 'u').test(lead);
 }
 
 /** Each distinct name across the chunks, with a surname alone folded into the one full name it shortens. */
-function collectSpans(chunks: readonly FoundNames[]) {
+function collectSpans(chunks: readonly { found: FoundNames; offset: number }[], lead: string) {
 	const spans = new Map<string, Span>();
-	for (const found of chunks)
+	for (const { found, offset } of chunks)
 		for (const { name: type } of NAMED_TYPES)
-			for (const { text: name, confidence } of found[type] ?? []) {
+			for (const { text: name, confidence, start } of found[type] ?? []) {
 				const key = spanKey(name);
 				if (!key) continue;
 				const span = spans.get(key) ?? {
@@ -180,6 +205,7 @@ function collectSpans(chunks: readonly FoundNames[]) {
 				};
 				span.count++;
 				span.handle ||= name.trim().startsWith('@');
+				span.lead ||= start !== undefined ? offset + start < LEAD_LENGTH : appearsInLead(lead, key);
 				if (confidence > span.confidence) {
 					span.confidence = confidence;
 					span.type = type;
@@ -192,6 +218,7 @@ function collectSpans(chunks: readonly FoundNames[]) {
 		const full = people.filter(({ text }) => [text.split(' ')[0], text.split(' ').at(-1)].some((part) => part?.toLowerCase() === key));
 		if (full.length === 1) {
 			full[0].count += span.count;
+			full[0].lead ||= span.lead;
 			spans.delete(key);
 		}
 	}
@@ -209,9 +236,7 @@ function rankCandidates(found: Iterable<EntityCandidate>) {
  * Stored entities each leading/frequent name may be, most alike first. An @handle of a known X
  * account is that account's entity, with nothing left to disambiguate.
  */
-async function attachCandidates(spans: Map<string, Span>, text: string, env: CoreEnv) {
-	const lead = text.slice(0, LEAD_LENGTH).toLowerCase();
-	for (const [key, span] of spans) span.lead = lead.includes(key);
+async function attachCandidates(spans: Map<string, Span>, env: CoreEnv) {
 	const shortlisted = [...spans.entries()]
 		.sort(([, a], [, b]) => Number(b.lead) - Number(a.lead) || b.count - a.count || b.confidence - a.confidence)
 		.slice(0, MAX_CANDIDATE_SPANS);
@@ -346,8 +371,8 @@ export async function extractResourceEntities(
 	const text = `${resource.title ?? ''}\n${resource.content}`.trim().slice(0, ENTITY_TEXT_MAX_LENGTH);
 	if (!text) return [];
 	const chunks = await Promise.all(textChunks(text).map((chunk) => findNames(chunk, env)));
-	const spans = collectSpans(chunks.map(({ found }) => found));
-	const shortlisted = await attachCandidates(spans, text, env);
+	const spans = collectSpans(chunks, text.slice(0, LEAD_LENGTH).toLowerCase());
+	const shortlisted = await attachCandidates(spans, env);
 	const link = await settleSpans(shortlisted, text, env, processingId);
 	const entities = collectEntities(shortlisted);
 	console.info({
