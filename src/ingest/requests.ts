@@ -172,17 +172,6 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
 	});
 }
 
-/** Monitor requests a monitor listing the URL again must not repeat: done, in flight, or failed and still waiting. */
-async function settledMonitorRequestKeys(db: NodePgDatabase, monitorId: string, keys: readonly string[]) {
-	if (!keys.length) return new Set<string>();
-	const { rows } = await db.execute<{ key: string }>(sql`
-		SELECT target_key AS key FROM resource_requests
-		WHERE requester = 'monitor' AND monitor_id = ${monitorId}::uuid AND target_key = ANY(${sql.param([...keys])}::text[])
-		  AND (status <> 'failed' OR retry_after IS NULL OR retry_after > NOW())
-	`);
-	return new Set(rows.map(({ key }) => key));
-}
-
 /**
  * Asks again for the entries of list-once monitors whose wait after a failure is over. A feed lists an entry on every
  * check, which revives it; an X window only moves forward, so a tweet whose acquisition failed is never listed again and
@@ -223,24 +212,6 @@ async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): P
 		`);
 		return rows.filter((row) => row.workflowId).map(toLead);
 	});
-}
-
-/** A monitor listed a URL Core already has: its request is fulfilled without an acquisition. */
-async function recordFulfilledMonitorRequests(
-	db: NodePgDatabase,
-	monitorId: string,
-	fulfilled: readonly Readonly<{ key: string; url: string; resourceId: string }>[],
-) {
-	if (!fulfilled.length) return;
-	await db.execute(sql`
-		INSERT INTO resource_requests AS current (target_key, url, requester, monitor_id, resource_id, status)
-		SELECT incoming.key, incoming.url, 'monitor', ${monitorId}::uuid, incoming.resource_id, 'fulfilled'
-		FROM jsonb_to_recordset(${JSON.stringify(fulfilled.map(({ key, url, resourceId }) => ({ key, url, resource_id: resourceId })))}::jsonb)
-			AS incoming(key text, url text, resource_id uuid)
-		ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO UPDATE SET
-			(status, resource_id, error, retry_after, updated_at) = ('fulfilled', EXCLUDED.resource_id, NULL, NULL, NOW())
-		WHERE current.status = 'failed'
-	`);
 }
 
 /** Takes the lead's key lock so settling never races a joiner; returns the locked key. */
@@ -412,25 +383,38 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 		});
 		return [];
 	});
-	const asked = await settledMonitorRequestKeys(
-		db,
-		monitorId,
-		targets.map(({ key }) => key),
-	);
+	const keys = targets.map(({ key }) => key);
+	const asked = keys.length
+		? new Set(
+				(
+					await db.execute<{ key: string }>(sql`
+						SELECT target_key AS key FROM resource_requests
+						WHERE requester = 'monitor' AND monitor_id = ${monitorId}::uuid AND target_key = ANY(${sql.param(keys)}::text[])
+						  AND (status <> 'failed' OR retry_after IS NULL OR retry_after > NOW())
+					`)
+				).rows.map(({ key }) => key),
+			)
+		: new Set<string>();
 	const fresh = targets.filter(({ key }) => !asked.has(key));
 	const known = await findResourcesByUrls(
 		db,
 		fresh.map(({ url }) => url),
 	);
 	// A readable original only needs its discovery recorded.
-	await recordFulfilledMonitorRequests(
-		db,
-		monitorId,
-		fresh.flatMap(({ key, url }, index) => {
-			const { resourceId } = known[index]!;
-			return resourceId ? [{ key, url: url.url, resourceId }] : [];
-		}),
-	);
+	const fulfilled = fresh.flatMap(({ key, url }, index) => {
+		const { resourceId } = known[index]!;
+		return resourceId ? [{ key, url: url.url, resource_id: resourceId }] : [];
+	});
+	if (fulfilled.length)
+		await db.execute(sql`
+			INSERT INTO resource_requests AS current (target_key, url, requester, monitor_id, resource_id, status)
+			SELECT incoming.key, incoming.url, 'monitor', ${monitorId}::uuid, incoming.resource_id, 'fulfilled'
+			FROM jsonb_to_recordset(${JSON.stringify(fulfilled)}::jsonb)
+				AS incoming(key text, url text, resource_id uuid)
+			ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO UPDATE SET
+				(status, resource_id, error, retry_after, updated_at) = ('fulfilled', EXCLUDED.resource_id, NULL, NULL, NOW())
+			WHERE current.status = 'failed'
+		`);
 	const leads = await admitRequests(
 		db,
 		fresh.flatMap(({ target }, index) => (known[index]!.resourceId ? [] : [{ requester: 'monitor' as const, monitorId, target }])),

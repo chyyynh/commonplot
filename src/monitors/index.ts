@@ -26,30 +26,6 @@ type MonitorInterval = Readonly<{ min: number; max: number }>;
 const MONITOR_LEASE = sql`interval '10 minutes'`;
 const MAX_BACKOFF_SECONDS = 24 * 60 * 60;
 
-/** Active monitors whose check is due, oldest due first, leased so overlapping crons check each once. */
-async function claimDueMonitors(db: NodePgDatabase, limit: number) {
-	const { rows } = await db.execute<DueMonitor>(sql`
-		UPDATE monitors monitor SET next_check_at = NOW() + ${MONITOR_LEASE}
-		FROM (
-			SELECT id FROM monitors
-			WHERE status = 'active' AND next_check_at <= NOW()
-			ORDER BY next_check_at
-			LIMIT ${limit}
-			FOR UPDATE SKIP LOCKED
-		) due
-		WHERE monitor.id = due.id
-		RETURNING monitor.id::text, monitor.kind,
-		          CASE monitor.kind
-		            WHEN 'feed' THEN monitor.locator
-		            WHEN 'youtube' THEN monitor.account_value
-		            ELSE (SELECT lower(account.profile ->> 'handle') FROM entity_identities account
-		                  WHERE account.source = monitor.account_scheme AND account.external_id = monitor.account_value)
-		          END AS locator,
-		          monitor.name, monitor.state, monitor.created_at AS "createdAt"
-	`);
-	return rows;
-}
-
 /**
  * A quarter of the time between the entries the monitor listed in the last week and Core kept, within the kind's bounds:
  * a monitor is checked about four times per kept entry, and one whose entries were all rejected waits the longest.
@@ -142,7 +118,25 @@ type Failure = Readonly<{ kind: MonitorKind; name: string; failures: number; nex
  * kind that failed with the same error, such as a provider that is down, share one line.
  */
 export async function runMonitors(env: CoreEnv, db: NodePgDatabase): Promise<void> {
-	const due = await claimDueMonitors(db, CLAIM_LIMIT);
+	const { rows: due } = await db.execute<DueMonitor>(sql`
+		UPDATE monitors monitor SET next_check_at = NOW() + ${MONITOR_LEASE}
+		FROM (
+			SELECT id FROM monitors
+			WHERE status = 'active' AND next_check_at <= NOW()
+			ORDER BY next_check_at
+			LIMIT ${CLAIM_LIMIT}
+			FOR UPDATE SKIP LOCKED
+		) due
+		WHERE monitor.id = due.id
+		RETURNING monitor.id::text, monitor.kind,
+		          CASE monitor.kind
+		            WHEN 'feed' THEN monitor.locator
+		            WHEN 'youtube' THEN monitor.account_value
+		            ELSE (SELECT lower(account.profile ->> 'handle') FROM entity_identities account
+		                  WHERE account.source = monitor.account_scheme AND account.external_id = monitor.account_value)
+		          END AS locator,
+		          monitor.name, monitor.state, monitor.created_at AS "createdAt"
+	`);
 	const limits = new Map(Object.entries(MONITORS).map(([kind, monitor]) => [kind, pLimit(monitor.concurrency)]));
 	const results = await Promise.allSettled(due.map((monitor) => limits.get(monitor.kind)!(() => checkMonitor(env, db, monitor))));
 	const failed = new Map<string, Failure[]>();

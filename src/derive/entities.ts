@@ -114,40 +114,6 @@ async function claimUnmatchedEntities(db: NodePgDatabase, limit: number): Promis
 	return rows;
 }
 
-/** Records an entity as matched; one merged away meanwhile is gone already. */
-async function finishEntityMatch(db: NodePgDatabase, id: string) {
-	await db.execute(sql`UPDATE entities SET match_due_at = NULL WHERE id = ${id}::uuid`);
-}
-
-/** Records what an entity is, once more is known than when it was made. */
-async function setEntityType(db: NodePgDatabase, id: string, type: EntityType) {
-	await db.execute(sql`UPDATE entities SET type = ${type} WHERE id = ${id}::uuid`);
-}
-
-/** Puts an entity back for a later sweep, after matching it failed. */
-async function deferEntityMatch(db: NodePgDatabase, id: string) {
-	await db.execute(sql`UPDATE entities SET match_due_at = NOW() + ${MATCH_RETRY} WHERE id = ${id}::uuid`);
-}
-
-/**
- * Removes entities nothing holds any more: no Resource is mainly about them and they are no account's, which is what an
- * entity is made for. A Resource read again, or removed, leaves behind those only it was about, with what merely
- * mentions them. One a day old or less is left alone, and one a
- * writer holds is skipped: a writer that finds its entity gone makes it again.
- */
-async function removeOrphanEntities(db: NodePgDatabase) {
-	const { rowCount } = await db.execute(sql`
-		DELETE FROM entities WHERE id IN (
-			SELECT e.id FROM entities e
-			WHERE e.created_at < NOW() - interval '1 day'
-				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id AND (used.subject OR used.authored))
-				AND NOT EXISTS (SELECT 1 FROM entity_identities account WHERE account.entity_id = e.id)
-			LIMIT ${ORPHAN_BATCH} FOR UPDATE SKIP LOCKED
-		)
-	`);
-	return rowCount ?? 0;
-}
-
 /**
  * Merges `loserId` into `winnerId`: its links (a subject of either stays one), accounts and names move to the
  * winner, its URL and those that led to it now lead to the winner, and it is deleted with what stayed on it. False
@@ -240,17 +206,6 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 		ORDER BY written.key, resolved.entity_id
 		ON CONFLICT (normalized, entity_id) DO NOTHING
 	`);
-}
-
-/** The entities of the X accounts with these lowercase handles. */
-async function listHandleEntities(db: NodePgDatabase, handles: readonly string[]) {
-	if (!handles.length) return [];
-	const result = await db.execute<{ handle: string; id: string; name: string; type: EntityType }>(sql`
-		SELECT lower(account.profile ->> 'handle') AS handle, entity.id::text, entity.name, entity.type
-		FROM entity_identities account JOIN entities entity ON entity.id = account.entity_id
-		WHERE account.source = 'twitter' AND lower(account.profile ->> 'handle') = ANY(${sql.param([...handles])}::text[])
-	`);
-	return result.rows;
 }
 
 /**
@@ -515,7 +470,18 @@ async function attachCandidates(spans: Map<string, Span>, env: CoreEnv) {
 	const keys = [...new Set(shortlisted.flatMap(([key]) => lookupKeys(key)))];
 	const names = [...new Set(shortlisted.map(([, { text }]) => text.toLowerCase()))];
 	const [stored, accounts] = await withCoreDb(env, (db) =>
-		Promise.all([listEntityCandidates(db, keys, names), listHandleEntities(db, handles)]),
+		Promise.all([
+			listEntityCandidates(db, keys, names),
+			handles.length
+				? db
+						.execute<{ handle: string; id: string; name: string; type: EntityType }>(sql`
+							SELECT lower(account.profile ->> 'handle') AS handle, entity.id::text, entity.name, entity.type
+							FROM entity_identities account JOIN entities entity ON entity.id = account.entity_id
+							WHERE account.source = 'twitter' AND lower(account.profile ->> 'handle') = ANY(${sql.param([...handles])}::text[])
+						`)
+						.then(({ rows }) => rows)
+				: [],
+		]),
 	);
 	for (const account of accounts) {
 		const span = shortlistedMap.get(account.handle);
@@ -749,7 +715,8 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 		// It stays an entity of its own, and is what Jev says the account is.
 		const kind = answers.kind;
 		const type = kind && (kind.probabilities[kind.choice] ?? 0) >= ACCOUNT_TYPE_CONFIDENCE ? kind.choice : undefined;
-		if (type && type in ACCOUNT_TYPES && type !== account.type) await setEntityType(db, account.id, type as keyof typeof ACCOUNT_TYPES);
+		if (type && type in ACCOUNT_TYPES && type !== account.type)
+			await db.execute(sql`UPDATE entities SET type = ${type as keyof typeof ACCOUNT_TYPES} WHERE id = ${account.id}::uuid`);
 		return 0;
 	}
 	console.info({
@@ -804,7 +771,16 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
  * logs which way found it (`by`). The sweep first removes the entities nothing holds.
  */
 export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
-	const removed = await removeOrphanEntities(db);
+	// Remove entities nothing holds any more (older than a day so active writers are left alone).
+	const { rowCount: removed } = await db.execute(sql`
+		DELETE FROM entities WHERE id IN (
+			SELECT e.id FROM entities e
+			WHERE e.created_at < NOW() - interval '1 day'
+				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id AND (used.subject OR used.authored))
+				AND NOT EXISTS (SELECT 1 FROM entity_identities account WHERE account.entity_id = e.id)
+			LIMIT ${ORPHAN_BATCH} FOR UPDATE SKIP LOCKED
+		)
+	`);
 	if (removed) console.info({ tag: 'AI', event: 'entities_orphaned', removed });
 	const entities = await claimUnmatchedEntities(db, MATCH_BATCH);
 	const limit = pLimit(MATCH_CONCURRENCY);
@@ -813,10 +789,10 @@ export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
 			limit(async () => {
 				try {
 					const merged = await (entity.scheme ? matchAccount(env, db, entity as UnmatchedAccount) : matchNamedEntity(env, db, entity));
-					await finishEntityMatch(db, entity.id);
+					await db.execute(sql`UPDATE entities SET match_due_at = NULL WHERE id = ${entity.id}::uuid`);
 					return merged;
 				} catch (error) {
-					await deferEntityMatch(db, entity.id);
+					await db.execute(sql`UPDATE entities SET match_due_at = NOW() + ${MATCH_RETRY} WHERE id = ${entity.id}::uuid`);
 					console.warn({ tag: 'AI', event: 'entity_match_failed', entity_id: entity.id, error: String(error) });
 					return 0;
 				}
