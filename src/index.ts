@@ -6,7 +6,7 @@ import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { ResourceImportDispatchSchema } from './contracts/processing-target';
 import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
 import { matchEntities } from './derive/entities';
-import { rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
+import { importProgress, rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
 import { admitRequests, reconcileRequests } from './ingest/requests';
 import { deleteOwnedImages } from './lib/image-rehosting';
@@ -14,7 +14,6 @@ import { runMonitors } from './monitors';
 import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
 import { consumeSearchSyncBatch } from './search/sync-consumer';
 import { withCoreDb } from './store/db';
-import { importProgress } from './store/derivations';
 import { deleteResource, findResourcesByUrls } from './store/resources';
 
 export { PdfRender } from './acquire/paper/pdf';

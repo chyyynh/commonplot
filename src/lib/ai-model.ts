@@ -60,13 +60,12 @@ const ChatCompletionSchema = z.object({
 /** The reply was capped or did not parse as the requested object. */
 export class AiOutputError extends Error {
 	override readonly name = 'AiOutputError';
-	constructor(
-		message: string,
-		readonly finishReason: string,
-		readonly text: string,
-		options?: ErrorOptions,
-	) {
+	readonly finishReason: string;
+	readonly text: string;
+	constructor(message: string, finishReason: string, text: string, options?: ErrorOptions) {
 		super(message, options);
+		this.finishReason = finishReason;
+		this.text = text;
 	}
 }
 

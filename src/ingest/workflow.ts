@@ -18,9 +18,8 @@ import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
-import { failRequests, judgeMonitorRequests } from '../store/requests';
 import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type ResourcePersistenceTarget } from '../store/resources';
-import { admitRequests, enqueueMonitorDrafts } from './requests';
+import { admitRequests, enqueueMonitorDrafts, failRequests, judgeMonitorRequests } from './requests';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
 function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {

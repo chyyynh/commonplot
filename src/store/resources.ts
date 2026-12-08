@@ -23,10 +23,61 @@ import {
 import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
+import { normalizeEntityName } from '../derive/entities';
+import { pendingDerivations, syncDerivations } from '../derive/workflow';
 import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
-import { pendingDerivations, syncDerivations } from './derivations';
-import { normalizeEntityName } from './entities';
-import { fulfillRequests } from './requests';
+
+/**
+ * In the transaction that wrote or kept the Resource: locks the lead's key so no joiner races this settle, settles
+ * every request waiting on that key, attaches any unchanged subject carrier, and returns carriers + user imports.
+ */
+async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, qualityScore: number | null = null) {
+	const { rows: locked } = await tx.execute<{ key: string }>(sql`
+		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended('commonplot:request:' || target_key, 0))
+		FROM resource_requests WHERE id = ${requestId}::uuid
+	`);
+	const key = locked[0]?.key ?? null;
+	if (!key) return { carriers: [], imports: [] };
+	const { rows } = await tx.execute<{ carriers: string[]; imports: string[] }>(sql`
+		WITH waiting AS MATERIALIZED (
+			SELECT id, requester, parent_resource_id, parent_revision
+			FROM resource_requests
+			WHERE target_key = ${key} AND status = 'pending'
+			ORDER BY created_at
+			FOR UPDATE
+		), alias_key AS (
+			-- The URL asked for finds this Resource next time, even when it redirected to another one.
+			INSERT INTO resource_keys (resource_id, scheme, value, preferred)
+			SELECT ${resourceId}::uuid, 'url', substr(${key}::text, 5), false
+			WHERE ${key}::text LIKE 'url:%'
+			ON CONFLICT (scheme, value) DO NOTHING
+		), carriers AS (
+			UPDATE resources resource SET subject_resource_id = ${resourceId}::uuid, updated_at = NOW()
+			FROM waiting
+			WHERE waiting.requester = 'subject'
+			  AND resource.id = waiting.parent_resource_id
+			  AND resource.revision = waiting.parent_revision
+			  AND ${READABLE_ORIGINAL_SQL}
+			  AND resource.id <> ${resourceId}::uuid
+			RETURNING resource.id
+		), fulfilled AS (
+			UPDATE resource_requests req SET
+				resource_id = ${resourceId}::uuid,
+				quality_score = COALESCE(${qualityScore}::real, req.quality_score),
+				updated_at = NOW(),
+				status = CASE WHEN req.requester = 'subject' AND NOT EXISTS (SELECT 1 FROM carriers c WHERE c.id = req.parent_resource_id)
+				              THEN 'failed' ELSE 'fulfilled' END,
+				error = CASE WHEN req.requester = 'subject' AND NOT EXISTS (SELECT 1 FROM carriers c WHERE c.id = req.parent_resource_id)
+				             THEN 'Subject carrier was reacquired or is no longer eligible' END
+			WHERE req.id IN (SELECT id FROM waiting)
+			RETURNING req.id::text, req.requester
+		)
+		SELECT
+			COALESCE((SELECT jsonb_agg(id::text) FROM carriers), '[]'::jsonb) AS carriers,
+			COALESCE((SELECT jsonb_agg(id) FROM fulfilled WHERE requester = 'user'), '[]'::jsonb) AS imports
+	`);
+	return rows[0] ?? { carriers: [], imports: [] };
+}
 
 /** What persistence writes: the normalized Resource, its hosted images, and its quality score (null when not judged). */
 type HostedResource = NormalizedResource & HostedPreview & Readonly<{ qualityScore: number | null }>;

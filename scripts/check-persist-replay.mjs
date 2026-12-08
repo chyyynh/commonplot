@@ -13,7 +13,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 registerHooks({
 	resolve(specifier, context, next) {
 		if (specifier.startsWith('cloudflare:'))
-			return { url: 'data:text/javascript,export class NonRetryableError extends Error {}', shortCircuit: true };
+			return {
+				url: 'data:text/javascript,export class NonRetryableError extends Error {} export class WorkflowEntrypoint {} export const exports = {};',
+				shortCircuit: true,
+			};
 		if (specifier.startsWith('.') && context.parentURL?.startsWith('file:') && !/\.(ts|mjs|js|json)$/.test(specifier)) {
 			const base = resolvePath(dirname(fileURLToPath(context.parentURL)), specifier);
 			for (const candidate of [`${base}.ts`, `${base}/index.ts`])
@@ -26,7 +29,7 @@ const { drizzle } = await import('drizzle-orm/node-postgres');
 const { sql } = await import('drizzle-orm');
 const pg = (await import('pg')).default;
 const { normalizeAcquiredResource } = await import('../src/acquire/normalize.ts');
-const { recordRequests } = await import('../src/store/requests.ts');
+const { recordRequests } = await import('../src/ingest/requests.ts');
 const { persistResolvedResource } = await import('../src/store/resources.ts');
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
