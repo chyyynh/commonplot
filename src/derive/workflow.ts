@@ -39,8 +39,8 @@ export async function deriveEntities(
 	processingId: string,
 ): Promise<boolean> {
 	try {
-		const entities = await step.do('derive-entities-v1', AI_STEP, () => extractResourceEntities(source, env, processingId));
-		return await step.do('persist-derived-entities-v1', STORAGE_STEP, () =>
+		const entities = await step.do('derive-entities-v2', AI_STEP, () => extractResourceEntities(source, env, processingId));
+		return await step.do('persist-derived-entities-v2', STORAGE_STEP, () =>
 			withCoreDb(env, (db) => completeEntities(db, resourceId, revision, entities)),
 		);
 	} catch (error) {
@@ -82,7 +82,7 @@ export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, Reso
 			};
 		// A failed load is recorded too: this run would never load again, and the sweep starts the next.
 		const source = await step
-			.do('load-derivation-source-v3', STORAGE_STEP, () => withCoreDb(this.env, (db) => loadDerivationSource(db, resourceId, revision)))
+			.do('load-derivation-source-v4', STORAGE_STEP, () => withCoreDb(this.env, (db) => loadDerivationSource(db, resourceId, revision)))
 			.catch(async (error: unknown) => {
 				const message = namedErrorMessage(error);
 				await step.do('record-failed-load-v1', STORAGE_STEP, () =>

@@ -11,7 +11,6 @@ import {
 	listEntityCandidates,
 	listHandleEntities,
 	claimUnmatchedEntities,
-	listFullNames,
 	mergeEntities,
 	normalizeEntityName,
 	removeOrphanEntities,
@@ -30,10 +29,8 @@ const NER_CHUNK_LENGTH = 1_500;
 const NER_CONCURRENCY = 4;
 const LEAD_LENGTH = 400;
 const MAX_CANDIDATES = 10;
-/** Questions per Jev call; one of them asks what the text is about. */
-const MAX_LINK_QUESTIONS = 63;
-/** Entities kept for one text: a long piece names more, and the least named of them are left out. */
-const MAX_ENTITIES = 32;
+/** Leading and most repeated spans looked up against stored entities before picking the subjects to ask Jev about. */
+const MAX_CANDIDATE_SPANS = 32;
 /** Names asked whether they are a main subject: the leading and most repeated ones, where subjects are. */
 const MAX_SUBJECT_QUESTIONS = 16;
 /**
@@ -206,29 +203,34 @@ function rankCandidates(found: Iterable<EntityCandidate>) {
 }
 
 /**
- * Stored entities each name may be, most alike first, and whether the text opens with it. An @handle of a known X
- * account is that account's entity, with nothing left to ask.
+ * Stored entities each leading/frequent name may be, most alike first. An @handle of a known X
+ * account is that account's entity, with nothing left to disambiguate.
  */
 async function attachCandidates(spans: Map<string, Span>, text: string, env: CoreEnv) {
 	const lead = text.slice(0, LEAD_LENGTH).toLowerCase();
-	const handles = [...spans].filter(([, span]) => span.handle).map(([key]) => key);
-	const keys = [...new Set([...spans.keys()].flatMap(lookupKeys))];
-	const names = [...new Set([...spans.values()].map(({ text }) => text.toLowerCase()))];
+	for (const [key, span] of spans) span.lead = lead.includes(key);
+	const shortlisted = [...spans.entries()]
+		.sort(([, a], [, b]) => Number(b.lead) - Number(a.lead) || b.count - a.count || b.confidence - a.confidence)
+		.slice(0, MAX_CANDIDATE_SPANS);
+	const shortlistedMap = new Map(shortlisted);
+	const handles = shortlisted.filter(([, span]) => span.handle).map(([key]) => key);
+	const keys = [...new Set(shortlisted.flatMap(([key]) => lookupKeys(key)))];
+	const names = [...new Set(shortlisted.map(([, { text }]) => text.toLowerCase()))];
 	const [stored, accounts] = await withCoreDb(env, (db) =>
 		Promise.all([listEntityCandidates(db, keys, names), listHandleEntities(db, handles)]),
 	);
 	for (const account of accounts) {
-		const span = spans.get(account.handle);
+		const span = shortlistedMap.get(account.handle);
 		if (span) span.entity = { name: account.name, type: account.type, id: account.id };
 	}
-	for (const [key, span] of spans) {
+	for (const [key, span] of shortlisted) {
 		const queries = new Set([...lookupKeys(key), span.text.toLowerCase()]);
 		let found = rankCandidates(stored.filter((candidate) => queries.has(candidate.query) && mayBe(span, candidate)));
 		// Single-use variants are noise once a name has several candidates.
 		if (found.some(({ uses }) => uses >= 2)) found = found.filter(({ uses }) => uses >= 2);
-		span.lead = lead.includes(key);
 		span.candidates = found.slice(0, MAX_CANDIDATES);
 	}
+	return shortlisted.map(([, span]) => span);
 }
 
 /** A product that keeps releasing is one entity: its versions, tiers and sizes are not entities of their own. */
@@ -270,36 +272,24 @@ function namedQuestion(span: Span): JevQuestion {
 }
 
 /**
- * One Jev call settles each name, leading and most repeated names first, and asks of each whether it is one of the
- * text's main subjects: one question a name, so a text may have several subjects or none. Sets each settled span's entity and how
- * sure Jev is that it is a subject; returns the questions asked.
- *
- * A name no stored entity has becomes one only as a subject of the text. One a text names in passing, and no other
- * text is about, would be an entity of its own that nothing leads to: two in three were, each matched against the
- * rest for nothing. So only the names asked about as subjects are asked whether they are proper names.
+ * One Jev call asks which leading/frequent names are main subjects of the text, disambiguates their stored
+ * candidates, and checks whether an unmatched subject is a proper name of its own. Passing mentions are dropped.
  */
-async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, processingId: string) {
-	const ranked = [...spans].sort((a, b) => Number(b.lead) - Number(a.lead) || b.count - a.count || b.confidence - a.confidence);
+async function settleSpans(ranked: readonly Span[], text: string, env: CoreEnv, processingId: string) {
 	const questions: Record<string, JevQuestion> = {};
-	const subjects = ranked
-		.filter((span) => span.entity || span.candidates.length || span.confidence >= NAMED_CONFIDENCE)
-		.slice(0, MAX_SUBJECT_QUESTIONS);
-	const mayBeSubject = new Set(subjects);
-	const asked: { id: string; span: Span; fresh: boolean }[] = [];
-	for (const span of ranked) {
-		if (asked.length >= MAX_LINK_QUESTIONS) break;
-		const fresh = mayBeNew(span) && mayBeSubject.has(span);
-		if (span.entity || !(span.candidates.length || fresh)) continue;
-		const id = `q${asked.length}`;
-		if (span.candidates.length) questions[id] = candidateQuestion(span);
-		if (fresh) questions[`n${asked.length}`] = namedQuestion(span);
-		asked.push({ id, span, fresh });
-	}
-	for (const [index, span] of subjects.entries())
+	const subjects = ranked.filter((span) => span.entity || span.candidates.length || mayBeNew(span)).slice(0, MAX_SUBJECT_QUESTIONS);
+	const asked: { index: number; span: Span; fresh: boolean }[] = [];
+	for (const [index, span] of subjects.entries()) {
 		questions[`s${index}`] = {
 			type: 'noul',
 			instructions: `Is "${span.text}" one of the main subjects of this text, rather than something it only mentions in passing?`,
 		};
+		if (span.entity) continue;
+		const fresh = mayBeNew(span);
+		if (span.candidates.length) questions[`q${index}`] = candidateQuestion(span);
+		if (fresh) questions[`n${index}`] = namedQuestion(span);
+		asked.push({ index, span, fresh });
+	}
 	if (!Object.keys(questions).length) return { questions: 0, tokens: 0, model: undefined };
 
 	const result = await askJev(env, { feature: 'resource-entities', processing_id: processingId }, text, questions);
@@ -307,9 +297,10 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 		const answer = result.answers[`s${index}`];
 		if (answer && 'noul' in answer) span.subject = answer.noul;
 	}
-	for (const { id, span, fresh } of asked) {
-		const which = result.answers[id];
-		const named = fresh ? result.answers[`n${id.slice(1)}`] : undefined;
+	for (const { index, span, fresh } of asked) {
+		if (span.subject < SUBJECT_CONFIDENCE) continue;
+		const which = result.answers[`q${index}`];
+		const named = fresh ? result.answers[`n${index}`] : undefined;
 		// A name unsure between stored candidates is neither: only one that is none of them may be new.
 		if (which && 'choice' in which && which.choice !== 'none') {
 			const picked = span.candidates[Number(which.choice.slice(1))];
@@ -317,53 +308,34 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 			const needed =
 				picked && normalizeEntityName(picked.name) === normalizeEntityName(span.text) ? SAME_NAME_CONFIDENCE : CANDIDATE_CONFIDENCE;
 			if (picked && sure >= needed) span.entity = { name: picked.name, type: picked.type, id: picked.id };
-		} else if (
-			span.type !== 'place' &&
-			span.subject >= SUBJECT_CONFIDENCE &&
-			named &&
-			'noul' in named &&
-			named.noul >= NEW_ENTITY_CONFIDENCE
-		)
+		} else if (span.type !== 'place' && named && 'noul' in named && named.noul >= NEW_ENTITY_CONFIDENCE)
 			span.entity = { name: span.text, type: span.type, rejected: span.candidates.map(({ id }) => id) };
 	}
 	return { questions: Object.keys(questions).length, tokens: result.usage.input_tokens, model: result.model };
 }
 
-/**
- * Settled names that are one entity are one entity, a subject when the text is mainly about any of its names; subjects
- * and then the most named are kept. The site and the authors (`credited`) are kept only as subjects, as a company's
- * blog is about its own models.
- */
-function collectEntities(spans: Iterable<Span>, credited: readonly string[]): ResourceEntity[] {
-	const entities = new Map<
-		string,
-		{ name: string; type: EntityType; subject: boolean; id?: string; rejected?: string[]; names: string[]; count: number }
-	>();
+/** Settled subject spans that refer to the same entity are folded into one, most named first. */
+function collectEntities(spans: Iterable<Span>): ResourceEntity[] {
+	const entities = new Map<string, { name: string; type: EntityType; id?: string; rejected?: string[]; names: string[]; count: number }>();
 	for (const span of spans) {
-		if (!span.entity) continue;
+		if (!span.entity || span.subject < SUBJECT_CONFIDENCE) continue;
 		// A new name is one entity per type: the same name as another type is another thing.
 		const key = span.entity.id ?? `${span.entity.type}:${normalizeEntityName(span.entity.name)}`;
-		const entity = entities.get(key) ?? { ...span.entity, subject: false, names: [], count: 0 };
-		entity.subject ||= span.subject >= SUBJECT_CONFIDENCE;
+		const entity = entities.get(key) ?? { ...span.entity, names: [], count: 0 };
 		entity.count += span.count;
 		entity.names.push(span.text);
 		entities.set(key, entity);
 	}
-	const creditedKeys = new Set(credited.map(normalizeEntityName));
-	return [...entities.values()]
-		.filter((entity) => entity.subject || !creditedKeys.has(normalizeEntityName(entity.name)))
-		.sort((a, b) => Number(b.subject) - Number(a.subject) || b.count - a.count)
-		.slice(0, MAX_ENTITIES)
-		.map(({ count: _, ...entity }) => entity);
+	return [...entities.values()].sort((a, b) => b.count - a.count).map(({ count: _, ...entity }) => entity);
 }
 
 /**
- * Relates corpus originals through the named things they share. GLiNER finds the names, stored entities
- * written with the same or a similar name are the candidates, and one Jev call picks the candidate each name is,
- * tells a new name from a generic term, and says which names the text is mainly about.
+ * Relates corpus originals through the main subjects they share. GLiNER finds the names, stored entities
+ * written with the same or a similar name are the candidates, and one Jev call says which names the text is
+ * mainly about, picks the stored candidate each is, and tells a new name from a generic term.
  */
 export async function extractResourceEntities(
-	resource: Pick<DerivationSource, 'title' | 'content' | 'source' | 'byline'>,
+	resource: Pick<DerivationSource, 'title' | 'content'>,
 	env: CoreEnv,
 	processingId: string,
 ): Promise<ResourceEntity[]> {
@@ -373,9 +345,9 @@ export async function extractResourceEntities(
 	const limit = pLimit(NER_CONCURRENCY);
 	const chunks = await Promise.all(textChunks(text).map((chunk) => limit(() => findNames(chunk, env))));
 	const spans = collectSpans(chunks.map(({ found }) => found));
-	await attachCandidates(spans, text, env);
-	const link = await settleSpans(spans.values(), text, env, processingId);
-	const entities = collectEntities(spans.values(), [resource.source, ...resource.byline]);
+	const shortlisted = await attachCandidates(spans, text, env);
+	const link = await settleSpans(shortlisted, text, env, processingId);
+	const entities = collectEntities(shortlisted);
 	console.info({
 		tag: 'AI',
 		event: 'entities_completed',
@@ -387,13 +359,12 @@ export async function extractResourceEntities(
 		link_tokens: link.tokens,
 		link_model: link.model,
 		entities: entities.length,
-		subjects: entities.filter(({ subject }) => subject).length,
 	});
 	return entities;
 }
 
 /** Entities matched in one sweep, and how many at once. */
-const MATCH_BATCH = 300;
+const MATCH_BATCH = 40;
 const MATCH_CONCURRENCY = 4;
 /** How sure Jev must be before two entities merge, since a wrong merge moves Resources. */
 const MERGE_CONFIDENCE = 0.8;
@@ -496,35 +467,10 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 }
 
 /**
- * A person named by one word (Biden, Elon) against the people whose full name that word begins or ends: Jev reads what
- * Resources say about them and picks the one meant, which the name merges into.
- */
-async function matchFullName(env: CoreEnv, db: NodePgDatabase, entity: UnmatchedEntity) {
-	const people = await listFullNames(db, entity.id, entity.name);
-	if (!people.length) return 0;
-	const criteria: Record<string, string> = Object.fromEntries(people.map((person, index) => [`c${index}`, `${person.name}, a person`]));
-	criteria.none = 'None of these, different people in different texts, or not sure';
-	const { answers } = await askJev(env, { feature: 'entity-matching', processing_id: entity.id }, describeEntity(entity), {
-		who: { type: 'choice', instructions: `Which person is "${entity.name}" in these texts?`, criteria },
-	});
-	const answer = answers.who;
-	if (!answer || answer.choice === 'none') return 0;
-	const person = people[Number(answer.choice.slice(1))];
-	if (!person || (answer.probabilities[answer.choice] ?? 0) < MERGE_CONFIDENCE) return 0;
-	if (!(await mergeEntities(db, entity.id, person.id))) return 0;
-	console.info({ tag: 'AI', event: 'entity_merged', by: 'full_name', name: entity.name, into: person.name });
-	return 1;
-}
-
-/**
- * An entity Resources name against the stored entities named alike, one question each, since several may be it. Those
- * Jev is sure are the same merge into the most named of them.
+ * An entity Resources are about against the stored entities named alike (including full names via alias trigrams), one
+ * question each, since several may be it. Those Jev is sure are the same merge into the most used of them.
  */
 async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: UnmatchedEntity) {
-	if (entity.type === 'person' && !/\s/u.test(entity.name)) {
-		const merged = await matchFullName(env, db, entity);
-		if (merged) return merged;
-	}
 	const candidates = await listMatchCandidates(db, entity, [entity.name, ...entity.names], LINKABLE_TYPES[entity.type]);
 	if (!candidates.length) return 0;
 	const questions: Record<string, JevNoulQuestion> = Object.fromEntries(

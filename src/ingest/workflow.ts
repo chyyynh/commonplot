@@ -313,10 +313,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						resourceId,
 						revision,
 						{
-							source: hosted.source,
 							title: hosted.title,
 							content: stringifyMarkdown(hosted.tree),
-							byline: hosted.creators.map((creator) => creator.literal),
 						},
 						instanceId,
 					),

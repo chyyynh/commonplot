@@ -15,11 +15,10 @@ export function normalizeEntityName(name: string): string {
 	return (specific ? bare : normalized).replace(/[\s\p{Pd}_.·・'’"]+/gu, '');
 }
 
-/** `subject`: the Resource is mainly about the entity, rather than naming it in passing. */
+/** An entity a Resource is mainly about. */
 export type ResourceEntity = Readonly<{
 	name: string;
 	type: EntityType;
-	subject: boolean;
 	/** The stored entity it is, when the text's name was settled as one. */
 	id?: string;
 	/** For a name that is no stored entity, the stored ones written alike that were judged different: it never becomes one of them. */
@@ -39,9 +38,9 @@ export type UnmatchedEntity = Readonly<{
 	handle: string | null;
 	/** Some of the names it has been written by. */
 	names: string[];
-	/** How many Resources name it. */
+	/** How many Resources are mainly about it. */
 	uses: number;
-	/** Titles of the account's latest Resources, or of the Resources most about the entity. */
+	/** Titles of the account's latest Resources, or of the Resources about the entity. */
 	titles: string[];
 }>;
 
@@ -56,25 +55,25 @@ const UNTITLED_EXCERPT_SQL = sql`(
 	FROM resource_content body WHERE body.resource_id = r.id
 )`;
 
-/** Takes the most named entities due to be matched, leased so overlapping sweeps take each once. */
+/** Takes the most used entities due to be matched, leased so overlapping sweeps take each once. */
 export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number): Promise<UnmatchedEntity[]> {
 	const { rows } = await db.execute<UnmatchedEntity>(sql`
 		WITH claimed AS (
 			UPDATE entities SET match_due_at = NOW() + ${MATCH_LEASE}
 			WHERE id IN (
 				SELECT id FROM entities e WHERE match_due_at <= NOW()
-				ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = e.id AND used.mentioned) DESC, created_at
+				ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = e.id AND used.subject) DESC, created_at
 				LIMIT ${limit} FOR UPDATE SKIP LOCKED
 			)
 			RETURNING id, name, type
 		)
 		SELECT claimed.id::text, claimed.name, claimed.type, account.source AS scheme, account.external_id AS value, account.profile ->> 'handle' AS handle,
 		       ARRAY(SELECT known.written FROM entity_aliases known WHERE known.entity_id = claimed.id ORDER BY known.written LIMIT 5) AS names,
-		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = claimed.id AND used.mentioned) AS uses,
+		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = claimed.id AND used.subject) AS uses,
 		       CASE WHEN account.source IS NULL THEN ARRAY(
 		         SELECT r.title FROM resource_entities used JOIN resources r ON r.id = used.resource_id
-		         WHERE used.entity_id = claimed.id AND used.mentioned AND r.title IS NOT NULL
-		         ORDER BY used.subject DESC LIMIT 3
+		         WHERE used.entity_id = claimed.id AND used.subject AND r.title IS NOT NULL
+		         ORDER BY r.published_date DESC NULLS LAST LIMIT 3
 		       ) ELSE array_remove(ARRAY(
 		         -- An untitled Resource, such as a post, shows the opening of its text instead.
 		         SELECT COALESCE(r.title, ${UNTITLED_EXCERPT_SQL})
@@ -85,25 +84,6 @@ export async function claimUnmatchedEntities(db: NodePgDatabase, limit: number):
 		       ), NULL) END AS titles
 		FROM claimed
 		LEFT JOIN LATERAL (SELECT * FROM entity_identities k WHERE k.entity_id = claimed.id ORDER BY k.source LIMIT 1) account ON true
-	`);
-	return rows;
-}
-
-/** People named at least this often whose full name a one-word name is the first or last word of. */
-const FULL_NAME_MIN_USES = 3;
-
-/** People with a full name this one-word name begins or ends, as Joe Biden for Biden, the most named first. */
-export async function listFullNames(db: NodePgDatabase, id: string, name: string) {
-	const { rows } = await db.execute<{ id: string; name: string; uses: number }>(sql`
-		SELECT * FROM (
-			SELECT person.id::text, person.name,
-			       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = person.id AND used.mentioned) AS uses
-			FROM entities person
-			WHERE person.type = 'person' AND person.id <> ${id}::uuid AND person.name ~ ' '
-				AND (lower(split_part(person.name, ' ', 1)) = lower(${name}) OR lower(regexp_replace(person.name, '^.* ', '')) = lower(${name}))
-		) full_name
-		WHERE uses >= ${FULL_NAME_MIN_USES}
-		ORDER BY uses DESC LIMIT 10
 	`);
 	return rows;
 }
@@ -199,7 +179,6 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 		id: entity.id ?? null,
 		name: entity.name,
 		type: entity.type,
-		subject: entity.subject,
 		normalized: normalizeEntityName(entity.name),
 		rejected: entity.rejected ?? [],
 		names: names.map((name) => ({ key: normalizeEntityName(name), name: name.toLowerCase() })).filter(({ key }) => key),
@@ -212,13 +191,13 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 	await db.execute(sql`
 		WITH incoming AS MATERIALIZED (
 			SELECT incoming.*, gen_random_uuid() AS fresh FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
-			AS incoming(id uuid, name text, type text, subject boolean, normalized text, rejected jsonb, names jsonb)
+			AS incoming(id uuid, name text, type text, normalized text, rejected jsonb, names jsonb)
 		), resolved AS MATERIALIZED (
 			SELECT incoming.*, COALESCE(
 				(SELECT settled.id FROM entities settled WHERE settled.id = incoming.id),
 				(SELECT alike.id FROM entity_aliases written JOIN entities alike ON alike.id = written.entity_id
 				 WHERE written.normalized = incoming.normalized AND alike.type = incoming.type AND NOT (incoming.rejected ? alike.id::text)
-				 ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = alike.id AND used.mentioned) DESC, alike.created_at
+				 ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = alike.id AND used.subject) DESC, alike.created_at
 				 LIMIT 1),
 				incoming.fresh
 			) AS entity_id
@@ -228,11 +207,11 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 			SELECT entity_id, name, type FROM resolved WHERE entity_id = fresh
 		), linked AS (
 			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned)
-			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, subject, true
+			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, true, true
 			FROM resolved
-			ORDER BY entity_id, subject DESC
+			ORDER BY entity_id
 			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
-				subject = EXCLUDED.subject,
+				subject = true,
 				mentioned = true
 		)
 		INSERT INTO entity_aliases (normalized, entity_id, written)
@@ -264,7 +243,7 @@ export type EntityCandidate = Readonly<{
 	account: EntityIdentitySource | null;
 	/** How alike the name it was found by is to one of its names: 1 when the keys are the same. */
 	score: number;
-	/** How many Resources name it. */
+	/** How many Resources are mainly about it. */
 	uses: number;
 	/** The Resource most about it, so a reader can tell same-named entities apart. */
 	example: string | null;
@@ -293,17 +272,24 @@ export async function listEntityCandidates(
 				SELECT entity_id, similarity(written, query.name) AS score FROM entity_aliases
 				WHERE written % query.name ORDER BY score DESC LIMIT ${SIMILAR_NAMES}
 			) alike
+		), best AS (
+			SELECT DISTINCT ON (query, entity_id) query, entity_id, score
+			FROM found
+			ORDER BY query, entity_id, score DESC
+		), matched AS (
+			SELECT e.id, e.name, e.type,
+			       (SELECT account.source FROM entity_identities account WHERE account.entity_id = e.id ORDER BY account.source LIMIT 1) AS account,
+			       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = e.id AND used.subject) AS uses,
+			       -- An untitled Resource, such as a post, shows the opening of its text instead.
+			       (SELECT left(COALESCE(r.title, ${UNTITLED_EXCERPT_SQL}), 120)
+			        FROM resources r
+			        -- One link is picked before its Resource is read: ordering by the Resources read every one an entity has.
+			        WHERE r.id = (SELECT top.resource_id FROM resource_entities top WHERE top.entity_id = e.id ORDER BY top.subject DESC, top.authored DESC LIMIT 1)) AS example
+			FROM (SELECT DISTINCT entity_id FROM best) distinct_entity
+			JOIN entities e ON e.id = distinct_entity.entity_id
 		)
-		SELECT DISTINCT ON (found.query, e.id) found.query, e.id::text, e.name, e.type, found.score,
-		       (SELECT account.source FROM entity_identities account WHERE account.entity_id = e.id ORDER BY account.source LIMIT 1) AS account,
-		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = e.id AND used.mentioned) AS uses,
-		       -- An untitled Resource, such as a post, shows the opening of its text instead.
-		       (SELECT left(COALESCE(r.title, ${UNTITLED_EXCERPT_SQL}), 120)
-		        FROM resources r
-		        -- One link is picked before its Resource is read: ordering by the Resources read every one an entity has.
-		        WHERE r.id = (SELECT top.resource_id FROM resource_entities top WHERE top.entity_id = e.id ORDER BY top.subject DESC, top.mentioned DESC LIMIT 1)) AS example
-		FROM found JOIN entities e ON e.id = found.entity_id
-		ORDER BY found.query, e.id, found.score DESC
+		SELECT best.query, matched.id::text, matched.name, matched.type, matched.account, best.score, matched.uses, matched.example
+		FROM best JOIN matched ON matched.id = best.entity_id
 	`);
 	return result.rows;
 }

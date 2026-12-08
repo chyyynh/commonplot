@@ -243,9 +243,6 @@ const DERIVATION_SOURCE_MAX_CHARS = 20_000;
 
 /** What entity extraction reads from a stored original. */
 export type DerivationSource = Readonly<{
-	source: string;
-	/** The byline's names in order. */
-	byline: string[];
 	title: string | null;
 	content: string;
 }>;
@@ -253,9 +250,7 @@ export type DerivationSource = Readonly<{
 /** The stored original entity extraction reads, while it is still at `revision`. */
 export async function loadDerivationSource(db: NodePgDatabase, resourceId: string, revision: number) {
 	const { rows } = await db.execute<Omit<DerivationSource, 'content'> & { tree: Root | null }>(sql`
-		SELECT COALESCE(resource.source_name, '') AS source,
-		       ARRAY(SELECT entry ->> 'name' FROM jsonb_array_elements(resource.byline) WITH ORDINALITY AS item(entry, pos) ORDER BY item.pos) AS byline,
-		       resource.title, body.tree
+		SELECT resource.title, body.tree
 		FROM resources resource
 		LEFT JOIN resource_content body ON body.resource_id = resource.id
 		WHERE resource.id = ${resourceId}::uuid AND resource.revision = ${revision}

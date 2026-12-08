@@ -195,10 +195,10 @@ async function writeCanonicalResource(
 				  AND NOT (kind = 'translation' AND lang = ANY(${sql.param(translatableLangs)}::text[]))
 			), cleared_authored_only AS (
 				DELETE FROM resource_entities
-				WHERE resource_id = ${resourceId}::uuid AND authored AND NOT mentioned
+				WHERE resource_id = ${resourceId}::uuid AND authored AND NOT subject
 			)
 			UPDATE resource_entities SET authored = false, author_position = NULL
-			WHERE resource_id = ${resourceId}::uuid AND authored AND mentioned
+			WHERE resource_id = ${resourceId}::uuid AND authored AND subject
 		`);
 	}
 	// A new revision of the original when its language, title or text changed, or a rederive asks for one: what was
