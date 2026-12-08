@@ -27,22 +27,17 @@ import {
 import { extractResourceEntities } from './entities';
 import { failureReason, translateContent } from './translation';
 
-/** What this Workflow derives itself; translations run in their own. */
-type DirectDerivation = Exclude<Derivation, { kind: 'translation' }>;
-
 /**
  * Derives entities for `revision`; true when it wrote something. A failure is recorded, not thrown.
  */
-export async function deriveResource(
+export async function deriveEntities(
 	env: CoreEnv,
 	step: WorkflowStep,
 	resourceId: string,
 	revision: number,
 	source: DerivationSource,
-	derivation: DirectDerivation,
 	processingId: string,
 ): Promise<boolean> {
-	const { kind, lang } = derivation;
 	try {
 		const entities = await step.do('derive-entities-v1', AI_STEP, () => extractResourceEntities(source, env, processingId));
 		return await step.do('persist-derived-entities-v1', STORAGE_STEP, () =>
@@ -53,14 +48,14 @@ export async function deriveResource(
 		console.error({
 			tag: 'DERIVATION',
 			msg: 'Derivation failed',
-			kind,
-			lang,
+			kind: 'entities',
+			lang: '',
 			resource_id: resourceId,
 			run_id: processingId,
 			error: message,
 		});
-		await step.do(`record-failed-${kind}${lang && `-${lang}`}-v1`, STORAGE_STEP, () =>
-			withCoreDb(env, (db) => failDerivation(db, resourceId, derivation, revision, message)),
+		await step.do('record-failed-entities-v1', STORAGE_STEP, () =>
+			withCoreDb(env, (db) => failDerivation(db, resourceId, { kind: 'entities', lang: '' }, revision, message)),
 		);
 		return false;
 	}
@@ -87,7 +82,7 @@ export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, Reso
 			};
 		// A failed load is recorded too: this run would never load again, and the sweep starts the next.
 		const source = await step
-			.do('load-derivation-source-v2', STORAGE_STEP, () => withCoreDb(this.env, (db) => loadDerivationSource(db, resourceId, revision)))
+			.do('load-derivation-source-v3', STORAGE_STEP, () => withCoreDb(this.env, (db) => loadDerivationSource(db, resourceId, revision)))
 			.catch(async (error: unknown) => {
 				const message = namedErrorMessage(error);
 				await step.do('record-failed-load-v1', STORAGE_STEP, () =>
@@ -97,7 +92,7 @@ export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, Reso
 			});
 		if (source === undefined) return { status: 'unchanged' as const };
 		if (!source) return { status: 'superseded' as const };
-		if (!(await deriveResource(this.env, step, resourceId, revision, source, derivation, runId))) return { status: 'unchanged' as const };
+		if (!(await deriveEntities(this.env, step, resourceId, revision, source, runId))) return { status: 'unchanged' as const };
 		return { status: 'written' as const };
 	}
 }

@@ -3,7 +3,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
 import type { ContentTranslationLang } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
-import { RESOURCE_KIND_NAMES, RESOURCE_KINDS, type ResourceKind, type ResourcePlatform } from '../contracts/resource-kinds';
+import { RESOURCE_KIND_NAMES, RESOURCE_KINDS, type ResourceKind } from '../contracts/resource-kinds';
 import { contentTranslationState, isTranslatable, MAX_AUTOMATIC_CONTENT_CHARACTERS } from '../contracts/resource-language';
 import type { TranslatedContent } from '../derive/translation';
 import { READABLE_ORIGINAL_SQL } from './db';
@@ -46,24 +46,21 @@ const MAX_DERIVATION_ATTEMPTS = 5;
 const MAX_RUNNING_TRANSLATIONS = 200;
 
 /**
- * In the transaction that writes an original: opens the cards, entities and translations it needs (automatic ones and
- * any language a reader already paid for); obsolete derivations for an existing row were already pruned by the write's
- * clear CTE. Inline cards/entities get a `DERIVATION_LEASE` grace window before the sweep retries them; translations
- * are due immediately.
+ * In the transaction that writes an original: opens `entities` and any translations it needs (automatic ones and any
+ * language a reader already paid for); obsolete derivations for an existing row were already pruned by the write's
+ * clear CTE. Inline `entities` gets a `DERIVATION_LEASE` grace window before the sweep retries it; translations are
+ * due immediately.
  */
 export async function syncDerivations(
 	tx: NodePgDatabase,
 	resourceId: string,
-	base: readonly Derivation[],
 	automaticLangs: readonly ContentTranslationLang[],
 	translatableLangs: readonly ContentTranslationLang[],
 	existing: boolean,
 ) {
-	const baseKinds = base.map(({ kind }) => kind);
-	const baseLangs = base.map(({ lang }) => lang);
 	const { rows } = await tx.execute<{ kind: Derivation['kind']; lang: string }>(sql`
 		WITH required AS (
-			SELECT kind, lang FROM unnest(${sql.param(baseKinds)}::text[], ${sql.param(baseLangs)}::text[]) AS base(kind, lang)
+			SELECT 'entities'::text AS kind, ''::text AS lang
 			UNION
 			SELECT 'translation', lang
 			FROM resources resource
@@ -91,19 +88,19 @@ export async function syncDerivations(
 		RETURNING kind, lang
 	`);
 	return {
-		derivations: rows.flatMap((row) => (row.kind !== 'translation' ? [row as Exclude<Derivation, { kind: 'translation' }>] : [])),
+		deriveEntities: rows.some((row) => row.kind === 'entities'),
 		pendingTranslations: rows.flatMap((row) => (row.kind === 'translation' ? [row.lang as ContentTranslationLang] : [])),
 	};
 }
 
-/** Pending derivations for `revision` (inline summaries/entities and due translations), read on persistence replay. */
+/** Pending derivations for `revision` (inline entities and due translations), read on persistence replay. */
 export async function pendingDerivations(tx: NodePgDatabase, resourceId: string, revision: number) {
 	const { rows } = await tx.execute<{ kind: Derivation['kind']; lang: string }>(sql`
 		SELECT kind, lang FROM resource_derivations
 		WHERE resource_id = ${resourceId}::uuid AND revision = ${revision} AND status = 'pending'
 	`);
 	return {
-		derivations: rows.flatMap((row) => (row.kind !== 'translation' ? [row as Exclude<Derivation, { kind: 'translation' }>] : [])),
+		deriveEntities: rows.some((row) => row.kind === 'entities'),
 		pendingTranslations: rows.flatMap((row) => (row.kind === 'translation' ? [row.lang as ContentTranslationLang] : [])),
 	};
 }
@@ -241,30 +238,24 @@ export async function claimDueDerivations(db: NodePgDatabase, limit: number): Pr
 	return rows;
 }
 
-/** More than any derivation reads (a summary 10k, entities 20k), so a long original never bloats the step's checkpoint. */
+/** Maximum characters entity extraction reads, so a long original never bloats the step's checkpoint. */
 const DERIVATION_SOURCE_MAX_CHARS = 20_000;
 
-/** What a derivation reads from a stored original. */
+/** What entity extraction reads from a stored original. */
 export type DerivationSource = Readonly<{
-	kind: ResourceKind;
-	resourcePlatform: ResourcePlatform | null;
-	originalLang: string;
 	source: string;
 	/** The byline's names in order. */
 	byline: string[];
 	title: string | null;
-	/** What the source said about itself; a hint for a summary, never one. */
-	description: string | null;
 	content: string;
 }>;
 
-/** The stored original a derivation reads, while it is still at `revision`. */
+/** The stored original entity extraction reads, while it is still at `revision`. */
 export async function loadDerivationSource(db: NodePgDatabase, resourceId: string, revision: number) {
 	const { rows } = await db.execute<Omit<DerivationSource, 'content'> & { tree: Root | null }>(sql`
-		SELECT resource.kind, resource.resource_platform AS "resourcePlatform", resource.original_lang AS "originalLang",
-		       COALESCE(resource.source_name, '') AS source,
+		SELECT COALESCE(resource.source_name, '') AS source,
 		       ARRAY(SELECT entry ->> 'name' FROM jsonb_array_elements(resource.byline) WITH ORDINALITY AS item(entry, pos) ORDER BY item.pos) AS byline,
-		       resource.title, resource.description, body.tree
+		       resource.title, body.tree
 		FROM resources resource
 		LEFT JOIN resource_content body ON body.resource_id = resource.id
 		WHERE resource.id = ${resourceId}::uuid AND resource.revision = ${revision}
