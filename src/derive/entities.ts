@@ -504,6 +504,63 @@ function collectSpans(chunks: readonly { found: FoundNames; text: string; offset
 	return spans;
 }
 
+/** A text names what it is about in its title and opening, where stored names are looked for. */
+const KNOWN_NAME_TEXT_LENGTH = 1_500;
+const KNOWN_NAME_MIN_LENGTH = 2;
+const KNOWN_NAME_MAX_LENGTH = 8;
+const UNSPACED_RUN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー・]+/gu;
+/** Stored types a known name may have: works and events written in Chinese or Japanese are too often common words. */
+const KNOWN_NAME_TYPES: readonly EntityType[] = ['person', 'organization', 'product'];
+
+/**
+ * Every piece of 2 to 8 characters of the opening's Chinese and Japanese, by place and longest first, with its key.
+ * GLiNER misses some stored names however its labels are worded (台積電, 景碩), so these keys are looked up with the
+ * spans' own.
+ */
+function unspacedPieces(text: string) {
+	return [...text.slice(0, KNOWN_NAME_TEXT_LENGTH).matchAll(UNSPACED_RUN)].flatMap(({ 0: run, index }) =>
+		Array.from({ length: run.length }, (_, at) => {
+			const longest = Math.min(KNOWN_NAME_MAX_LENGTH, run.length - at);
+			return Array.from({ length: Math.max(0, longest - KNOWN_NAME_MIN_LENGTH + 1) }, (_, cut) => {
+				const piece = run.slice(at, at + longest - cut);
+				return { text: piece, at: index + at, key: normalizeEntityName(piece) };
+			});
+		}).flat(),
+	);
+}
+
+/**
+ * Stored names among the pieces that no span has, as spans of their own: the longest at each place, counted across the
+ * text. A person with an account is left out, since display names such as 耳朵 are common words.
+ */
+function knownSpans(pieces: ReturnType<typeof unspacedPieces>, stored: readonly EntityCandidate[], spans: Map<string, Span>, text: string) {
+	const types = new Map<string, EntityType>();
+	// Most used first, so a key two entities share takes the type readers know it by.
+	for (const { query, type, account, score } of [...stored].sort((a, b) => b.uses - a.uses))
+		if (score === 1 && KNOWN_NAME_TYPES.includes(type) && !(type === 'person' && account) && !types.has(query)) types.set(query, type);
+	const known = new Map<string, Span>();
+	let covered = 0;
+	for (const { text: name, at, key } of pieces) {
+		const type = types.get(key);
+		if (at < covered || !type) continue;
+		covered = at + name.length;
+		const span = spans.get(spanKey(name)) ?? known.get(spanKey(name));
+		if (span) span.lead ||= at < LEAD_LENGTH;
+		else
+			known.set(spanKey(name), {
+				text: name,
+				type,
+				confidence: 0,
+				count: text.split(name).length - 1,
+				lead: at < LEAD_LENGTH,
+				candidates: [],
+				handle: false,
+				subject: 0,
+			});
+	}
+	return known;
+}
+
 /** Each candidate once, at its best score: most alike first, then most used. */
 function rankCandidates(found: Iterable<EntityCandidate>) {
 	const best = new Map<string, EntityCandidate>();
@@ -511,17 +568,19 @@ function rankCandidates(found: Iterable<EntityCandidate>) {
 	return [...best.values()].sort((a, b) => b.score - a.score || b.uses - a.uses);
 }
 
+const bySalience = ([, a]: [string, Span], [, b]: [string, Span]) =>
+	Number(b.lead) - Number(a.lead) || b.count - a.count || b.confidence - a.confidence;
+
 /**
- * Stored entities each leading/frequent name may be, most alike first. An @handle of a known X
- * account is that account's entity, with nothing left to disambiguate.
+ * Stored entities each leading/frequent name may be, most alike first, and the stored names the opening has that
+ * GLiNER missed. An @handle of a known X account is that account's entity, with nothing left to disambiguate.
  */
-async function attachCandidates(spans: Map<string, Span>, env: CoreEnv) {
-	const shortlisted = [...spans.entries()]
-		.sort(([, a], [, b]) => Number(b.lead) - Number(a.lead) || b.count - a.count || b.confidence - a.confidence)
-		.slice(0, MAX_CANDIDATE_SPANS);
+async function attachCandidates(spans: Map<string, Span>, text: string, env: CoreEnv) {
+	const shortlisted = [...spans.entries()].sort(bySalience).slice(0, MAX_CANDIDATE_SPANS);
 	const shortlistedMap = new Map(shortlisted);
 	const handles = shortlisted.filter(([, span]) => span.handle).map(([key]) => key);
-	const keys = [...new Set(shortlisted.flatMap(([key]) => lookupKeys(key)))];
+	const pieces = unspacedPieces(text);
+	const keys = [...new Set([...shortlisted.flatMap(([key]) => lookupKeys(key)), ...pieces.map(({ key }) => key)])];
 	const names = [...new Set(shortlisted.map(([, { text }]) => text.toLowerCase()))];
 	const [stored, accounts] = await withCoreDb(env, (db) =>
 		Promise.all([
@@ -541,14 +600,16 @@ async function attachCandidates(spans: Map<string, Span>, env: CoreEnv) {
 		const span = shortlistedMap.get(account.handle);
 		if (span) span.entity = { name: account.name, type: account.type, id: account.id };
 	}
-	for (const [key, span] of shortlisted) {
+	const known = knownSpans(pieces, stored, spans, text);
+	const ranked = [...shortlisted, ...known].sort(bySalience);
+	for (const [key, span] of ranked) {
 		const queries = new Set([...lookupKeys(key), span.text.toLowerCase()]);
 		let found = rankCandidates(stored.filter((candidate) => queries.has(candidate.query) && mayBe(span, candidate)));
 		// Single-use variants are noise once a name has several candidates.
 		if (found.some(({ uses }) => uses >= 2)) found = found.filter(({ uses }) => uses >= 2);
 		span.candidates = found.slice(0, MAX_CANDIDATES);
 	}
-	return shortlisted.map(([, span]) => span);
+	return { ranked: ranked.map(([, span]) => span), known: known.size };
 }
 
 /** A product that keeps releasing is one entity: its versions, tiers and sizes are not entities of their own. */
@@ -662,7 +723,7 @@ export async function extractResourceEntities(
 	if (!text) return [];
 	const chunks = await Promise.all(textChunks(text).map((chunk) => findNames(chunk, env)));
 	const spans = collectSpans(chunks, text.slice(0, LEAD_LENGTH).toLowerCase());
-	const shortlisted = await attachCandidates(spans, env);
+	const { ranked: shortlisted, known } = await attachCandidates(spans, text, env);
 	const link = await settleSpans(shortlisted, text, env, processingId);
 	const entities = collectEntities(shortlisted);
 	console.info({
@@ -671,6 +732,7 @@ export async function extractResourceEntities(
 		processing_id: processingId,
 		latency_ms: Math.round(performance.now() - startedAt),
 		names: spans.size,
+		known_names: known,
 		questions: link.questions,
 		ner_tokens: chunks.reduce((sum, { tokens }) => sum + tokens, 0),
 		link_tokens: link.tokens,
