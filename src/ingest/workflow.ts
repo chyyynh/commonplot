@@ -2,7 +2,6 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
 import { stagePaperPage } from '../acquire/paper/pdf';
-import { stageResourceReferences } from '../acquire/paper/references';
 import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
@@ -369,12 +368,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						);
 						return leads.map(({ workflowId }) => workflowId);
 					}),
-			},
-			{
-				// Crossref fills in the citations that name no work.
-				name: 'references',
-				when: persistence.kind === 'paper' && written && !!hosted.references?.some(({ doi, arxivId }) => !doi && !arxivId),
-				run: () => stageResourceReferences(this.env, step, resourceId),
 			},
 			{
 				// The card of a paper or a document shows its first page, whatever image its site gave it.
