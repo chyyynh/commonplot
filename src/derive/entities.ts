@@ -767,7 +767,12 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
 		same: same.map(({ name }) => name),
 		different: candidates.filter((candidate) => !same.includes(candidate)).map(({ name }) => name),
 	});
-	const [winner, ...losers] = [{ id: entity.id, name: entity.name, uses: entity.uses }, ...same].sort((a, b) => b.uses - a.uses);
+	// A person written in full keeps the name over one word for them, however much more the word is used: the word
+	// moves to the full name's aliases, so a text naming only "Biden" links to Joe Biden. Otherwise the more used stays.
+	const fullPerson = (candidate: { name: string; type: EntityType }) => candidate.type === 'person' && !isOneWordName(candidate.name);
+	const [winner, ...losers] = [{ id: entity.id, name: entity.name, type: entity.type, uses: entity.uses }, ...same].sort(
+		(a, b) => Number(fullPerson(b)) - Number(fullPerson(a)) || b.uses - a.uses,
+	);
 	let merged = 0;
 	for (const loser of losers)
 		if (await mergeEntities(db, loser.id, winner.id)) {
