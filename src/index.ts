@@ -9,7 +9,6 @@ import { matchEntities } from './derive/entities';
 import { rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
 import { admitRequests, reconcileRequests } from './ingest/requests';
-import { cleanStoredArticle } from './judge/boilerplate';
 import { deleteOwnedImages } from './lib/image-rehosting';
 import { runMonitors } from './monitors';
 import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
@@ -118,14 +117,6 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 			]),
 		);
 		return leads[0]?.workflowId ?? null;
-	}
-
-	/**
-	 * Cleans a stored article of what its site added to the page, from the text it has, for one that arrived before
-	 * acquisition did so. Reports the blocks asked about and removed; its cards stay, and its translations lose the same blocks.
-	 */
-	cleanResource(resourceId: string) {
-		return cleanStoredArticle(this.env, z.uuid().parse(resourceId));
 	}
 
 	/**

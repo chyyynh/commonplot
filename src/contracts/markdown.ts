@@ -744,3 +744,30 @@ function groupCites(node: Parents): void {
 	flush();
 	node.children = children as PhrasingContent[];
 }
+
+const EXCERPT_MAX_CHARS = 280;
+
+/** Clips plain prose to at most `maxChars`, without splitting a trailing Latin word. */
+export function clipExcerpt(text: string | null | undefined, maxChars = EXCERPT_MAX_CHARS): string | null {
+	const cleaned = cleanText(text);
+	if (!cleaned) return null;
+	if (cleaned.length <= maxChars) return cleaned;
+	const slice = cleaned.slice(0, maxChars);
+	const trimmed = /[\p{Script=Latin}\p{Nd}]$/u.test(slice) ? slice.replace(/\s+\S*$/, '') || slice : slice;
+	return `${trimmed.replace(/[\s,;:—–-]+$/, '')}…`;
+}
+
+/** Opening plain prose of a body tree, skipping headings, figures, embeds and code blocks. */
+export function excerptOf(tree: Root, maxChars = EXCERPT_MAX_CHARS): string | null {
+	const parts: string[] = [];
+	let length = 0;
+	for (const block of tree.children) {
+		if (block.type !== 'paragraph' && block.type !== 'blockquote') continue;
+		const text = cleanText(toString(block, { includeImageAlt: false }));
+		if (!text) continue;
+		parts.push(text);
+		length += text.length + 1;
+		if (length > maxChars) break;
+	}
+	return clipExcerpt(parts.length ? parts.join(' ') : toString(tree, { includeImageAlt: false }), maxChars);
+}

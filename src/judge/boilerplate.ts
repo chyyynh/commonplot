@@ -1,11 +1,8 @@
 // What a site adds to its article pages (a subscription prompt, an author bio, a copyright line) is not the article:
-// candidate selection, Jev judgement, tree cleanup, and in-place cleaning of stored articles.
+// candidate selection, Jev questions and tree cleanup, which the ingest's one Jev pass asks with the rest.
 import type { Nodes, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
-import type { ResourceKind } from '../contracts/resource-kinds';
-import { askJev, type JevNoulQuestion } from '../lib/jev';
-import { withCoreDb } from '../store/db';
-import { loadStoredBody, replaceStoredBody } from '../store/resources';
+import type { JevNoulQuestion } from '../lib/jev';
 
 /**
  * What a site puts ahead of an article comes first: a subscription notice, a sponsor, where the newsletter it ran in
@@ -58,12 +55,6 @@ export function boilerplateCandidates(tree: Root): Array<{ index: number; text: 
 		.slice(0, MAX_ASKED_BLOCKS);
 }
 
-/** What Jev reads beside the questions: the title, then the article. */
-function boilerplateState(title: string | null, tree: Root): string {
-	const body = tree.children.map((node) => squash(toString(node))).filter(Boolean);
-	return [title, ...body].filter(Boolean).join('\n\n').slice(0, BOILERPLATE_STATE_CHARS);
-}
-
 /**
  * Asked of one block; the answer is the probability that it is the article's own. The wording is the one
  * `BOILERPLATE_MAX_OWN` was measured on: naming captions as the article's own raised every answer and lost most of what
@@ -102,48 +93,4 @@ export function withoutBlocks(tree: Root, indexes: readonly number[]): Root | nu
 	const kept = tree.children.filter((_, index) => !gone.has(index));
 	if (chars(kept) < chars(tree.children) * (1 - MAX_REMOVED_SHARE)) return null;
 	return { ...tree, children: kept };
-}
-
-/** What one cleaning asked and found: the blocks Jev was asked about, and the indexes of those it is sure the site added. */
-type Boilerplate = Readonly<{ asked: number; removed: number[] }>;
-
-/** Asks Jev about an article's suspect blocks, each its own question. */
-async function findBoilerplate(env: CoreEnv, title: string | null, tree: Root, processingId: string): Promise<Boilerplate> {
-	const candidates = boilerplateCandidates(tree);
-	if (!candidates.length) return { asked: 0, removed: [] };
-	const { answers, model } = await askJev(
-		env,
-		{ feature: 'resource-boilerplate', processing_id: processingId },
-		boilerplateState(title, tree),
-		boilerplateQuestions(candidates),
-	);
-	const removed = removedBlockIndexes(candidates, answers);
-	console.info({
-		tag: 'IDENTIFY',
-		event: 'boilerplate_judged',
-		processing_id: processingId,
-		model: model ?? null,
-		asked: candidates.length,
-		removed: removed.length,
-	});
-	return { asked: candidates.length, removed };
-}
-
-/** Only an article carries a site's furniture: a post, a paper, a video or a file is its own text. */
-const hasBoilerplate = (resource: { kind: ResourceKind }) => resource.kind === 'blog';
-
-/**
- * Cleans a stored article where it is, without acquiring it again: what its site added to the page leaves its body
- * and its translations, and its search document follows.
- */
-export async function cleanStoredArticle(env: CoreEnv, resourceId: string): Promise<{ asked: number; removed: number }> {
-	const stored = await withCoreDb(env, (db) => loadStoredBody(db, resourceId));
-	if (!stored || !hasBoilerplate(stored)) return { asked: 0, removed: 0 };
-	const found = await findBoilerplate(env, stored.title, stored.tree, `clean-${resourceId}`);
-	const tree = withoutBlocks(stored.tree, found.removed);
-	if (!tree) return { asked: found.asked, removed: 0 };
-	const written = await withCoreDb(env, (db) => replaceStoredBody(db, resourceId, stored.revision, tree, found.removed));
-	if (!written) return { asked: found.asked, removed: 0 };
-	await env.RESOURCE_SEARCH_SYNC_QUEUE.send({ resourceId });
-	return { asked: found.asked, removed: found.removed.length };
 }

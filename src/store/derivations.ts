@@ -1,26 +1,19 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
-import type { ContentTranslationLang, SummaryLang } from '../contracts/languages';
+import type { ContentTranslationLang } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
-import { RESOURCE_KIND_NAMES, RESOURCE_KINDS, type ResourceKind, type ResourcePlatform } from '../contracts/resource-kinds';
+import { RESOURCE_KIND_NAMES, RESOURCE_KINDS, type ResourceKind } from '../contracts/resource-kinds';
 import { contentTranslationState, isTranslatable, MAX_AUTOMATIC_CONTENT_CHARACTERS } from '../contracts/resource-language';
 import type { TranslatedContent } from '../derive/translation';
 import { READABLE_ORIGINAL_SQL } from './db';
 import { replaceResourceEntities, type ResourceEntity } from './entities';
 
 /**
- * What Core derives from an original after it is written; each lands, fails and retries on its own. A `summary` row is
- * the Resource's card in its language, `{ title?, summary }`: every titled Resource has one in each summary language,
- * and its title is there unless the original is already in that language. A `translation` row is the content alone,
- * written by its own Workflow where content translates automatically or a reader asked for it.
+ * What Core derives from an original after it is written; each lands, fails and retries on its own. An `entities` row
+ * extracts named entities; a `translation` row holds the translated title, excerpt (`summary`) and content (`tree`).
  */
-export type Derivation = Readonly<
-	{ kind: 'summary'; lang: SummaryLang } | { kind: 'entities'; lang: '' } | { kind: 'translation'; lang: ContentTranslationLang }
->;
-
-/** A `summary` row's text. */
-export type SummaryCard = Readonly<{ title?: string; summary: string }>;
+export type Derivation = Readonly<{ kind: 'entities'; lang: '' } | { kind: 'translation'; lang: ContentTranslationLang }>;
 
 /** In a re-opened derivation's upsert: the text it has stays only while it read the same revision. */
 const KEEP_TEXT_OF_SAME_REVISION_SQL = sql`title = CASE WHEN current.revision = EXCLUDED.revision THEN current.title END,
@@ -53,24 +46,21 @@ const MAX_DERIVATION_ATTEMPTS = 5;
 const MAX_RUNNING_TRANSLATIONS = 200;
 
 /**
- * In the transaction that writes an original: opens the cards, entities and translations it needs (automatic ones and
- * any language a reader already paid for); obsolete derivations for an existing row were already pruned by the write's
- * clear CTE. Inline cards/entities get a `DERIVATION_LEASE` grace window before the sweep retries them; translations
- * are due immediately.
+ * In the transaction that writes an original: opens `entities` and any translations it needs (automatic ones and any
+ * language a reader already paid for); obsolete derivations for an existing row were already pruned by the write's
+ * clear CTE. Inline `entities` gets a `DERIVATION_LEASE` grace window before the sweep retries it; translations are
+ * due immediately.
  */
 export async function syncDerivations(
 	tx: NodePgDatabase,
 	resourceId: string,
-	base: readonly Derivation[],
 	automaticLangs: readonly ContentTranslationLang[],
 	translatableLangs: readonly ContentTranslationLang[],
 	existing: boolean,
 ) {
-	const baseKinds = base.map(({ kind }) => kind);
-	const baseLangs = base.map(({ lang }) => lang);
 	const { rows } = await tx.execute<{ kind: Derivation['kind']; lang: string }>(sql`
 		WITH required AS (
-			SELECT kind, lang FROM unnest(${sql.param(baseKinds)}::text[], ${sql.param(baseLangs)}::text[]) AS base(kind, lang)
+			SELECT 'entities'::text AS kind, ''::text AS lang
 			UNION
 			SELECT 'translation', lang
 			FROM resources resource
@@ -98,19 +88,19 @@ export async function syncDerivations(
 		RETURNING kind, lang
 	`);
 	return {
-		derivations: rows.flatMap((row) => (row.kind !== 'translation' ? [row as Exclude<Derivation, { kind: 'translation' }>] : [])),
+		deriveEntities: rows.some((row) => row.kind === 'entities'),
 		pendingTranslations: rows.flatMap((row) => (row.kind === 'translation' ? [row.lang as ContentTranslationLang] : [])),
 	};
 }
 
-/** Pending derivations for `revision` (inline summaries/entities and due translations), read on persistence replay. */
+/** Pending derivations for `revision` (inline entities and due translations), read on persistence replay. */
 export async function pendingDerivations(tx: NodePgDatabase, resourceId: string, revision: number) {
 	const { rows } = await tx.execute<{ kind: Derivation['kind']; lang: string }>(sql`
 		SELECT kind, lang FROM resource_derivations
 		WHERE resource_id = ${resourceId}::uuid AND revision = ${revision} AND status = 'pending'
 	`);
 	return {
-		derivations: rows.flatMap((row) => (row.kind !== 'translation' ? [row as Exclude<Derivation, { kind: 'translation' }>] : [])),
+		deriveEntities: rows.some((row) => row.kind === 'entities'),
 		pendingTranslations: rows.flatMap((row) => (row.kind === 'translation' ? [row.lang as ContentTranslationLang] : [])),
 	};
 }
@@ -123,31 +113,17 @@ export async function completeTranslation(
 	lang: ContentTranslationLang,
 	translation: TranslatedContent | null = null,
 ): Promise<boolean> {
-	const tree = translation ? JSON.stringify(translation) : null;
+	const tree = translation ? JSON.stringify(translation.tree) : null;
 	const { rows } = await db.execute<{ kind: string }>(sql`
 		UPDATE resource_derivations derivation SET
 			status = 'done',
+			title = CASE WHEN ${translation !== null}::boolean THEN ${translation?.title ?? null} ELSE derivation.title END,
+			summary = CASE WHEN ${translation !== null}::boolean THEN ${translation?.excerpt ?? null} ELSE derivation.summary END,
 			tree = CASE WHEN ${translation !== null}::boolean THEN ${tree}::jsonb ELSE derivation.tree END,
 			retry_at = NULL, error = NULL, updated_at = NOW()
 		FROM resources resource
 		WHERE derivation.resource_id = ${resourceId}::uuid
 		  AND derivation.kind = 'translation' AND derivation.lang = ${lang}
-		  AND derivation.revision = ${revision} AND derivation.status <> 'done'
-		  AND resource.id = derivation.resource_id AND resource.revision = ${revision}
-		RETURNING derivation.kind
-	`);
-	return rows.length > 0;
-}
-
-/** Records a card for `revision` in one round trip; false when replaced or already settled. */
-export async function completeSummary(db: NodePgDatabase, resourceId: string, revision: number, lang: SummaryLang, card: SummaryCard) {
-	const { rows } = await db.execute<{ kind: string }>(sql`
-		UPDATE resource_derivations derivation SET
-			status = 'done', title = ${card.title ?? null}, summary = ${card.summary},
-			retry_at = NULL, error = NULL, updated_at = NOW()
-		FROM resources resource
-		WHERE derivation.resource_id = ${resourceId}::uuid
-		  AND derivation.kind = 'summary' AND derivation.lang = ${lang}
 		  AND derivation.revision = ${revision} AND derivation.status <> 'done'
 		  AND resource.id = derivation.resource_id AND resource.revision = ${revision}
 		RETURNING derivation.kind
@@ -239,18 +215,13 @@ export async function claimDueDerivations(db: NodePgDatabase, limit: number): Pr
 			SELECT due.resource_id, due.kind, due.lang
 			FROM resource_derivations due
 			JOIN resources resource ON resource.id = due.resource_id AND resource.revision = due.revision
-			WHERE due.status <> 'done' AND due.retry_at <= NOW() AND due.attempts < ${MAX_DERIVATION_ATTEMPTS}
+			WHERE due.status <> 'done' AND due.kind <> 'summary' AND due.retry_at <= NOW() AND due.attempts < ${MAX_DERIVATION_ATTEMPTS}
 			  AND (due.kind <> 'translation' OR (due.resource_id, due.lang) IN (
 			    SELECT waiting.resource_id, waiting.lang
 			    FROM resource_derivations waiting
 			    JOIN resources translated ON translated.id = waiting.resource_id AND translated.revision = waiting.revision
 			    WHERE waiting.kind = 'translation' AND waiting.status <> 'done'
 			      AND waiting.retry_at <= NOW() AND waiting.attempts < ${MAX_DERIVATION_ATTEMPTS}
-			      -- A translation reads its language's card for the names to keep, so it waits while that card is being written.
-			      AND NOT EXISTS (
-			        SELECT 1 FROM resource_derivations card
-			        WHERE card.resource_id = waiting.resource_id AND card.kind = 'summary' AND card.lang = waiting.lang AND card.status = 'pending'
-			      )
 			    ORDER BY waiting.retry_at
 			    LIMIT GREATEST(0, ${MAX_RUNNING_TRANSLATIONS} - (
 			      SELECT count(*) FROM resource_derivations running
@@ -267,30 +238,24 @@ export async function claimDueDerivations(db: NodePgDatabase, limit: number): Pr
 	return rows;
 }
 
-/** More than any derivation reads (a summary 10k, entities 20k), so a long original never bloats the step's checkpoint. */
+/** Maximum characters entity extraction reads, so a long original never bloats the step's checkpoint. */
 const DERIVATION_SOURCE_MAX_CHARS = 20_000;
 
-/** What a derivation reads from a stored original. */
+/** What entity extraction reads from a stored original. */
 export type DerivationSource = Readonly<{
-	kind: ResourceKind;
-	resourcePlatform: ResourcePlatform | null;
-	originalLang: string;
 	source: string;
 	/** The byline's names in order. */
 	byline: string[];
 	title: string | null;
-	/** What the source said about itself; a hint for a summary, never one. */
-	description: string | null;
 	content: string;
 }>;
 
-/** The stored original a derivation reads, while it is still at `revision`. */
+/** The stored original entity extraction reads, while it is still at `revision`. */
 export async function loadDerivationSource(db: NodePgDatabase, resourceId: string, revision: number) {
 	const { rows } = await db.execute<Omit<DerivationSource, 'content'> & { tree: Root | null }>(sql`
-		SELECT resource.kind, resource.resource_platform AS "resourcePlatform", resource.original_lang AS "originalLang",
-		       COALESCE(resource.source_name, '') AS source,
+		SELECT COALESCE(resource.source_name, '') AS source,
 		       ARRAY(SELECT entry ->> 'name' FROM jsonb_array_elements(resource.byline) WITH ORDINALITY AS item(entry, pos) ORDER BY item.pos) AS byline,
-		       resource.title, resource.description, body.tree
+		       resource.title, body.tree
 		FROM resources resource
 		LEFT JOIN resource_content body ON body.resource_id = resource.id
 		WHERE resource.id = ${resourceId}::uuid AND resource.revision = ${revision}
@@ -301,11 +266,11 @@ export async function loadDerivationSource(db: NodePgDatabase, resourceId: strin
 	return { ...source, content: tree ? stringifyMarkdown(tree).slice(0, DERIVATION_SOURCE_MAX_CHARS) : '' };
 }
 
-/** What an import shows for the cards and content translations of `revision`: running while one is open, failed once one failed. */
+/** What an import shows for the content translations of `revision`: running while one is open, failed once one failed. */
 export async function importProgress(db: NodePgDatabase, resourceId: string, revision: number): Promise<'running' | 'failed' | null> {
 	const { rows } = await db.execute<{ status: 'pending' | 'done' | 'failed' }>(sql`
 		SELECT status FROM resource_derivations
-		WHERE resource_id = ${resourceId}::uuid AND kind IN ('summary', 'translation') AND revision = ${revision}
+		WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND revision = ${revision}
 	`);
 	const states = rows.map(({ status }) => status);
 	return states.includes('pending') ? 'running' : states.includes('failed') ? 'failed' : null;
@@ -320,18 +285,14 @@ export async function loadResourceTranslationInput(db: NodePgDatabase, resourceI
 		id: string;
 		kind: ResourceKind;
 		originalLang: string;
-		title: string;
-		summary: string | null;
+		title: string | null;
 		tree: Root | null;
 	}>(sql`
 		SELECT resource.id::text, resource.kind, resource.original_lang AS "originalLang",
-		       COALESCE(NULLIF(BTRIM(card.title), ''), resource.title, '') AS title,
-		       card.summary,
+		       NULLIF(BTRIM(resource.title), '') AS title,
 		       original.tree
 		FROM resources resource
 		LEFT JOIN resource_content original ON original.resource_id = resource.id
-		LEFT JOIN resource_derivations card
-		  ON card.resource_id = resource.id AND card.kind = 'summary' AND card.lang = ${lang} AND card.status = 'done'
 		WHERE resource.id = ${resourceId}::uuid AND resource.revision = ${revision}
 	`);
 	const row = rows[0];

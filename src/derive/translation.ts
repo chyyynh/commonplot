@@ -11,8 +11,8 @@ import { autolinkLiterals, isProseBlock, type ProseBlock } from '../contracts/ma
 import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../lib/ai-model';
 import { errorMessage } from '../lib/response';
 
-/** A content translation, as the mdast tree of its original with each block translated. */
-export type TranslatedContent = Root;
+/** A content translation: the translated title (when titled), excerpt, and mdast tree with each block translated. */
+export type TranslatedContent = Readonly<{ title: string | null; excerpt: string | null; tree: Root }>;
 
 // Batches are sized by source length (about 1k source tokens) so a response stays far below its cap.
 // Small batches, since a batch takes as long as its output and the batches run side by side.
@@ -314,21 +314,34 @@ function visitNode(node: Nodes, heading: string | null, accumulator: PlanAccumul
 	}
 }
 
+const TITLE_SEGMENT_ID = 'title';
+
 /** The plan works on its own copy of `source`, whose blocks its targets name and `compileTranslation` fills. */
-function planTranslation(source: Root, maxBatchCharacters: number) {
+function planTranslation(source: Root, title: string | null, maxBatchCharacters: number) {
 	const tree = structuredClone(source);
 	const accumulator: PlanAccumulator = { segments: [], targets: [] };
+	const trimmedTitle = title?.trim() || null;
+	if (trimmedTitle && isTranslatableProse(trimmedTitle)) {
+		accumulator.segments.push({
+			atoms: {},
+			context: 'Document title',
+			id: TITLE_SEGMENT_ID,
+			inlines: {},
+			text: trimmedTitle,
+		});
+	}
 	visitNode(tree, null, accumulator);
 	return {
 		batches: batchSegments(accumulator.segments, maxBatchCharacters),
 		segments: accumulator.segments,
 		tree,
 		targets: accumulator.targets,
+		hasTitle: accumulator.segments[0]?.id === TITLE_SEGMENT_ID,
 	};
 }
 
 /** The plan's tree with every verified segment written into its block. */
-function compileTranslation(plan: ReturnType<typeof planTranslation>, translations: SegmentTranslations): TranslatedContent {
+function compileTranslation(plan: ReturnType<typeof planTranslation>, translations: SegmentTranslations): Root {
 	const segments = new Map(plan.segments.map((segment) => [segment.id, segment]));
 	for (const target of plan.targets) {
 		const children: PhrasingContent[] = [];
@@ -349,11 +362,8 @@ function compileTranslation(plan: ReturnType<typeof planTranslation>, translatio
 
 // The document
 
-/**
- * A document's tree; its title and summary in the target language give the model the topic and the names to keep,
- * and `id` labels calls, logs and checkpoints.
- */
-type TranslationDocument = Readonly<{ id: string; title: string; summary: string | null; tree: Root }>;
+/** A document's title and tree; `id` labels calls, logs and checkpoints. */
+type TranslationDocument = Readonly<{ id: string; title: string | null; tree: Root }>;
 
 // A translation waits on its slowest batch, so most documents send every batch at once.
 const TRANSLATION_CONCURRENCY = 40;
@@ -363,7 +373,6 @@ export const failureReason = (error: unknown): string => (error instanceof Error
 
 // Content: checkpointed segment batches
 
-const DOCUMENT_SUMMARY_CONTEXT_CHARACTERS = 600;
 const MAX_TRANSLATION_OUTPUT_TOKENS = 12_000;
 
 /** Taiwan's written Chinese: what a zh-Hant translation adds to the shared contract. */
@@ -385,8 +394,8 @@ Input contract:
 - Each segment is one complete heading, paragraph or table cell, or one sentence-bounded slice of a very long paragraph; text is the original to translate
 - Paired tags such as <1>…</1> in text mark the span of a link, bold, italic or strikethrough; placeholders such as {{1}} stand for code, formulas, images, line breaks, URLs or other inline content Core keeps
 - atoms describe some placeholders, only to help understand the sentence; they are not part of the translation
-- document is the whole document's title and summary, usually already translated; context is only for translation decisions and is not part of the translation
-- The document is translated in several batches; take the subject from document, and give people, organizations and terms one rendering throughout, reusing any rendering document already uses
+- document is the whole document's original title; context is only for translation decisions and is not part of the translation
+- The document is translated in several batches; take the subject from document and keep people, organizations and terms consistent throughout
 
 Translation rules:
 - Understand each segment as a whole paragraph and rebuild its sentences in natural ${name} word order; never translate word by word
@@ -455,10 +464,7 @@ async function translateBatch(
 		{
 			prompt: `${JSON.stringify({
 				...target.locale,
-				document: {
-					title: document.title,
-					summary: document.summary?.slice(0, DOCUMENT_SUMMARY_CONTEXT_CHARACTERS) || null,
-				},
+				...(document.title ? { document: { title: document.title } } : {}),
 				segments: batch.segments.map(({ atoms, context, id, text }) => ({
 					id,
 					...(context ? { context } : {}),
@@ -521,7 +527,7 @@ async function translateDurableBatch(
 ): Promise<SegmentTranslations> {
 	const resourceId = document.id;
 	const result = await step.do(
-		`translate-${lang.toLowerCase()}-markdown-${batch.id}-v21`,
+		`translate-${lang.toLowerCase()}-markdown-${batch.id}-v22`,
 		{ retries: { limit: 3, delay: aiRetryDelay, backoff: 'constant' }, timeout: '300 seconds' },
 		async (): Promise<BatchTranslations> => {
 			try {
@@ -580,7 +586,7 @@ async function translateDurableBatch(
  */
 export async function translateContent(document: TranslationDocument, lang: ContentTranslationLang, env: CoreEnv, step: WorkflowStep) {
 	const { id: resourceId } = document;
-	const plan = planTranslation(document.tree, MAX_BATCH_CHARACTERS);
+	const plan = planTranslation(document.tree, document.title, MAX_BATCH_CHARACTERS);
 	console.info({
 		tag: 'RESOURCE_TRANSLATION',
 		event: 'translation_planned',
@@ -618,5 +624,8 @@ export async function translateContent(document: TranslationDocument, lang: Cont
 		// What the model wrote, in segment text.
 		translated_characters: Object.values(translations).join('').length,
 	});
-	return compileTranslation(plan, translations);
+	return {
+		title: plan.hasTitle ? translations[TITLE_SEGMENT_ID]?.trim() || null : null,
+		tree: compileTranslation(plan, translations),
+	};
 }

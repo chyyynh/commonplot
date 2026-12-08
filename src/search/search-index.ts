@@ -2,7 +2,7 @@ import { inArray, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
 import { z } from 'zod';
-import { SUMMARY_LANGS } from '../contracts/languages';
+import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { RESOURCE_KIND_NAMES, type ResourceKind } from '../contracts/resource-kinds';
 import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
@@ -60,16 +60,12 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 		           ORDER BY (translation.lang = resource.original_lang) DESC, translation.lang
 		         )
 		         FROM (
-		           SELECT resource.original_lang AS lang, resource.title,
-		                  (SELECT derivation.summary FROM resource_derivations derivation
-		                   WHERE derivation.resource_id = resource.id AND derivation.kind = 'summary'
-		                     AND derivation.lang = resource.original_lang AND derivation.status = 'done') AS summary
+		           SELECT resource.original_lang AS lang, resource.title, resource.excerpt AS summary
 		           UNION ALL
-		           -- Each other summary language's card: its title, or the original's where the card keeps that.
-		           SELECT card.lang, COALESCE(NULLIF(BTRIM(card.title), ''), resource.title), card.summary
-		           FROM resource_derivations card
-		           WHERE card.resource_id = resource.id AND card.kind = 'summary' AND card.status = 'done'
-		             AND card.lang <> resource.original_lang AND ${inArray(sql`card.lang`, SUMMARY_LANGS)}
+		           SELECT tr.lang, COALESCE(NULLIF(BTRIM(tr.title), ''), resource.title), tr.summary
+		           FROM resource_derivations tr
+		           WHERE tr.resource_id = resource.id AND tr.kind = 'translation' AND tr.status = 'done'
+		             AND tr.lang <> resource.original_lang AND ${inArray(sql`tr.lang`, CONTENT_TRANSLATION_LANGS)}
 		         ) translation
 		       ), '[]'::jsonb) AS translations,
 		       (SELECT body.tree FROM resource_content body WHERE body.resource_id = resource.id) AS tree,
@@ -95,9 +91,9 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 /** Compact fingerprint of everything indexed for `resource`, so post-sync checks never reload full bodies. */
 const SEARCH_FINGERPRINT_SQL = sql`MD5(jsonb_build_array(
 	resource.kind, resource.revision, resource.updated_at, resource.published_date, resource.source_name, resource.subject_resource_id,
-	(SELECT jsonb_agg(jsonb_build_array(card.lang, card.updated_at) ORDER BY card.lang)
-	 FROM resource_derivations card
-	 WHERE card.resource_id = resource.id AND card.kind = 'summary' AND card.status = 'done' AND ${inArray(sql`card.lang`, SUMMARY_LANGS)})
+	(SELECT jsonb_agg(jsonb_build_array(tr.lang, tr.updated_at) ORDER BY tr.lang)
+	 FROM resource_derivations tr
+	 WHERE tr.resource_id = resource.id AND tr.kind = 'translation' AND tr.status = 'done' AND ${inArray(sql`tr.lang`, CONTENT_TRANSLATION_LANGS)})
 )::text)`;
 
 /**

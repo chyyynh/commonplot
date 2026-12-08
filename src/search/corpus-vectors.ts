@@ -113,7 +113,11 @@ function documentText(document: SearchDocument) {
 			.filter(Boolean)
 			.join('\n'),
 	);
-	const text = clip([head, titled ? oneLine(document.source) : oneLine(content), ...summaries].filter(Boolean).join('\n\n'));
+	const text = clip(
+		[head, titled ? oneLine(document.source) : oneLine(content), ...summaries, ...(titled ? [oneLine(content)] : [])]
+			.filter(Boolean)
+			.join('\n\n'),
+	);
 	if (!text) throw new Error(`Search document ${document.id} has no text`);
 	return { text, head, titled, content };
 }

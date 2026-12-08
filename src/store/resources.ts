@@ -8,8 +8,8 @@ import type { NormalizedResource } from '../acquire/normalize';
 import type { AcquisitionInput } from '../acquire/types';
 import { numberBlocks } from '../contracts/block-ids';
 import { type HostedPreview, normalizedResourceImageUrl, PAPER_PAGE_SIZE } from '../contracts/image-mapping';
-import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang, SUMMARY_LANGS } from '../contracts/languages';
-import { stringifyMarkdown } from '../contracts/markdown';
+import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
+import { clipExcerpt, excerptOf, stringifyMarkdown } from '../contracts/markdown';
 import { canonicalPaperUrl, paperIdentifiersFromIdentity } from '../contracts/paper-identity';
 import { ResourceIdentifiersSchema } from '../contracts/resource';
 import {
@@ -24,22 +24,18 @@ import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
 import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
-import { type Derivation, pendingDerivations, syncDerivations } from './derivations';
+import { pendingDerivations, syncDerivations } from './derivations';
 import { normalizeEntityName } from './entities';
 import { fulfillRequests } from './requests';
 
 /** What persistence writes: the normalized Resource, its hosted images, and its quality score (null when not judged). */
 type HostedResource = NormalizedResource & HostedPreview & Readonly<{ qualityScore: number | null }>;
 
-/**
- * A draft writes an original only where none is readable yet. An existing Resource is
- * reacquired under a fencing token from `claimAcquisitionFence`: only a token newer than the
- * last committed one may replace its original, so an older attempt that finishes later loses.
- */
+/** A draft writes an original only where none is readable yet; an existing Resource is reacquired under its single active lead. */
 export type ResourcePersistenceTarget =
 	/** `id` is the one a new row takes, which its images are already kept under; `uploadId` is the stored object of an upload that identified this draft. */
 	| Readonly<{ kind: 'draft'; id: string; uploadId?: string }>
-	| Readonly<{ kind: 'existing'; resourceId: string; fence: number; force?: boolean; rederive?: boolean }>
+	| Readonly<{ kind: 'existing'; resourceId: string; force?: boolean; rederive?: boolean }>
 	/** An unidentified upload's file Resource, which Core writes with its stored object's id. */
 	| Readonly<{ kind: 'upload'; objectId: string }>;
 
@@ -51,7 +47,6 @@ type StoredResource = Readonly<{
 	id: string;
 	hasOriginal: boolean;
 	originalChars: number;
-	committedSeq: number;
 	subjectResourceId: string | null;
 	revision: number;
 	kind: ResourceKind;
@@ -69,8 +64,8 @@ type LockedRoot = StoredResource &
 		hasTranscript: boolean;
 	}>;
 
-/** A write replaced the original, a degraded reacquisition kept the stored one, or a newer attempt had already committed. */
-type PersistOutcome = 'written' | 'kept' | 'superseded';
+/** A write replaced the original, or a degraded reacquisition / duplicate draft kept the stored one. */
+type PersistOutcome = 'written' | 'kept';
 
 /** Use the same candidates for admission, canonical persistence, and subject attachment. */
 async function findResourceCandidates(
@@ -122,7 +117,6 @@ async function lockResourceIfAny(db: NodePgDatabase, resourceId: string, include
 		       COALESCE((${kindWhere(sql`resource.kind`, 'titled', false)} OR BTRIM(resource.title) <> '') AND body.resource_id IS NOT NULL, false)
 		         AS "hasOriginal",
 		       COALESCE(body.characters, 0) AS "originalChars",
-		       resource.committed_seq AS "committedSeq",
 		       resource.revision
 		       ${
 							includeBody
@@ -166,18 +160,16 @@ async function writeCanonicalResource(
 	root: LockedRoot | null,
 	rederive: boolean,
 	subjectResourceId: string | null,
-	fence: number | null,
 	requestId: string,
 	storedObjectId: string | null,
 	backfillLinks: boolean,
-): Promise<{ stored: StoredResource; derivations: Derivation[] }> {
+): Promise<StoredResource> {
 	const existing = root !== null;
-	const derivations = originalDerivations(resource.kind);
 	const translatableLangs = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(resource, lang));
 	const columns = sql`
-		kind, resource_platform, source_name, title, description, url, file_type, pdf_hash, original_lang, published_date,
+		kind, resource_platform, source_name, title, excerpt, url, file_type, pdf_hash, original_lang, published_date,
 		og_image_url, og_image_width, og_image_height, kind_metadata, byline, subject_resource_id, revision, quality_score,
-		scraped_date, updated_at
+		updated_at
 	`;
 	// A block the stored body already holds keeps its ID; the row is locked, so no other write numbers it meanwhile.
 	const previousBody =
@@ -186,8 +178,6 @@ async function writeCanonicalResource(
 		const hasTranscript = Boolean(resource.kindMetadata && 'hasTranscript' in resource.kindMetadata && resource.kindMetadata.hasTranscript);
 		if (resource.resourcePlatform === 'youtube' && root.hasTranscript && !hasTranscript)
 			throw new NonRetryableError('YouTube reacquisition returned no captions for an existing transcript');
-		const baseKinds = derivations.map(({ kind }) => kind);
-		const baseLangs = derivations.map(({ lang }) => lang);
 		// Clear what the write CTE replaces (plus obsolete derivations) in one statement: the CTE's inserts share one
 		// snapshot with any delete beside them, so they would collide with the rows it removes.
 		await db.execute(sql`
@@ -198,13 +188,11 @@ async function writeCanonicalResource(
 				WHERE resource_id = ${resourceId}::uuid AND scheme = 'url' AND preferred AND value IS DISTINCT FROM ${resource.normalizedUrl}
 			), cleared_links AS (
 				DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid
-			), keep_derivations AS (
-				SELECT kind, lang FROM unnest(${sql.param(baseKinds)}::text[], ${sql.param(baseLangs)}::text[]) AS base(kind, lang)
-				UNION
-				SELECT 'translation', lang FROM unnest(${sql.param(translatableLangs)}::text[]) AS lang
 			), cleared_derivations AS (
 				DELETE FROM resource_derivations
-				WHERE resource_id = ${resourceId}::uuid AND (kind, lang) NOT IN (SELECT kind, lang FROM keep_derivations)
+				WHERE resource_id = ${resourceId}::uuid
+				  AND NOT (kind = 'entities' AND lang = '')
+				  AND NOT (kind = 'translation' AND lang = ANY(${sql.param(translatableLangs)}::text[]))
 			), cleared_authored_only AS (
 				DELETE FROM resource_entities
 				WHERE resource_id = ${resourceId}::uuid AND authored AND NOT mentioned
@@ -225,9 +213,14 @@ async function writeCanonicalResource(
 	const preview = previewForWrite(resource);
 	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
 	const keepsImage = resource.kind === 'paper' || resource.kind === 'document';
+	const body = numberBlocks(resource.tree, previousBody);
+	const tree = JSON.stringify(body.tree);
+	const excerpt = RESOURCE_KINDS[resource.kind].titled
+		? (resource.kind === 'paper' && clipExcerpt(resource.summary)) || excerptOf(body.tree)
+		: null;
 	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal }) => ({ role, name: literal }));
 	const values = sql`
-		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${resource.summary}, ${resource.url},
+		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},
 		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
 		${
 			existing
@@ -238,10 +231,8 @@ async function writeCanonicalResource(
 		},
 		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${JSON.stringify(byline)}::jsonb, ${subjectResourceId}::uuid,
 		${revision},
-		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW(), NOW()
+		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW()
 	`;
-	const body = numberBlocks(resource.tree, previousBody);
-	const tree = JSON.stringify(body.tree);
 	const bibliography: StoredReferenceEntry[] | null = resource.references?.length
 		? resource.references.map((reference, index) => ({ ordinal: index + 1, ...reference }))
 		: null;
@@ -296,10 +287,10 @@ async function writeCanonicalResource(
 				!existing
 					? sql`INSERT INTO resources (id, added_by_user_id, stored_object_id, ${columns})
 					      VALUES (${resourceId}::uuid, ${addedBySql(requestId)}, ${storedObjectId}::uuid, ${values})`
-					: sql`UPDATE resources SET (${columns}) = (${values}), committed_seq = COALESCE(${fence}::integer, committed_seq)
+					: sql`UPDATE resources SET (${columns}) = (${values})
 					      WHERE id = ${resourceId}::uuid`
 			}
-			RETURNING id, kind, url, original_lang, file_type, resource_platform, subject_resource_id, committed_seq, revision
+			RETURNING id, kind, url, original_lang, file_type, resource_platform, subject_resource_id, revision
 		), written_content AS (
 			INSERT INTO resource_content (resource_id, tree, characters, next_block_id, bibliography)
 			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content), ${body.next}::integer,
@@ -373,7 +364,7 @@ async function writeCanonicalResource(
 		SELECT r.id::text, r.kind, r.url, r.original_lang AS "originalLang", r.file_type AS "fileType",
 		       r.resource_platform AS "resourcePlatform", r.subject_resource_id::text AS "subjectResourceId",
 		       true AS "hasOriginal", char_length(${content}::text)::integer AS "originalChars",
-		       r.committed_seq AS "committedSeq", r.revision,
+		       r.revision,
 		       COALESCE((
 		         SELECT jsonb_agg(jsonb_build_object('scheme', stored.scheme, 'value', stored.value, 'holder', stored.resource_id::text))
 		         FROM resource_keys stored
@@ -386,72 +377,7 @@ async function writeCanonicalResource(
 	if (!written) throw new Error(`Resource ${resourceId} was not written`);
 	for (const { scheme, value, holder } of written.heldKeys)
 		console.warn({ tag: 'PERSIST', event: 'resource_duplicate', resource_id: resourceId, holder, scheme, value });
-	return { stored: written, derivations };
-}
-
-/** What an original needs derived besides translations: every titled Resource is summarized in each reader language, whatever its source said about itself. */
-function originalDerivations(kind: ResourceKind): Derivation[] {
-	return [
-		...(RESOURCE_KINDS[kind].titled ? SUMMARY_LANGS.map((lang) => ({ kind: 'summary' as const, lang })) : []),
-		{ kind: 'entities' as const, lang: '' as const },
-	];
-}
-
-/** A stored article's title and body, with the revision they are, for cleaning it where it is. */
-export async function loadStoredBody(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ kind: ResourceKind; title: string | null; revision: number; tree: Root }>(sql`
-		SELECT resource.kind, resource.title, resource.revision, body.tree
-		FROM resources resource JOIN resource_content body ON body.resource_id = resource.id
-		WHERE resource.id = ${resourceId}::uuid
-	`);
-	return rows[0] ?? null;
-}
-
-/**
- * Replaces a stored original's body with `tree`, which is that body without its blocks at `removed`, while it is
- * still at `revision`. The links that left with those blocks go. Its revision stays unchanged so cards and entities
- * remain valid, and each translation at that revision loses the same blocks. False when the original changed meanwhile.
- */
-export async function replaceStoredBody(
-	db: NodePgDatabase,
-	resourceId: string,
-	revision: number,
-	tree: Root,
-	removed: readonly number[],
-): Promise<boolean> {
-	const content = stringifyMarkdown(tree);
-	const remaining = resourceLinks(tree, []).map(({ normalizedUrl }) => normalizedUrl);
-	const blocksBefore = tree.children.length + removed.length;
-	const { rows } = await db.execute<{ id: string }>(sql`
-		WITH updated_resource AS (
-			UPDATE resources SET updated_at = NOW()
-			WHERE id = ${resourceId}::uuid AND revision = ${revision}
-			RETURNING id
-		), updated_content AS (
-			UPDATE resource_content SET (tree, characters) = (${JSON.stringify(tree)}::jsonb, char_length(${content}::text))
-			WHERE resource_id = (SELECT id FROM updated_resource)
-		), pruned_links AS (
-			DELETE FROM resource_links
-			WHERE source_resource_id = (SELECT id FROM updated_resource)
-			  AND kind = 'links_to'
-			  AND normalized_url <> ALL(${sql.param(remaining)}::text[])
-		), updated_translations AS (
-			UPDATE resource_derivations derivation SET
-				tree = jsonb_set(derivation.tree, '{children}', COALESCE((
-					SELECT jsonb_agg(kept.block ORDER BY kept.position)
-					FROM jsonb_array_elements(derivation.tree->'children') WITH ORDINALITY AS kept(block, position)
-					WHERE kept.position - 1 <> ALL(${sql.param([...removed])}::integer[])
-				), '[]'::jsonb)),
-				updated_at = NOW()
-			FROM updated_resource
-			WHERE derivation.resource_id = updated_resource.id
-			  AND derivation.revision = ${revision}
-			  AND derivation.kind = 'translation'
-			  AND jsonb_array_length(derivation.tree->'children') = ${blocksBefore}::integer
-		)
-		SELECT id::text FROM updated_resource
-	`);
-	return rows.length > 0;
+	return written;
 }
 
 /**
@@ -474,14 +400,6 @@ export async function persistResolvedResource(
 		const replayed = await committedPersistence(tx, target, requestId, runId);
 		if (replayed) return replayed;
 		const claim = await claimRow(tx, resource, content.length, target, blobExists);
-		// A newer attempt that already committed did what these requests asked.
-		if (claim.settled)
-			return {
-				...claim.settled,
-				derivations: [],
-				pendingTranslations: [] as ContentTranslationLang[],
-				...(await fulfillRequests(tx, requestId, claim.resourceId, resource.qualityScore)),
-			};
 		const written = await writeOriginal(tx, resource, content, target, claim, requestId);
 		if (!written && resource.extraKeys.length)
 			await tx.execute(sql`
@@ -500,18 +418,17 @@ export async function persistResolvedResource(
 			);
 			fulfilled.carriers.push(...rows.map(({ id }) => id));
 		}
-		const stored = written?.stored ?? claim.root!;
+		const stored = written ?? claim.root!;
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
 		const synced = written
 			? await syncDerivations(
 					tx,
 					claim.resourceId,
-					written.derivations,
 					AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
 					CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
 					claim.root !== null,
 				)
-			: { derivations: [], pendingTranslations: [] as ContentTranslationLang[] };
+			: { deriveEntities: false, pendingTranslations: [] as ContentTranslationLang[] };
 		return {
 			...committed(stored, claim.outcome),
 			...synced,
@@ -541,14 +458,7 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 	const lead = rows[0];
 	if (!lead) return null;
 	const stored = await lockResource(tx, lead.resourceId);
-	const outcome: PersistOutcome =
-		target.kind === 'existing' && stored.committedSeq > target.fence
-			? 'superseded'
-			: target.kind === 'existing' && stored.committedSeq === target.fence
-				? 'written'
-				: lead.written
-					? 'written'
-					: 'kept';
+	const outcome: PersistOutcome = lead.written ? 'written' : 'kept';
 	const settled = await tx.execute<{ id: string; requester: string; status: string; parentResourceId: string | null }>(sql`
 		SELECT settled.id::text, settled.requester, settled.status, settled.parent_resource_id::text AS "parentResourceId"
 		FROM resource_requests lead
@@ -558,7 +468,7 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 	const open =
 		outcome === 'written'
 			? await pendingDerivations(tx, stored.id, stored.revision)
-			: { derivations: [], pendingTranslations: [] as ContentTranslationLang[] };
+			: { deriveEntities: false, pendingTranslations: [] as ContentTranslationLang[] };
 	console.info({ tag: 'PERSIST', msg: 'Replayed a committed write', resource_id: stored.id, run_id: runId, outcome });
 	return {
 		...committed(stored, outcome),
@@ -577,8 +487,6 @@ type RowClaim = Readonly<{
 	root: LockedRoot | null;
 	outcome: PersistOutcome;
 	subjectCandidates: Awaited<ReturnType<typeof findResourceCandidates>>[number];
-	/** Set when a newer attempt already committed, so nothing is written. */
-	settled?: ReturnType<typeof committed>;
 }>;
 
 /** Locks every identity the Resource, its subject, and its account creators are known by, then decides which row it is and whether its original is replaced. */
@@ -623,17 +531,6 @@ async function claimRow(
 	if (target.kind === 'existing' && !root) throw new Error(`Resource ${target.resourceId} was not found`);
 	// Only a draft reaches here without a row: it takes the id its run chose before hosting its images.
 	const resourceId = root?.id ?? existingId ?? (target.kind === 'draft' ? target.id : crypto.randomUUID());
-	const fence = target.kind === 'existing' ? target.fence : null;
-	if (root && fence !== null && root.committedSeq > fence) {
-		console.info({
-			tag: 'PERSIST',
-			msg: 'Superseded by a newer acquisition',
-			resource_id: resourceId,
-			fence,
-			committed: root.committedSeq,
-		});
-		return { resourceId, root, outcome: 'superseded', subjectCandidates, settled: committed(root, 'superseded') };
-	}
 	// An uploaded copy of a paper also replaces a stored original it far outgrows, such as an abstract.
 	const outcome: PersistOutcome =
 		target.kind === 'upload' ||
@@ -646,8 +543,7 @@ async function claimRow(
 }
 
 /**
- * Writes the original where the claim replaces it, returning the derivations other than translations that it needs; a
- * kept paper still gains the new version's identifiers and PDF, and needs none.
+ * Writes the original where the claim replaces it; a kept paper still gains the new version's identifiers and PDF.
  */
 async function writeOriginal(
 	tx: NodePgDatabase,
@@ -656,7 +552,7 @@ async function writeOriginal(
 	target: ResourcePersistenceTarget,
 	claim: RowClaim,
 	requestId: string,
-): Promise<{ stored: StoredResource; derivations: Derivation[] } | null> {
+): Promise<StoredResource | null> {
 	const { resourceId, root, outcome, subjectCandidates } = claim;
 	if (outcome === 'written') {
 		const subject = soleOwner(subjectCandidates);
@@ -669,7 +565,6 @@ async function writeOriginal(
 			root,
 			target.kind === 'existing' && !!target.rederive,
 			subjectResourceId,
-			target.kind === 'existing' ? target.fence : null,
 			requestId,
 			target.kind === 'upload' ? target.objectId : null,
 			target.kind !== 'upload',
@@ -697,15 +592,6 @@ async function writeOriginal(
 
 function committed(stored: StoredResource, outcome: PersistOutcome) {
 	return { ...stored, outcome };
-}
-
-/** Issue the next fencing token for reacquiring an existing Resource; call it inside the attempt's first durable step. */
-export async function claimAcquisitionFence(db: NodePgDatabase, resourceId: string): Promise<number> {
-	const { rows } = await db.execute<{ fence: number }>(sql`
-		UPDATE resources SET acquisition_seq = acquisition_seq + 1 WHERE id = ${resourceId}::uuid RETURNING acquisition_seq AS fence
-	`);
-	if (!rows[0]) throw new NonRetryableError(`Resource ${resourceId} was not found`);
-	return rows[0].fence;
 }
 
 /**
