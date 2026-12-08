@@ -383,8 +383,50 @@ const NerEntitiesSchema = z.object({
 });
 type FoundNames = z.infer<typeof NerEntitiesSchema>['entities'];
 
+const words = new Intl.Segmenter(undefined, { granularity: 'word' });
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const UNSPACED_GAP =
+	/(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]) (?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])/gu;
+
+/**
+ * GLiNER 2.5 takes each run between spaces as one word, read by its first token, so an unspaced Chinese or Japanese
+ * sentence is one word it can only find whole. A space goes wherever a Han or Kana word meets another word; `source[i]`
+ * is the chunk index of the spaced text's character `i`, -1 for an added space.
+ */
+function spaceWords(text: string) {
+	if (!UNSPACED.test(text)) return { spaced: text, source: null };
+	let spaced = '';
+	const source: number[] = [];
+	let previous = '';
+	for (const { segment, index } of words.segment(text)) {
+		if (previous && !/\s$/u.test(previous) && !/^\s/u.test(segment) && (UNSPACED.test(segment) || UNSPACED.test(previous))) {
+			spaced += ' ';
+			source.push(-1);
+		}
+		spaced += segment;
+		for (let i = 0; i < segment.length; i++) source.push(index + i);
+		previous = segment;
+	}
+	return { spaced, source };
+}
+
+/** Names found in the spaced text, written as the chunk has them and at the chunk's offsets. */
+function unspaceNames(found: FoundNames, spaced: string, source: readonly number[], text: string) {
+	const names: FoundNames = {};
+	for (const { name: type } of NAMED_TYPES)
+		names[type] = found[type]?.map(({ text: name, confidence, start }) => {
+			const from = start !== undefined && name && spaced.startsWith(name, start) ? source[start] : -1;
+			const to = from >= 0 && start !== undefined ? source[start + name.length - 1] : -1;
+			return from >= 0 && to >= 0
+				? { text: text.slice(from, to + 1), confidence, start: from }
+				: { text: name.replace(UNSPACED_GAP, ''), confidence };
+		});
+	return names;
+}
+
 /** Names GLiNER finds in one chunk, with their types and character offsets. */
 async function findNames(chunk: { text: string; offset: number }, env: CoreEnv) {
+	const { spaced, source } = spaceWords(chunk.text);
 	const response = await fetch(FASTINO_URL, {
 		method: 'POST',
 		headers: { authorization: `Bearer ${env.FASTINO_API_KEY}`, 'content-type': 'application/json' },
@@ -392,15 +434,16 @@ async function findNames(chunk: { text: string; offset: number }, env: CoreEnv) 
 			model: NER_MODEL,
 			store: false,
 			threshold: NER_THRESHOLD,
-			messages: [{ role: 'user', content: chunk.text }],
+			messages: [{ role: 'user', content: spaced }],
 			schema: { entities: NAMED_TYPES },
 		}),
 		signal: AbortSignal.timeout(30_000),
 	});
 	if (!response.ok) throw new Error(`Fastino NER failed with ${response.status}: ${(await response.text()).slice(0, 200)}`);
 	const body = NerResponseSchema.parse(await response.json());
+	const found = NerEntitiesSchema.parse(JSON.parse(body.choices[0].message.content)).entities;
 	return {
-		found: NerEntitiesSchema.parse(JSON.parse(body.choices[0].message.content)).entities,
+		found: source ? unspaceNames(found, spaced, source, chunk.text) : found,
 		text: chunk.text,
 		offset: chunk.offset,
 		tokens: body.usage.total_tokens,
