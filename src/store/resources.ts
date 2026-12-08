@@ -380,65 +380,6 @@ async function writeCanonicalResource(
 	return written;
 }
 
-/** A stored article's title and body, with the revision they are, for cleaning it where it is. */
-export async function loadStoredBody(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ kind: ResourceKind; title: string | null; revision: number; tree: Root }>(sql`
-		SELECT resource.kind, resource.title, resource.revision, body.tree
-		FROM resources resource JOIN resource_content body ON body.resource_id = resource.id
-		WHERE resource.id = ${resourceId}::uuid
-	`);
-	return rows[0] ?? null;
-}
-
-/**
- * Replaces a stored original's body with `tree`, which is that body without its blocks at `removed`, while it is
- * still at `revision`. The links that left with those blocks go. Its revision stays unchanged so cards and entities
- * remain valid, and each translation at that revision loses the same blocks. False when the original changed meanwhile.
- */
-export async function replaceStoredBody(
-	db: NodePgDatabase,
-	resourceId: string,
-	revision: number,
-	tree: Root,
-	removed: readonly number[],
-): Promise<boolean> {
-	const content = stringifyMarkdown(tree);
-	const remaining = resourceLinks(tree, []).map(({ normalizedUrl }) => normalizedUrl);
-	const blocksBefore = tree.children.length + removed.length;
-	const { rows } = await db.execute<{ id: string }>(sql`
-		WITH updated_resource AS (
-			UPDATE resources SET
-				excerpt = CASE WHEN kind = 'paper' THEN excerpt ELSE ${excerptOf(tree)} END,
-				updated_at = NOW()
-			WHERE id = ${resourceId}::uuid AND revision = ${revision}
-			RETURNING id
-		), updated_content AS (
-			UPDATE resource_content SET (tree, characters) = (${JSON.stringify(tree)}::jsonb, char_length(${content}::text))
-			WHERE resource_id = (SELECT id FROM updated_resource)
-		), pruned_links AS (
-			DELETE FROM resource_links
-			WHERE source_resource_id = (SELECT id FROM updated_resource)
-			  AND kind = 'links_to'
-			  AND normalized_url <> ALL(${sql.param(remaining)}::text[])
-		), updated_translations AS (
-			UPDATE resource_derivations derivation SET
-				tree = jsonb_set(derivation.tree, '{children}', COALESCE((
-					SELECT jsonb_agg(kept.block ORDER BY kept.position)
-					FROM jsonb_array_elements(derivation.tree->'children') WITH ORDINALITY AS kept(block, position)
-					WHERE kept.position - 1 <> ALL(${sql.param([...removed])}::integer[])
-				), '[]'::jsonb)),
-				updated_at = NOW()
-			FROM updated_resource
-			WHERE derivation.resource_id = updated_resource.id
-			  AND derivation.revision = ${revision}
-			  AND derivation.kind = 'translation'
-			  AND jsonb_array_length(derivation.tree->'children') = ${blocksBefore}::integer
-		)
-		SELECT id::text FROM updated_resource
-	`);
-	return rows.length > 0;
-}
-
 /**
  * Writes an acquired Resource in one transaction, in three parts: `claimRow` decides which row it is and whether its
  * original is replaced, `writeOriginal` writes or keeps that original, and `fulfillRequests` settles every request waiting
