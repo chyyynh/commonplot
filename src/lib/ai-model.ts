@@ -6,7 +6,7 @@ import { z } from 'zod';
  * so requests carry none. Workers AI and the gateway's Unified Billing cap requests per minute account-wide, which a
  * translation backlog exhausted for every caller; Workers AI keeps the embedding and entity models, on the ingest gateway.
  */
-const TEXT_GATEWAY = 'product-ai';
+export const TEXT_GATEWAY = 'product-ai';
 const INGEST_GATEWAY = 'core-ingest';
 
 export const CORE_TEXT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';

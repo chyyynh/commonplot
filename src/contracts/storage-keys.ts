@@ -15,6 +15,11 @@ export function structuredPdfDocumentKey(pdfKey: string): string {
 	return `${pdfKey}${STRUCTURED_DOCUMENT_SUFFIX}`;
 }
 
+/** A passage read aloud, by its clip's name (`speechClipName`). Nothing owns a clip: it is its words in one voice. */
+export function speechKey(name: string): string {
+	return `speech/${name}.mp3`;
+}
+
 export const PDF_MIME = 'application/pdf';
 
 /**
