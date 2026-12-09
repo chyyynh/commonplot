@@ -5,7 +5,7 @@ import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { ResourceImportDispatchSchema } from './contracts/processing-target';
 import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
-import { MAX_CLIP_CHARACTERS, speechClipName } from './contracts/speech';
+import { MAX_CLIP_CHARACTERS, SPEECH_LANGUAGE, speechClipName } from './contracts/speech';
 import { matchEntities } from './derive/entities';
 import { speak } from './derive/speech';
 import { importProgress, rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
@@ -152,9 +152,10 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	 * A passage read aloud: its stored clip, made first if nobody has heard it. The app Worker decides what a
 	 * Resource's passages are and bills a clip that was made.
 	 */
-	speakPassage(text: string) {
+	speakPassage(text: string, language: string) {
 		const words = z.string().trim().min(1).max(MAX_CLIP_CHARACTERS).parse(text);
-		return speak(this.env, speechClipName(words), words);
+		const spoken = z.string().regex(SPEECH_LANGUAGE).parse(language);
+		return speak(this.env, speechClipName(words, spoken), words, spoken);
 	}
 
 	/** Ranked corpus candidates with matched passages; the app Worker authoritatively filters and hydrates them. */

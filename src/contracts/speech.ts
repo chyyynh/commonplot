@@ -5,11 +5,23 @@ import { hash } from 'node:crypto';
 import type { Nodes, Root } from 'mdast';
 
 /**
- * Who reads. The Workers AI catalog bills it, so it needs no provider key; it answers a whole clip at once, in about
- * three seconds plus one for every 30 Han characters. A clip's name covers both, so changing either makes new clips.
+ * Who reads. The Workers AI catalog bills it by the character, so it needs no provider key; it answers a whole clip
+ * at once, in about a second and a half plus one for every 65 Han characters. A clip's name covers both, so changing
+ * either makes new clips.
  */
-export const SPEECH_MODEL = 'google/gemini-3.8-flash-tts';
-export const SPEECH_VOICE = 'Kore';
+export const SPEECH_MODEL = 'xai/grok-tts';
+export const SPEECH_VOICE = 'ara';
+
+/** The languages the voice is told it is reading, and the regions it wants named for three of them. */
+const SPOKEN_LANGUAGES = new Set(['en', 'zh', 'ja', 'ko', 'fr', 'de', 'hi', 'id', 'it', 'ru', 'tr', 'vi', 'bn']);
+const SPOKEN_REGIONS: Readonly<Record<string, string>> = { es: 'es-ES', pt: 'pt-BR', ar: 'ar-SA' };
+export const SPEECH_LANGUAGE = /^(?:auto|[a-z]{2}(?:-[A-Z]{2})?)$/u;
+
+/** What the voice is told a body in `lang` is written in; any other language it works out from the words. */
+export function speechLanguage(lang: string | null | undefined): string {
+	const primary = lang?.toLowerCase().split('-')[0] ?? '';
+	return SPOKEN_LANGUAGES.has(primary) ? primary : (SPOKEN_REGIONS[primary] ?? 'auto');
+}
 
 /** One clip: the block of the body it is read from, by ID, and the words said. */
 export type SpeechPassage = Readonly<{ block: string; text: string }>;
@@ -39,13 +51,13 @@ function said(node: Nodes): string {
 const WIDE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
 /** How long words take to say, in Han characters: about six a second in this voice. */
-export function speechLength(text: string): number {
+function speechLength(text: string): number {
 	let length = 0;
 	for (const character of text) length += WIDE.test(character) ? 1 : 0.4;
 	return length;
 }
 
-/** A passage this long is about half a minute of sound and nine seconds in the making, which a listener waits once. */
+/** A passage this long is about half a minute of sound and four seconds in the making, which a listener waits once. */
 const MAX_PASSAGE_LENGTH = 160;
 
 /** `text` cut where `granularity` allows, each piece as long as fits a passage. */
@@ -92,7 +104,7 @@ export function speechPassages(tree: Root, ids: ReadonlyMap<Nodes, string>): Spe
 export const MAX_CLIP_CHARACTERS = 2_000;
 export const SPEECH_CLIP_NAME = /^[a-f\d]{64}$/u;
 
-/** A clip's name: the voice and the words. */
-export function speechClipName(text: string): string {
-	return hash('sha256', `${SPEECH_MODEL}\n${SPEECH_VOICE}\n${text}`, 'hex');
+/** A clip's name: the voice, the language it reads in (`speechLanguage`) and the words. */
+export function speechClipName(text: string, language: string): string {
+	return hash('sha256', `${SPEECH_MODEL}\n${SPEECH_VOICE}\n${language}\n${text}`, 'hex');
 }
