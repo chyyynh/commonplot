@@ -45,12 +45,14 @@ import { isHostedImageUrl } from './image-mapping';
 /*
  * A Resource body is this mdast tree. Beyond mdast and its GFM, math and footnote
  * extensions, citations, captioned figures and tables, and super- and subscripts use MyST's node
- * names and fields (https://mystmd.org/spec), and table cells take MyST's spans. An `embed` is the body's own. A body holds no
+ * names and fields (https://mystmd.org/spec), and table cells take MyST's spans. An `embed` is the body's own, and so is
+ * a `bibliography`: where a paper's list of references stands, whose entries are `resource_content.bibliography`. A body holds no
  * raw HTML, and its nodes no `data`; a stored body's blocks each carry their `id` (`block-ids.ts`), which is no
  * part of the text and so of no Markdown written from it.
  */
 declare module 'mdast' {
 	interface RootContentMap {
+		bibliography: Bibliography;
 		cite: Cite;
 		citeGroup: CiteGroup;
 		container: Container;
@@ -82,6 +84,11 @@ declare module 'mdast' {
 		colspan?: number;
 		rowspan?: number;
 	}
+}
+
+/** Where the body's bibliography stands. It holds no entry: a reader lists them there, and Markdown writes nothing. */
+interface Bibliography extends Node {
+	type: 'bibliography';
 }
 
 /** A citation of the body's `resource_references` row whose ordinal is `identifier`. */
@@ -347,7 +354,10 @@ export function stringifyMarkdown(tree: Nodes): string {
 	return toMarkdown(tree, {
 		bullet: '-',
 		extensions: [MATH_TO_MARKDOWN, GFM_TO_MARKDOWN, CJK_MARKDOWN, cjkFriendlyGfmStrikethroughToMarkdown()],
+		// Nothing is written for a bibliography, so no blank line sets it apart.
+		join: [(left, right) => (left.type === 'bibliography' || right.type === 'bibliography' ? 0 : undefined)],
 		handlers: {
+			bibliography: () => '',
 			cite: (node: Cite) => `[${citeText(node)}]`,
 			citeGroup: (node: CiteGroup) => `[${node.children.map(citeText).join(', ')}]`,
 			container: (node: Container, _parent, state, info) => state.containerFlow(node, info),

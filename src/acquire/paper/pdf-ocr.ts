@@ -264,39 +264,49 @@ function referenceLine(line: string): string {
 /**
  * The entries under the document's bibliography heading, up to the next heading. Most are one line each; a line without
  * a label among labelled ones, a line in lower case, and the line after an unlabelled one that names only its authors
- * (no year, ending in a full stop) continue the entry before.
+ * (no year, ending in a full stop) continue the entry before. `body` is the Markdown without the lines that became
+ * entries, so a line is in one of the two: what is no entry stays where the paper set it.
  */
-function bibliography(markdown: string): Reference[] {
+function bibliography(markdown: string): { references: Reference[]; body: string } {
 	const lines = markdown.split('\n');
 	const start = lines.findIndex((line) => /^#{1,6}\s/.test(line) && isReferencesHeading(line));
-	if (start < 0) return [];
+	if (start < 0) return { references: [], body: markdown };
 	const rest = lines.slice(start + 1);
 	// A bibliography at the end of a paper may run on into its figures' legends.
 	const end = rest.findIndex((line) => /^#{1,6}\s/.test(line) || LEGEND.test(referenceLine(line)));
-	const entries = (end < 0 ? rest : rest.slice(0, end)).map(referenceLine).filter(Boolean);
-	const labelled = entries.filter((line) => REFERENCE_LABEL.test(line)).length * 2 >= entries.length;
-	const merged: string[] = [];
-	for (const line of entries) {
+	const entries = (end < 0 ? rest : rest.slice(0, end))
+		// A picture among the entries is the body's.
+		.map((line, index) => ({ text: /^\s*!\[/.test(line) ? '' : referenceLine(line), lines: [start + 1 + index] }))
+		.filter((entry) => entry.text);
+	const labelled = entries.filter((entry) => REFERENCE_LABEL.test(entry.text)).length * 2 >= entries.length;
+	const merged: typeof entries = [];
+	for (const entry of entries) {
 		const previous = merged.at(-1);
 		const continuation =
 			previous !== undefined &&
-			((labelled && !REFERENCE_LABEL.test(line)) ||
-				(/^\p{Ll}/u.test(line) && !NAME_PARTICLE.test(line)) ||
-				(!labelled && !YEAR.test(previous) && previous.endsWith('.')));
-		if (continuation) merged[merged.length - 1] = `${previous} ${line}`;
-		else merged.push(line);
+			((labelled && !REFERENCE_LABEL.test(entry.text)) ||
+				(/^\p{Ll}/u.test(entry.text) && !NAME_PARTICLE.test(entry.text)) ||
+				(!labelled && !YEAR.test(previous.text) && previous.text.endsWith('.')));
+		if (!continuation) merged.push(entry);
+		else {
+			previous.text = `${previous.text} ${entry.text}`;
+			previous.lines.push(...entry.lines);
+		}
 	}
-	return merged
-		.flatMap((entry) => {
-			const match = REFERENCE_LABEL.exec(entry);
-			const label = cleanText(match?.[1] ?? match?.[2] ?? '') || null;
-			const text = (match && entry.slice(match[0].length).trim()) || entry;
-			// A panel letter or a stray line is not an entry: one names its year, or at least its label and a title.
-			if (text.length < MIN_REFERENCE_CHARS || (!label && !YEAR.test(text))) return [];
-			const { doi = null, arxivId = null } = paperIdentityFromText(text) ?? {};
-			return [{ label, text, doi, arxivId, ...parseReferenceCitation(text) }];
-		})
-		.slice(0, MAX_REFERENCES);
+	const references: Reference[] = [];
+	const taken = new Set<number>();
+	for (const entry of merged) {
+		if (references.length === MAX_REFERENCES) break;
+		const match = REFERENCE_LABEL.exec(entry.text);
+		const label = cleanText(match?.[1] ?? match?.[2] ?? '') || null;
+		const text = (match && entry.text.slice(match[0].length).trim()) || entry.text;
+		// A panel letter or a stray line is not an entry: one names its year, or at least its label and a title.
+		if (text.length < MIN_REFERENCE_CHARS || (!label && !YEAR.test(text))) continue;
+		const { doi = null, arxivId = null } = paperIdentityFromText(text) ?? {};
+		references.push({ label, text, doi, arxivId, ...parseReferenceCitation(text) });
+		for (const line of entry.lines) taken.add(line);
+	}
+	return { references, body: lines.filter((_, index) => !taken.has(index)).join('\n') };
 }
 
 const fold = (value: string) => value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
@@ -405,18 +415,13 @@ function isAuthorList(block: RootContent): boolean {
 	return marks >= 3 && toString(block).split(/\s+/).length / marks < 6;
 }
 
-/** The body's printed citations, outside its headings, author lists and bibliography, become `cite`s of their entries. */
+/** The body's printed citations, outside its headings and author lists, become `cite`s of their entries. */
 function linkCitations(tree: Root, references: readonly Reference[]): number {
 	if (!references.length) return 0;
 	const index = citationIndex(references);
 	let cites = 0;
-	let inBibliography = false;
 	for (const block of tree.children) {
-		if (block.type === 'heading') {
-			inBibliography = isReferencesHeading(toString(block));
-			continue;
-		}
-		if (inBibliography || isAuthorList(block)) continue;
+		if (block.type === 'heading' || isAuthorList(block)) continue;
 		visit(block, (node, position, parent) => {
 			if (!parent || position === undefined || node.type === 'link' || node.type === 'inlineCode')
 				return node.type === 'link' ? SKIP : undefined;
@@ -589,25 +594,10 @@ function rankHeadings(tree: Root, outline: PdfOutline) {
 	}
 }
 
-/**
- * Takes the bibliography's entries out of the body: `references` holds them, and the reader lists them under the body.
- * Their heading is set last, to stand over that list wherever the paper printed it, before an appendix or after. What a
- * page set among the entries, a picture or a table, stays where it was. Before figures are captioned, while a legend
- * is still the paragraph `bibliography` stopped at.
- */
-function withoutBibliography(tree: Root) {
-	const start = tree.children.findIndex((block) => block.type === 'heading' && isReferencesHeading(toString(block)));
-	const heading = tree.children[start];
-	if (!heading) return;
-	// As far as `bibliography` reads: to the next heading, or the figures' legends a paper may end with.
-	const length = tree.children
-		.slice(start + 1)
-		.findIndex((block) => block.type === 'heading' || (block.type === 'paragraph' && LEGEND.test(cleanText(toString(block)))));
-	const end = length < 0 ? tree.children.length : start + 1 + length;
-	const entry = (block: RootContent) =>
-		block.type === 'list' || (block.type === 'paragraph' && !block.children.some((child) => child.type === 'image'));
-	const set = tree.children.slice(start + 1, end).filter((block) => !entry(block));
-	tree.children = [...tree.children.slice(0, start), ...set, ...tree.children.slice(end), heading];
+/** The body says where its bibliography stands: under its heading, where the entries were. */
+function placeBibliography(tree: Root) {
+	const heading = tree.children.findIndex((block) => block.type === 'heading' && isReferencesHeading(toString(block)));
+	tree.children.splice(heading < 0 ? tree.children.length : heading + 1, 0, { type: 'bibliography' });
 }
 
 /** The first page's first heading that is not a section of its own. */
@@ -625,14 +615,13 @@ function firstPageTitle(document: OcrDocument): string | null {
 /**
  * A PDF's OCR as a body: its pages joined, pictures at their hosted addresses with their captions, headings as deep as
  * the PDF's `outline` or their numbers say, TeX as math, footnotes after their page's text, and printed citations as
- * `cite`s of its bibliography. The bibliography's entries are `references` alone: the body keeps only their heading.
+ * `cite`s of its bibliography. The bibliography's entries are `references` alone: the body marks where they stood.
  */
 export function normalizeOcrPdf(document: OcrDocument, pictures: ReadonlyMap<string, PictureLike>, outline: PdfOutline) {
-	const markdown = joinPages(document, pictures);
-	const references = bibliography(markdown);
-	const tree = parseMarkdown(markdown);
+	const { references, body } = bibliography(joinPages(document, pictures));
+	const tree = parseMarkdown(body);
 	rankHeadings(tree, outline);
-	if (references.length) withoutBibliography(tree);
+	if (references.length) placeBibliography(tree);
 	captionFigures(tree, pictures);
 	const cites = linkCitations(tree, references);
 	const first = document.pages[0];
