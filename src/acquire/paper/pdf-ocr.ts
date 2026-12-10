@@ -589,6 +589,27 @@ function rankHeadings(tree: Root, outline: PdfOutline) {
 	}
 }
 
+/**
+ * Takes the bibliography's entries out of the body: `references` holds them, and the reader lists them under the body.
+ * Their heading is set last, to stand over that list wherever the paper printed it, before an appendix or after. What a
+ * page set among the entries, a picture or a table, stays where it was. Before figures are captioned, while a legend
+ * is still the paragraph `bibliography` stopped at.
+ */
+function withoutBibliography(tree: Root) {
+	const start = tree.children.findIndex((block) => block.type === 'heading' && isReferencesHeading(toString(block)));
+	const heading = tree.children[start];
+	if (!heading) return;
+	// As far as `bibliography` reads: to the next heading, or the figures' legends a paper may end with.
+	const length = tree.children
+		.slice(start + 1)
+		.findIndex((block) => block.type === 'heading' || (block.type === 'paragraph' && LEGEND.test(cleanText(toString(block)))));
+	const end = length < 0 ? tree.children.length : start + 1 + length;
+	const entry = (block: RootContent) =>
+		block.type === 'list' || (block.type === 'paragraph' && !block.children.some((child) => child.type === 'image'));
+	const set = tree.children.slice(start + 1, end).filter((block) => !entry(block));
+	tree.children = [...tree.children.slice(0, start), ...set, ...tree.children.slice(end), heading];
+}
+
 /** The first page's first heading that is not a section of its own. */
 function firstPageTitle(document: OcrDocument): string | null {
 	for (const line of document.pages[0]?.markdown.split('\n') ?? []) {
@@ -604,14 +625,15 @@ function firstPageTitle(document: OcrDocument): string | null {
 /**
  * A PDF's OCR as a body: its pages joined, pictures at their hosted addresses with their captions, headings as deep as
  * the PDF's `outline` or their numbers say, TeX as math, footnotes after their page's text, and printed citations as
- * `cite`s of its bibliography. The bibliography stays in the body too: the reader lists only the entries the body cites.
+ * `cite`s of its bibliography. The bibliography's entries are `references` alone: the body keeps only their heading.
  */
 export function normalizeOcrPdf(document: OcrDocument, pictures: ReadonlyMap<string, PictureLike>, outline: PdfOutline) {
 	const markdown = joinPages(document, pictures);
 	const references = bibliography(markdown);
 	const tree = parseMarkdown(markdown);
-	captionFigures(tree, pictures);
 	rankHeadings(tree, outline);
+	if (references.length) withoutBibliography(tree);
+	captionFigures(tree, pictures);
 	const cites = linkCitations(tree, references);
 	const first = document.pages[0];
 	const paperIdentifierText = [first?.header, first?.markdown, first?.footer].filter(Boolean).join('\n').slice(0, 20_000).trim() || null;
