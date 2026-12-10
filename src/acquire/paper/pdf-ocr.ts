@@ -478,6 +478,117 @@ function captionFigures(tree: Root, pictures: ReadonlyMap<string, PictureLike>):
 	tree.children = blocks;
 }
 
+/** A PDF's own outline, the bookmarks its typesetter wrote, in reading order: each entry's title and how deep it sits, from 0. */
+export const PdfOutlineSchema = z.array(z.object({ depth: z.number().int().nonnegative(), title: z.string() })).max(2_000);
+export type PdfOutline = z.infer<typeof PdfOutlineSchema>;
+
+/** A section's number as a paper prints it before the title: `5`, `5.2`, `4.4.1.`, and an appendix's `A.1`. */
+const SECTION_NUMBER = /^(\d{1,2}(?:\.\d{1,2})*|[A-Z](?:\.\d{1,2})+)\.?\s+\S/u;
+/** A section numbered in roman numerals, whose parts are lettered and numbered anew under each. */
+const ROMAN_SECTION = /^[IVXL]+\.\s+\S/u;
+/** Any number or letter a heading is listed by, which an outline's entry may leave out or print otherwise. */
+const LISTED_BY = /^(?:\d{1,3}(?:\.\d{1,2})*\.?|[A-Z](?:\.\d{1,2})+\.?|[IVXL]+\.|[A-Z]\.)\s+(?=\S)/u;
+/** Fewer headings ranked than this are not an outline to go by. */
+const OUTLINE_SECTIONS = 3;
+
+/** A heading's words alone, as its page and its PDF's outline both give them: without its number, case, marks or spacing. */
+function headingWords(text: string): string {
+	const plain = text
+		.normalize('NFKC')
+		.replace(/[\u200B-\u200D\uFEFF\u00AD]/gu, '')
+		.trim();
+	const words = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+	return words(plain.replace(LISTED_BY, '')) || words(plain);
+}
+
+/**
+ * How deep the PDF's own outline sets each heading it names, by the heading's place among `texts`. The headings and the
+ * entries that match are the longest run of both that names the same things in the same order, so a title repeated
+ * ("Conclusions" under each part) is the entry at its own place. A section is the least depth that two matched
+ * entries share, ranked 2: an entry above it, the document's title over all the rest, is ranked less. Null when the
+ * outline names too few headings to go by, as one of a slide deck's slides or a journal's figures does.
+ */
+function outlineRanks(texts: readonly string[], outline: PdfOutline): Map<number, number> | null {
+	if (outline.length < OUTLINE_SECTIONS || texts.length > 2_000) return null;
+	const headings = texts.map(headingWords);
+	const entries = outline.map(({ title }) => headingWords(title));
+	const same = (heading: number, entry: number) => headings[heading] !== '' && headings[heading] === entries[entry];
+	const width = entries.length + 1;
+	// run[heading * width + entry]: the longest run among the headings and entries from these on.
+	const run = new Uint16Array((headings.length + 1) * width);
+	for (let heading = headings.length - 1; heading >= 0; heading--) {
+		for (let entry = entries.length - 1; entry >= 0; entry--) {
+			run[heading * width + entry] = same(heading, entry)
+				? run[(heading + 1) * width + entry + 1]! + 1
+				: Math.max(run[(heading + 1) * width + entry]!, run[heading * width + entry + 1]!);
+		}
+	}
+	if (run[0]! < OUTLINE_SECTIONS) return null;
+	const depths = new Map<number, number>();
+	for (let heading = 0, entry = 0; heading < headings.length && entry < entries.length;) {
+		if (same(heading, entry)) depths.set(heading++, outline[entry++]!.depth);
+		else if (run[(heading + 1) * width + entry]! >= run[heading * width + entry + 1]!) heading++;
+		else entry++;
+	}
+	const matched = [...depths.values()];
+	const shared = matched.filter((depth, index) => matched.indexOf(depth) !== index);
+	const section = Math.min(...(shared.length ? shared : matched));
+	return new Map([...depths].map(([heading, depth]) => [heading, depth - section + 2]));
+}
+
+/**
+ * How deep its section number sets each numbered heading (`5` a section, `5.2` under it), where the numbers run as one
+ * outline, from the first section up and never back. Null for a body numbered otherwise: in roman numerals, or anew
+ * under each part.
+ */
+function numberRanks(texts: readonly string[]): Map<number, number> | null {
+	const numbers = texts.map((text) => SECTION_NUMBER.exec(text)?.[1]);
+	const sections = numbers.flatMap((number) => (number && /^\d/.test(number) ? [Number.parseInt(number, 10)] : []));
+	const outline =
+		sections.length >= OUTLINE_SECTIONS &&
+		new Set(sections).size > 1 &&
+		(sections[0] ?? 0) <= 2 &&
+		sections.every((section, index) => section >= (sections[index - 1] ?? 0)) &&
+		texts.filter((text) => ROMAN_SECTION.test(text)).length < OUTLINE_SECTIONS;
+	if (!outline) return null;
+	return new Map(numbers.flatMap((number, index) => (number ? [[index, number.split('.').length + 1]] : [])));
+}
+
+/**
+ * Sets headings as deep as the document itself says. The OCR ranks a heading by how it looks on its own page, so one
+ * page's `5.2` is read as a section and another's `References` as the title. The PDF's own outline says how deep each
+ * heading it names sits; a PDF without one, or with one of something else, is ranked by its section numbers. A heading
+ * neither names moves as the ranked heading before it did, never above a section, and what comes before the first
+ * ranked heading stays as read. An outline names every heading down to some depth, so one it leaves out also stays
+ * inside the section that the named headings on both sides of it share: between two parts of a section it is under
+ * that section, and after the last section it may be one. Numbers leave out whole sections, an appendix or the
+ * references, so they say no such thing. A heading the outline sets over the sections, the title, stays a title where
+ * it was read as one and is otherwise no deeper than a section. A body with neither keeps the OCR's ranks.
+ */
+function rankHeadings(tree: Root, outline: PdfOutline) {
+	const headings = tree.children.filter((block): block is Heading => block.type === 'heading');
+	const texts = headings.map((heading) => toString(heading).trim());
+	const named = outlineRanks(texts, outline);
+	const ranks = named ?? numberRanks(texts);
+	if (!ranks) return;
+	// The rank of the ranked heading after each: a section's, after the last.
+	const after: number[] = [];
+	for (let index = headings.length - 1, next = 2; index >= 0; index--) {
+		after[index] = next;
+		next = Math.max(2, ranks.get(index) ?? next);
+	}
+	let before: { rank: number; moved: number } | null = null;
+	for (const [index, heading] of headings.entries()) {
+		const rank = ranks.get(index);
+		if (rank === undefined && !before) continue;
+		const shared = named && before ? Math.min(before.rank + 1, after[index] ?? 2) : 2;
+		const within = Math.max(heading.depth + (before?.moved ?? 0), shared);
+		const ranked = Math.min(rank === undefined ? within : Math.max(rank, Math.min(heading.depth, 2)), 6) as Heading['depth'];
+		if (rank !== undefined) before = { rank: ranked, moved: ranked - heading.depth };
+		heading.depth = ranked;
+	}
+}
+
 /** The first page's first heading that is not a section of its own. */
 function firstPageTitle(document: OcrDocument): string | null {
 	for (const line of document.pages[0]?.markdown.split('\n') ?? []) {
@@ -491,15 +602,16 @@ function firstPageTitle(document: OcrDocument): string | null {
 }
 
 /**
- * A PDF's OCR as a body: its pages joined, pictures at their hosted addresses with their captions, TeX as math, footnotes after their page's
- * text, and printed citations as `cite`s of its bibliography. The bibliography stays in the body too: the reader lists
- * only the entries the body cites.
+ * A PDF's OCR as a body: its pages joined, pictures at their hosted addresses with their captions, headings as deep as
+ * the PDF's `outline` or their numbers say, TeX as math, footnotes after their page's text, and printed citations as
+ * `cite`s of its bibliography. The bibliography stays in the body too: the reader lists only the entries the body cites.
  */
-export function normalizeOcrPdf(document: OcrDocument, pictures: ReadonlyMap<string, PictureLike>) {
+export function normalizeOcrPdf(document: OcrDocument, pictures: ReadonlyMap<string, PictureLike>, outline: PdfOutline) {
 	const markdown = joinPages(document, pictures);
 	const references = bibliography(markdown);
 	const tree = parseMarkdown(markdown);
 	captionFigures(tree, pictures);
+	rankHeadings(tree, outline);
 	const cites = linkCitations(tree, references);
 	const first = document.pages[0];
 	const paperIdentifierText = [first?.header, first?.markdown, first?.footer].filter(Boolean).join('\n').slice(0, 20_000).trim() || null;
