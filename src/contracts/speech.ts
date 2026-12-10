@@ -64,12 +64,13 @@ function speechLength(text: string): number {
 const MAX_PASSAGE_LENGTH = 160;
 
 /** `text` cut where `granularity` allows, each piece as long as fits a passage. */
-function filled(text: string, granularity: 'sentence' | 'word'): string[] {
+function filled(text: string, granularity: 'sentence' | 'word' | 'grapheme'): string[] {
+	// A sentence longer than a passage is cut between its words, and a word that long between its letters.
+	const finer = granularity === 'sentence' ? 'word' : granularity === 'word' ? 'grapheme' : null;
 	const pieces: string[] = [];
 	let piece = '';
 	for (const { segment } of new Intl.Segmenter(undefined, { granularity }).segment(text)) {
-		// A sentence longer than a passage is cut between its words.
-		const fitting = granularity === 'sentence' && speechLength(segment) > MAX_PASSAGE_LENGTH ? filled(segment, 'word') : [segment];
+		const fitting = finer && speechLength(segment) > MAX_PASSAGE_LENGTH ? filled(segment, finer) : [segment];
 		for (const next of fitting) {
 			if (piece.trim() && speechLength(piece + next) > MAX_PASSAGE_LENGTH) {
 				pieces.push(piece);
@@ -103,7 +104,7 @@ export function speechPassages(tree: Root, ids: ReadonlyMap<Nodes, string>): Spe
 	return passages;
 }
 
-/** The longest text one clip is made from; a passage is far shorter. */
+/** The longest text one clip is made from; a passage, cut to `MAX_PASSAGE_LENGTH`, is 400 characters at most. */
 export const MAX_CLIP_CHARACTERS = 2_000;
 export const SPEECH_CLIP_NAME = /^[a-f\d]{64}$/u;
 
