@@ -6,8 +6,8 @@ import type { Nodes, Root } from 'mdast';
 
 /**
  * Who reads: an OpenRouter speech model, run like the text models with the product's key stored on the gateway, and
- * billed by the character. It sends a clip as it makes it, a paragraph's whole within two to four seconds. A clip's
- * name covers both, so changing either makes new clips.
+ * billed by the character. A clip asked for with its timing is answered whole, a paragraph within two to four seconds.
+ * A clip's name covers both, so changing either makes new clips.
  */
 export const SPEECH_MODEL = 'x-ai/grok-voice-tts-1.0';
 export const SPEECH_VOICE = 'ara';
@@ -25,6 +25,9 @@ export function speechLanguage(lang: string | null | undefined): string {
 
 /** One clip: the block of the body it is read from, by ID, and the words said. */
 export type SpeechPassage = Readonly<{ block: string; text: string }>;
+
+/** When a clip says its words: `starts[i]` is the second the `i`th code point of `text` begins. A voice that timed nothing leaves both empty. */
+export type SpeechTiming = { text: string; starts: number[] };
 
 /** Blocks nobody reads aloud: what is looked at, and notes that are read where they are referred to. */
 const UNREAD = new Set(['code', 'math', 'table', 'container', 'embed', 'html', 'footnoteDefinition', 'definition', 'yaml']);

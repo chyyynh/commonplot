@@ -20,6 +20,11 @@ export function speechKey(name: string): string {
 	return `speech/${name}.mp3`;
 }
 
+/** When the clip `name` says each of its characters (`SpeechTiming`). */
+export function speechTimingKey(name: string): string {
+	return `speech/${name}.json`;
+}
+
 export const PDF_MIME = 'application/pdf';
 
 /**
