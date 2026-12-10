@@ -5,11 +5,11 @@ import { hash } from 'node:crypto';
 import type { Nodes, Root } from 'mdast';
 
 /**
- * Who reads. The Workers AI catalog bills it by the character, so it needs no provider key; it answers a whole clip
- * at once, in about a second and a half plus one for every 65 Han characters. A clip's name covers both, so changing
- * either makes new clips.
+ * Who reads: an OpenRouter speech model, run like the text models with the product's key stored on the gateway, and
+ * billed by the character. It sends a clip as it makes it, a paragraph's whole within two to four seconds. A clip's
+ * name covers both, so changing either makes new clips.
  */
-export const SPEECH_MODEL = 'xai/grok-tts';
+export const SPEECH_MODEL = 'x-ai/grok-voice-tts-1.0';
 export const SPEECH_VOICE = 'ara';
 
 /** The languages the voice is told it is reading, and the regions it wants named for three of them. */
