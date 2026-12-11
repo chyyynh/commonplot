@@ -7,7 +7,6 @@ const CROSSREF_USER_AGENT = crawlerUserAgent();
 const CROSSREF_TIMEOUT_MS = 12_000;
 const MAX_CITATION_QUERY_CHARS = 600;
 const MAX_CROSSREF_SEARCH_BYTES = 256 * 1024;
-const MAX_CROSSREF_WORK_BYTES = 8 * 1024 * 1024;
 const CROSSREF_ROWS = 3;
 
 // Some agencies (Airiti) give date parts as strings.
@@ -58,32 +57,6 @@ function publishedYear(work: CrossrefWork): number | null {
 	return typeof year === 'number' && Number.isInteger(year) && year >= 1800 && year <= 2199 ? year : null;
 }
 
-function workMatchesCitation(citation: string, work: CrossrefWork): boolean {
-	const citationText = normalizeBibliographicText(citation);
-	const titleText = normalizeBibliographicText(first(work.title) ?? '');
-	if (!citationText || !titleText) return false;
-
-	const titleTokens = significantTokens(titleText);
-	if (titleTokens.length < 2) return false;
-	const citationTokenSet = new Set(significantTokens(citationText));
-	const matchedTitleTokens = titleTokens.filter((token) => citationTokenSet.has(token)).length;
-	const titleCoverage = matchedTitleTokens / titleTokens.length;
-	const exactTitle = titleText.length >= 12 && citationText.includes(titleText);
-	if (!exactTitle && (matchedTitleTokens < 4 || titleCoverage < 0.85)) return false;
-
-	const years = new Set([...citation.matchAll(/\b(?:18|19|20|21)\d{2}\b/g)].map(([year]) => Number(year)));
-	const year = publishedYear(work);
-	if (years.size && year !== null && !years.has(year)) return false;
-
-	const authorMatches = (work.author ?? [])
-		.slice(0, 3)
-		.map(({ family, name }) => normalizeBibliographicText(family?.trim() || name || ''))
-		.some((name) => name.length >= 3 && ` ${citationText} `.includes(` ${name} `));
-	if (!exactTitle && !authorMatches) return false;
-	if (titleTokens.length < 5 && !authorMatches && !(year !== null && years.has(year))) return false;
-	return true;
-}
-
 async function fetchCrossref<Schema extends z.ZodType>(
 	schema: Schema,
 	params: Readonly<Record<string, string>>,
@@ -96,12 +69,12 @@ async function fetchCrossref<Schema extends z.ZodType>(
 		timeoutMs: CROSSREF_TIMEOUT_MS,
 		permanent: [400, 401, 403, 404, 410, 422],
 		missing: doi ? [404] : [],
-		maxBytes: doi ? MAX_CROSSREF_WORK_BYTES : MAX_CROSSREF_SEARCH_BYTES,
+		maxBytes: doi ? undefined : MAX_CROSSREF_SEARCH_BYTES,
 		headers: { Accept: 'application/json', 'User-Agent': CROSSREF_USER_AGENT },
 	});
 }
 
-/** Crossref's best matches for a citation or a title. */
+/** Crossref's best matches for a title. */
 async function searchCrossref(query: string) {
 	const response = await fetchCrossref(CrossrefResponseSchema, {
 		'query.bibliographic': query.slice(0, MAX_CITATION_QUERY_CHARS),
@@ -111,13 +84,8 @@ async function searchCrossref(query: string) {
 	return response!.message.items;
 }
 
-/** A citation's DOI when exactly one of Crossref's matches is the cited work; a stored citation is never empty. */
-export async function resolveCrossrefReferenceDoi(citation: string) {
-	const query = citation.trim();
-	const matches = (await searchCrossref(query)).filter((work) => workMatchesCitation(query, work));
-	const dois = [...new Set(matches.map((work) => normalizeDoi(work.DOI)).filter((doi) => doi !== null))];
-	return dois.length === 1 ? dois[0]! : null;
-}
+/** A cited work from OpenAlex or Crossref's deposited reference list, normalized for matching against printed citations. */
+export type ReferenceCandidate = Readonly<{ doi: string | null; arxivId: string | null; title: string; text: string }>;
 
 const CrossrefDepositedReferencesSchema = z.object({
 	status: z.literal('ok'),
@@ -137,7 +105,7 @@ const CrossrefDepositedReferencesSchema = z.object({
 });
 
 /** The reference list a publisher deposited with the paper's DOI; only entries with a DOI can enrich a citation. */
-export async function fetchCrossrefDepositedReferences(doi: string) {
+export async function fetchCrossrefDepositedReferences(doi: string): Promise<ReferenceCandidate[]> {
 	// `doi` is a stored, already normalized key.
 	const response = await fetchCrossref(CrossrefDepositedReferencesSchema, {}, doi);
 	if (!response) return [];
@@ -147,23 +115,21 @@ export async function fetchCrossrefDepositedReferences(doi: string) {
 		const referenceDoi = normalizeDoi(reference.DOI);
 		const title = reference['article-title'] ? normalizeBibliographicText(reference['article-title']) : '';
 		const text = reference.unstructured ? normalizeBibliographicText(reference.unstructured) : '';
-		return referenceDoi && (title || text) ? [{ doi: referenceDoi, title, text }] : [];
+		return referenceDoi && (title || text) ? [{ doi: referenceDoi, arxivId: null, title, text }] : [];
 	});
 }
-
-type CrossrefDepositedReference = Awaited<ReturnType<typeof fetchCrossrefDepositedReferences>>[number];
 
 function tokenCoverage(expected: string, actual: ReadonlySet<string>): number {
 	const tokens = significantTokens(expected);
 	return tokens.length ? tokens.filter((token) => actual.has(token)).length / tokens.length : 0;
 }
 
-/** Pair each printed citation with the one deposited entry whose title or text it reproduces. */
-export function matchDepositedReferences<T extends { text: string }>(
+/** Pair each printed citation with the one known referenced work whose title or text it reproduces. */
+export function matchReferenceCandidates<T extends { text: string }>(
 	printed: readonly T[],
-	deposited: readonly CrossrefDepositedReference[],
-): (T & { doi: string })[] {
-	const unused = new Set(deposited);
+	candidates: readonly ReferenceCandidate[],
+): (T & { doi: string | null; arxivId: string | null })[] {
+	const unused = new Set(candidates);
 	return printed.flatMap((citation) => {
 		const text = normalizeBibliographicText(citation.text);
 		const tokens = new Set(significantTokens(text));
@@ -172,9 +138,9 @@ export function matchDepositedReferences<T extends { text: string }>(
 				(entry.title.length >= 12 && significantTokens(entry.title).length >= 3 && text.includes(entry.title)) ||
 				(!!entry.text && tokenCoverage(entry.text, tokens) >= 0.85 && tokenCoverage(text, new Set(significantTokens(entry.text))) >= 0.85),
 		);
-		if (new Set(matches.map(({ doi }) => doi)).size !== 1) return [];
+		if (new Set(matches.map(({ doi, arxivId }) => doi ?? `arxiv:${arxivId}`)).size !== 1) return [];
 		for (const match of matches) unused.delete(match);
-		return [{ ...citation, doi: matches[0]!.doi }];
+		return [{ ...citation, doi: matches[0]!.doi, arxivId: matches[0]!.arxivId }];
 	});
 }
 
@@ -190,7 +156,6 @@ export async function lookupDoiWork(doi: string): Promise<WorkCandidate | null> 
 		timeoutMs: CROSSREF_TIMEOUT_MS,
 		permanent: [400, 401, 403, 404, 406, 410],
 		missing: [404],
-		maxBytes: MAX_CROSSREF_WORK_BYTES,
 		headers: { Accept: 'application/vnd.citationstyles.csl+json', 'User-Agent': CROSSREF_USER_AGENT },
 	});
 	return work && workCandidate(work);

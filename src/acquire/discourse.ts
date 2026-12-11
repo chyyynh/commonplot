@@ -8,7 +8,6 @@ const GENERATOR = /<meta\s+name="generator"\s+content="Discourse\b/i;
 const TOPIC_PATH = /^(.*)\/t\/(?:[^/]+\/)?(\d+)(?:\/\d+)?\/?$/;
 /** The math plugin serves a formula as its TeX, which MathJax draws in the browser. */
 const UNDRAWN_MATH = /<(span|div) class="math">([^<]*)<\/\1>/g;
-const MAX_TOPIC_BYTES = 8 * 1024 * 1024;
 
 const TopicSchema = z.object({
 	created_at: z.string(),
@@ -31,7 +30,6 @@ export const readDiscourseTopic: HtmlEnhancer = async (html, url) => {
 		const topic = await fetchJson(`${origin}${folder}/t/${id}.json`, TopicSchema, {
 			label: 'Discourse topic',
 			timeoutMs: 10_000,
-			maxBytes: MAX_TOPIC_BYTES,
 		});
 		const post = topic.post_stream.posts.find(({ post_number }) => post_number === 1);
 		if (!post?.cooked.trim()) return null;

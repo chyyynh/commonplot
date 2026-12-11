@@ -2,7 +2,6 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
 import { stagePaperPage } from '../acquire/paper/pdf';
-import { stageResourceReferences } from '../acquire/paper/references';
 import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
@@ -18,9 +17,8 @@ import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
-import { failRequests, judgeMonitorRequests } from '../store/requests';
 import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type ResourcePersistenceTarget } from '../store/resources';
-import { admitRequests, enqueueMonitorDrafts } from './requests';
+import { admitRequests, enqueueMonitorDrafts, failRequests, judgeMonitorRequests } from './requests';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
 function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
@@ -313,10 +311,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						resourceId,
 						revision,
 						{
-							source: hosted.source,
 							title: hosted.title,
 							content: stringifyMarkdown(hosted.tree),
-							byline: hosted.creators.map((creator) => creator.literal),
 						},
 						instanceId,
 					),
@@ -372,12 +368,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						);
 						return leads.map(({ workflowId }) => workflowId);
 					}),
-			},
-			{
-				// Crossref fills in the citations that name no work.
-				name: 'references',
-				when: persistence.kind === 'paper' && written && !!hosted.references?.some(({ doi, arxivId }) => !doi && !arxivId),
-				run: () => stageResourceReferences(this.env, step, resourceId),
 			},
 			{
 				// The card of a paper or a document shows its first page, whatever image its site gave it.

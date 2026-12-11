@@ -1,41 +1,272 @@
+import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
 import { z } from 'zod';
 import { cleanText } from '../contracts/markdown';
 import { type EntityIdentitySource, type EntityType } from '../contracts/resource-kinds';
-import { askJev, type JevChoiceQuestion, type JevNoulQuestion, type JevQuestion } from '../lib/jev';
-import { withCoreDb } from '../store/db';
-import type { DerivationSource } from '../store/derivations';
-import {
-	type EntityCandidate,
-	listEntityCandidates,
-	listHandleEntities,
-	claimUnmatchedEntities,
-	listFullNames,
-	mergeEntities,
-	normalizeEntityName,
-	removeOrphanEntities,
-	type ResourceEntity,
-	setEntityType,
-	deferEntityMatch,
-	finishEntityMatch,
-	type UnmatchedEntity,
-} from '../store/entities';
+import { askJev, JEV_MAX_QUESTIONS, type JevChoiceQuestion, type JevNoulQuestion, type JevQuestion } from '../lib/jev';
+import { lockKeys, withCoreDb } from '../store/db';
+
+/**
+ * Case, width, spacing, dashes and punctuation never tell two entities apart. A parenthetical qualifier,
+ * the maker, does only for a single bare word ("Pi (Inflection AI)"); a longer or versioned name is
+ * already specific, so "GPT-6 Astra (OpenAI)" is "GPT-6 Astra".
+ */
+export function normalizeEntityName(name: string): string {
+	const normalized = name.normalize('NFKC').toLowerCase().trim();
+	const bare = normalized.replace(/\s*\([^)]*\)\s*$/u, '');
+	const specific = bare !== normalized && (/\s/u.test(bare) || /\d/u.test(bare));
+	return (specific ? bare : normalized).replace(/[\s\p{Pd}_.·・'’"]+/gu, '');
+}
+
+/** An entity a Resource is mainly about. */
+export type ResourceEntity = Readonly<{
+	name: string;
+	type: EntityType;
+	/** The stored entity it is, when the text's name was settled as one. */
+	id?: string;
+	/** For a name that is no stored entity, the stored ones written alike that were judged different: it never becomes one of them. */
+	rejected?: readonly string[];
+	/** The names the text wrote it with, which find it again in later texts. */
+	names: readonly string[];
+}>;
+
+/** An entity waiting to be matched against the others: one an account became, or one Resources name. */
+type UnmatchedEntity = Readonly<{
+	id: string;
+	name: string;
+	type: EntityType;
+	/** The account it is, if it is one. */
+	scheme: EntityIdentitySource | null;
+	value: string | null;
+	handle: string | null;
+	/** Some of the names it has been written by. */
+	names: string[];
+	/** How many Resources are mainly about it. */
+	uses: number;
+	/** Titles of the account's latest Resources, or of the Resources about the entity. */
+	titles: string[];
+}>;
+
+type EntityCandidate = Readonly<{
+	/** The normalized name or the name it was found by. */
+	query: string;
+	id: string;
+	name: string;
+	type: EntityType;
+	/** The platform of the account it is, if it is one's. */
+	account: EntityIdentitySource | null;
+	/** How alike the name it was found by is to one of its names: 1 when the keys are the same. */
+	score: number;
+	/** How many Resources are mainly about it. */
+	uses: number;
+	/** The Resource most about it, so a reader can tell same-named entities apart. */
+	example: string | null;
+}>;
+
+/** A claimed entity is not claimed again this long, so a match that died with its Worker runs again after it. */
+const MATCH_LEASE = sql`interval '10 minutes'`;
+/** A failed match waits this long, so an entity that keeps failing is not matched at every sweep. */
+const MATCH_RETRY = sql`interval '1 day'`;
+/** Entities removed in one sweep. */
+const ORPHAN_BATCH = 500;
+/** The lock namespace a new entity's name is made under, with its type: `<type>:<normalized name>`. */
+const ENTITY_NAME_LOCK = 'entity-name:';
+/** How many stored names one name may find by trigrams, before the candidates are weighed. */
+const SIMILAR_NAMES = 30;
+
+/** First 120 chars of plain text from an untitled Resource's body, used as its example when `r.title` is null. */
+const UNTITLED_EXCERPT_SQL = sql`(
+	SELECT NULLIF(BTRIM(left(array_to_string(ARRAY(SELECT jsonb_path_query(body.tree, 'strict $.**.value') #>> '{}'), ' '), 120)), '')
+	FROM resource_content body WHERE body.resource_id = r.id
+)`;
+
+/** Takes the most used entities due to be matched, leased so overlapping sweeps take each once. */
+async function claimUnmatchedEntities(db: NodePgDatabase, limit: number): Promise<UnmatchedEntity[]> {
+	const { rows } = await db.execute<UnmatchedEntity>(sql`
+		WITH claimed AS (
+			UPDATE entities SET match_due_at = NOW() + ${MATCH_LEASE}
+			WHERE id IN (
+				SELECT id FROM entities e WHERE match_due_at <= NOW()
+				ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = e.id AND used.subject) DESC, created_at
+				LIMIT ${limit} FOR UPDATE SKIP LOCKED
+			)
+			RETURNING id, name, type
+		)
+		SELECT claimed.id::text, claimed.name, claimed.type, account.source AS scheme, account.external_id AS value, account.profile ->> 'handle' AS handle,
+		       ARRAY(SELECT known.written FROM entity_aliases known WHERE known.entity_id = claimed.id ORDER BY known.written LIMIT 5) AS names,
+		       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = claimed.id AND used.subject) AS uses,
+		       CASE WHEN account.source IS NULL THEN ARRAY(
+		         SELECT r.title FROM resource_entities used JOIN resources r ON r.id = used.resource_id
+		         WHERE used.entity_id = claimed.id AND used.subject AND r.title IS NOT NULL
+		         ORDER BY r.published_date DESC NULLS LAST LIMIT 3
+		       ) ELSE array_remove(ARRAY(
+		         -- An untitled Resource, such as a post, shows the opening of its text instead.
+		         SELECT COALESCE(r.title, ${UNTITLED_EXCERPT_SQL})
+		         FROM resource_entities used
+		         JOIN resources r ON r.id = used.resource_id
+		         WHERE used.entity_id = claimed.id AND used.authored
+		         ORDER BY r.published_date DESC NULLS LAST LIMIT 3
+		       ), NULL) END AS titles
+		FROM claimed
+		LEFT JOIN LATERAL (SELECT * FROM entity_identities k WHERE k.entity_id = claimed.id ORDER BY k.source LIMIT 1) account ON true
+	`);
+	return rows;
+}
+
+/**
+ * Merges `loserId` into `winnerId`: its links (a subject of either stays one), accounts and names move to the
+ * winner, its URL and those that led to it now lead to the winner, and it is deleted with what stayed on it. False
+ * when either is gone, merged by another sweep meanwhile.
+ */
+async function mergeEntities(db: NodePgDatabase, loserId: string, winnerId: string) {
+	const loser = sql`${loserId}::uuid`;
+	const winner = sql`${winnerId}::uuid`;
+	return db.transaction(async (tx) => {
+		const { rows } = await tx.execute(sql`SELECT id FROM entities WHERE id IN (${loser}, ${winner}) ORDER BY id FOR UPDATE`);
+		if (rows.length < 2) return false;
+		// Move every child reference in one CTE before deleting `loser` in its own statement so `ON DELETE CASCADE` sees
+		// only the remaining unmoved duplicates on `loser`.
+		await tx.execute(sql`
+			WITH moved_links AS (
+				INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned, authored, author_position)
+				SELECT resource_id, ${winner}, subject, mentioned, authored, author_position FROM resource_entities WHERE entity_id = ${loser}
+				ON CONFLICT (resource_id, entity_id) DO UPDATE SET
+					subject = link.subject OR EXCLUDED.subject,
+					mentioned = link.mentioned OR EXCLUDED.mentioned,
+					authored = link.authored OR EXCLUDED.authored,
+					author_position = COALESCE(link.author_position, EXCLUDED.author_position)
+			), moved_identities AS (
+				UPDATE entity_identities SET entity_id = ${winner} WHERE entity_id = ${loser}
+			), moved_aliases AS (
+				INSERT INTO entity_aliases (normalized, entity_id, written)
+				SELECT normalized, ${winner}, written FROM entity_aliases WHERE entity_id = ${loser}
+				ON CONFLICT (normalized, entity_id) DO NOTHING
+			), moved_redirects AS (
+				UPDATE entity_redirects SET entity_id = ${winner} WHERE entity_id = ${loser}
+			)
+			INSERT INTO entity_redirects (short_id, entity_id)
+			SELECT short_id, ${winner} FROM entities WHERE id = ${loser}
+		`);
+		await tx.execute(sql`DELETE FROM entities WHERE id = ${loser}`);
+		return true;
+	});
+}
+
+/**
+ * Replaces what a Resource is about, and records each name the text used for each entity. Run inside the caller's
+ * transaction. A settled entity keeps its id. A new name becomes a stored entity of its type written alike that it was
+ * not judged different from, else a new one: made under a lock on its name and type, so writers making the same name
+ * at once make one entity. A settled entity merged away meanwhile is found the same way, by the names it moved with.
+ */
+export async function replaceResourceEntities(db: NodePgDatabase, resourceId: string, entities: readonly ResourceEntity[]) {
+	if (!entities.length) return;
+	const rows = entities.map(({ names, ...entity }) => ({
+		id: entity.id ?? null,
+		name: entity.name,
+		type: entity.type,
+		normalized: normalizeEntityName(entity.name),
+		rejected: entity.rejected ?? [],
+		names: names.map((name) => ({ key: normalizeEntityName(name), name: name.toLowerCase() })).filter(({ key }) => key),
+	}));
+	await lockKeys(
+		db,
+		ENTITY_NAME_LOCK,
+		rows.map(({ type, normalized }) => `${type}:${normalized}`),
+	);
+	await db.execute(sql`
+		WITH incoming AS MATERIALIZED (
+			SELECT incoming.*, gen_random_uuid() AS fresh FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
+			AS incoming(id uuid, name text, type text, normalized text, rejected jsonb, names jsonb)
+		), resolved AS MATERIALIZED (
+			SELECT incoming.*, COALESCE(
+				(SELECT settled.id FROM entities settled WHERE settled.id = incoming.id),
+				(SELECT alike.id FROM entity_aliases written JOIN entities alike ON alike.id = written.entity_id
+				 WHERE written.normalized = incoming.normalized AND alike.type = incoming.type AND NOT (incoming.rejected ? alike.id::text)
+				 ORDER BY (SELECT count(*) FROM resource_entities used WHERE used.entity_id = alike.id AND used.subject) DESC, alike.created_at
+				 LIMIT 1),
+				incoming.fresh
+			) AS entity_id
+			FROM incoming
+		), created AS (
+			INSERT INTO entities (id, name, type)
+			SELECT entity_id, name, type FROM resolved WHERE entity_id = fresh
+		), linked AS (
+			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned)
+			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, true, true
+			FROM resolved
+			ORDER BY entity_id
+			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
+				subject = true,
+				mentioned = true
+		)
+		INSERT INTO entity_aliases (normalized, entity_id, written)
+		SELECT DISTINCT ON (written.key, resolved.entity_id) written.key, resolved.entity_id, written.name
+		FROM resolved CROSS JOIN jsonb_to_recordset(resolved.names) AS written(key text, name text)
+		ORDER BY written.key, resolved.entity_id
+		ON CONFLICT (normalized, entity_id) DO NOTHING
+	`);
+}
+
+/**
+ * Stored entities that may be the names: those written with one of the keys, and those with a name sharing enough
+ * trigrams with one of the lowercase names (`%`, pg_trgm's similarity of at least 0.3).
+ */
+async function listEntityCandidates(db: NodePgDatabase, keys: readonly string[], names: readonly string[]): Promise<EntityCandidate[]> {
+	if (!keys.length && !names.length) return [];
+	const result = await db.execute<EntityCandidate>(sql`
+		WITH found AS (
+			SELECT normalized AS query, entity_id, 1::real AS score FROM entity_aliases WHERE normalized = ANY(${sql.param([...keys])}::text[])
+			UNION ALL
+			SELECT query.name, alike.entity_id, alike.score
+			FROM unnest(${sql.param([...names])}::text[]) AS query(name)
+			CROSS JOIN LATERAL (
+				SELECT entity_id, similarity(written, query.name) AS score FROM entity_aliases
+				WHERE written % query.name ORDER BY score DESC LIMIT ${SIMILAR_NAMES}
+			) alike
+		), best AS (
+			SELECT DISTINCT ON (query, entity_id) query, entity_id, score
+			FROM found
+			ORDER BY query, entity_id, score DESC
+		), matched AS (
+			SELECT e.id, e.name, e.type,
+			       (SELECT account.source FROM entity_identities account WHERE account.entity_id = e.id ORDER BY account.source LIMIT 1) AS account,
+			       (SELECT count(*)::int FROM resource_entities used WHERE used.entity_id = e.id AND used.subject) AS uses,
+			       -- An untitled Resource, such as a post, shows the opening of its text instead.
+			       (SELECT left(COALESCE(r.title, ${UNTITLED_EXCERPT_SQL}), 120)
+			        FROM resources r
+			        -- One link is picked before its Resource is read: ordering by the Resources read every one an entity has.
+			        WHERE r.id = (SELECT top.resource_id FROM resource_entities top WHERE top.entity_id = e.id ORDER BY top.subject DESC, top.authored DESC LIMIT 1)) AS example
+			FROM (SELECT DISTINCT entity_id FROM best) distinct_entity
+			JOIN entities e ON e.id = distinct_entity.entity_id
+		)
+		SELECT best.query, matched.id::text, matched.name, matched.type, matched.account, best.score, matched.uses, matched.example
+		FROM best JOIN matched ON matched.id = best.entity_id
+	`);
+	return result.rows;
+}
 
 const FASTINO_URL = 'https://api.fastino.ai/v1/chat/completions';
 const NER_MODEL = 'fastino/gliner2.5-multi-v1';
-const ENTITY_TEXT_MAX_LENGTH = 20_000;
-/** GLiNER reads 4,096 tokens at most; sentences are packed up to this many characters. */
-const NER_CHUNK_LENGTH = 1_500;
-const NER_CONCURRENCY = 4;
+/** Keep 0.5 so stored entities with modest NER confidence (e.g. abbreviations or CJK) still link; new entities require `NAMED_CONFIDENCE`. */
+const NER_THRESHOLD = 0.5;
+/** Main subjects appear in the title and opening prose; reading further only adds passing mentions. */
+export const ENTITY_TEXT_MAX_LENGTH = 6_000;
+/**
+ * GLiNER 2.5 reads 4,096 tokens at most. A Latin character is about a quarter of a token and a CJK one a token or more,
+ * so sentences are packed up to this weight, a character outside Latin weighing `WIDE_CHAR_WEIGHT`: 3,000 Latin
+ * characters or 1,500 CJK ones.
+ */
+const NER_CHUNK_WEIGHT = 3_000;
+const WIDE_CHAR_WEIGHT = 2;
+const WIDE_CHARS = /[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/gu;
+const chunkWeight = (text: string) => text.length + (WIDE_CHAR_WEIGHT - 1) * (text.match(WIDE_CHARS)?.length ?? 0);
 const LEAD_LENGTH = 400;
 const MAX_CANDIDATES = 10;
-/** Questions per Jev call; one of them asks what the text is about. */
-const MAX_LINK_QUESTIONS = 63;
-/** Entities kept for one text: a long piece names more, and the least named of them are left out. */
-const MAX_ENTITIES = 32;
-/** Names asked whether they are a main subject: the leading and most repeated ones, where subjects are. */
-const MAX_SUBJECT_QUESTIONS = 16;
+/** Leading and most repeated spans looked up against stored entities before picking the subjects to ask Jev about. */
+const MAX_CANDIDATE_SPANS = 32;
+/** Names asked whether they are a main subject: at most 3 questions each (`s`, `q`, `n`), well within `JEV_MAX_QUESTIONS` (64). */
+const MAX_SUBJECT_QUESTIONS = Math.min(16, Math.floor(JEV_MAX_QUESTIONS / 3));
 /**
  * Jev is this sure a name is one of the text's main subjects before it is one. Asked that way both parties of a deal
  * score near 1, where "mainly about" split them under any threshold; people quoted in it reach 0.8, so the bar is 0.9.
@@ -120,20 +351,24 @@ function mayBe(span: Span, candidate: EntityCandidate) {
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' });
 
 function textChunks(text: string) {
-	const chunks: string[] = [];
+	const chunks: { text: string; offset: number }[] = [];
 	let current = '';
-	for (const { segment } of sentences.segment(text)) {
-		// Code or unpunctuated text forms one long sentence; cut it at the chunk length.
-		for (let start = 0; start < segment.length; start += NER_CHUNK_LENGTH) {
-			const piece = segment.slice(start, start + NER_CHUNK_LENGTH);
-			if (current && current.length + piece.length > NER_CHUNK_LENGTH) {
-				chunks.push(current);
+	let currentOffset = 0;
+	for (const { segment, index } of sentences.segment(text)) {
+		// Code or unpunctuated text forms one long sentence; cut it where a piece stays within the weight.
+		const step = chunkWeight(segment) > segment.length ? NER_CHUNK_WEIGHT / WIDE_CHAR_WEIGHT : NER_CHUNK_WEIGHT;
+		for (let start = 0; start < segment.length; start += step) {
+			const piece = segment.slice(start, start + step);
+			if (current && chunkWeight(current) + chunkWeight(piece) > NER_CHUNK_WEIGHT) {
+				chunks.push({ text: current, offset: currentOffset });
 				current = '';
 			}
+			if (!current) currentOffset = index + start;
 			current += piece;
 		}
 	}
-	return [...chunks, current].filter((chunk) => chunk.trim());
+	if (current) chunks.push({ text: current, offset: currentOffset });
+	return chunks.filter((chunk) => chunk.text.trim());
 }
 
 const NerResponseSchema = z.object({
@@ -141,34 +376,98 @@ const NerResponseSchema = z.object({
 	usage: z.object({ total_tokens: z.number() }),
 });
 const NerEntitiesSchema = z.object({
-	entities: z.partialRecord(z.enum(NAMED_TYPES.map(({ name }) => name)), z.array(z.object({ text: z.string(), confidence: z.number() }))),
+	entities: z.partialRecord(
+		z.enum(NAMED_TYPES.map(({ name }) => name)),
+		z.array(z.object({ text: z.string(), confidence: z.number(), start: z.number().int().nonnegative().optional() })),
+	),
 });
 type FoundNames = z.infer<typeof NerEntitiesSchema>['entities'];
 
-/** Names GLiNER finds in one chunk, with their types. */
-async function findNames(chunk: string, env: CoreEnv) {
+const words = new Intl.Segmenter(undefined, { granularity: 'word' });
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const UNSPACED_GAP =
+	/(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]) (?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])/gu;
+
+/**
+ * GLiNER 2.5 takes each run between spaces as one word, read by its first token, so an unspaced Chinese or Japanese
+ * sentence is one word it can only find whole. A space goes wherever a Han or Kana word meets another word; `source[i]`
+ * is the chunk index of the spaced text's character `i`, -1 for an added space.
+ */
+function spaceWords(text: string) {
+	if (!UNSPACED.test(text)) return { spaced: text, source: null };
+	let spaced = '';
+	const source: number[] = [];
+	let previous = '';
+	for (const { segment, index } of words.segment(text)) {
+		if (previous && !/\s$/u.test(previous) && !/^\s/u.test(segment) && (UNSPACED.test(segment) || UNSPACED.test(previous))) {
+			spaced += ' ';
+			source.push(-1);
+		}
+		spaced += segment;
+		for (let i = 0; i < segment.length; i++) source.push(index + i);
+		previous = segment;
+	}
+	return { spaced, source };
+}
+
+/** Names found in the spaced text, written as the chunk has them and at the chunk's offsets. */
+function unspaceNames(found: FoundNames, spaced: string, source: readonly number[], text: string) {
+	const names: FoundNames = {};
+	for (const { name: type } of NAMED_TYPES)
+		names[type] = found[type]?.map(({ text: name, confidence, start }) => {
+			const from = start !== undefined && name && spaced.startsWith(name, start) ? source[start] : -1;
+			const to = from >= 0 && start !== undefined ? source[start + name.length - 1] : -1;
+			return from >= 0 && to >= 0
+				? { text: text.slice(from, to + 1), confidence, start: from }
+				: { text: name.replace(UNSPACED_GAP, ''), confidence };
+		});
+	return names;
+}
+
+/** Names GLiNER finds in one chunk, with their types and character offsets. */
+async function findNames(chunk: { text: string; offset: number }, env: CoreEnv) {
+	const { spaced, source } = spaceWords(chunk.text);
 	const response = await fetch(FASTINO_URL, {
 		method: 'POST',
 		headers: { authorization: `Bearer ${env.FASTINO_API_KEY}`, 'content-type': 'application/json' },
 		body: JSON.stringify({
 			model: NER_MODEL,
 			store: false,
-			messages: [{ role: 'user', content: chunk }],
+			threshold: NER_THRESHOLD,
+			messages: [{ role: 'user', content: spaced }],
 			schema: { entities: NAMED_TYPES },
 		}),
 		signal: AbortSignal.timeout(30_000),
 	});
 	if (!response.ok) throw new Error(`Fastino NER failed with ${response.status}: ${(await response.text()).slice(0, 200)}`);
 	const body = NerResponseSchema.parse(await response.json());
-	return { found: NerEntitiesSchema.parse(JSON.parse(body.choices[0].message.content)).entities, tokens: body.usage.total_tokens };
+	const found = NerEntitiesSchema.parse(JSON.parse(body.choices[0].message.content)).entities;
+	return {
+		found: source ? unspaceNames(found, spaced, source, chunk.text) : found,
+		text: chunk.text,
+		offset: chunk.offset,
+		tokens: body.usage.total_tokens,
+	};
+}
+
+const REGEX_META = /[.*+?^${}()|[\]\\]/g;
+const LATIN_START = /^[\p{Script=Latin}\p{N}]/u;
+const LATIN_END = /[\p{Script=Latin}\p{N}]$/u;
+
+/** Lead check when GLiNER's `start` does not point at the name: word-bounded for Latin/alphanumeric names so "Go" never matches "going". */
+function appearsInLead(lead: string, key: string) {
+	const before = LATIN_START.test(key) ? '(?<![\\p{Script=Latin}\\p{N}])' : '';
+	const after = LATIN_END.test(key) ? '(?![\\p{Script=Latin}\\p{N}])' : '';
+	if (!before && !after) return lead.includes(key);
+	return new RegExp(`${before}${key.replace(REGEX_META, '\\$&')}${after}`, 'u').test(lead);
 }
 
 /** Each distinct name across the chunks, with a surname alone folded into the one full name it shortens. */
-function collectSpans(chunks: readonly FoundNames[]) {
+function collectSpans(chunks: readonly { found: FoundNames; text: string; offset: number }[], lead: string) {
 	const spans = new Map<string, Span>();
-	for (const found of chunks)
+	for (const { found, text, offset } of chunks)
 		for (const { name: type } of NAMED_TYPES)
-			for (const { text: name, confidence } of found[type] ?? []) {
+			for (const { text: name, confidence, start } of found[type] ?? []) {
 				const key = spanKey(name);
 				if (!key) continue;
 				const span = spans.get(key) ?? {
@@ -183,7 +482,13 @@ function collectSpans(chunks: readonly FoundNames[]) {
 				};
 				span.count++;
 				span.handle ||= name.trim().startsWith('@');
-				span.confidence = Math.max(span.confidence, confidence);
+				// `start` is trusted only where the chunk has the name there: its unit (UTF-16, code points) is Fastino's to say.
+				const at = start !== undefined && text.startsWith(name, start) ? offset + start : undefined;
+				span.lead ||= at !== undefined ? at < LEAD_LENGTH : appearsInLead(lead, key);
+				if (confidence > span.confidence) {
+					span.confidence = confidence;
+					span.type = type;
+				}
 				spans.set(key, span);
 			}
 	const people = [...spans.values()].filter(({ type, text }) => type === 'person' && text.includes(' '));
@@ -192,10 +497,68 @@ function collectSpans(chunks: readonly FoundNames[]) {
 		const full = people.filter(({ text }) => [text.split(' ')[0], text.split(' ').at(-1)].some((part) => part?.toLowerCase() === key));
 		if (full.length === 1) {
 			full[0].count += span.count;
+			full[0].lead ||= span.lead;
 			spans.delete(key);
 		}
 	}
 	return spans;
+}
+
+/** A text names what it is about in its title and opening, where stored names are looked for. */
+const KNOWN_NAME_TEXT_LENGTH = 1_500;
+const KNOWN_NAME_MIN_LENGTH = 2;
+const KNOWN_NAME_MAX_LENGTH = 8;
+const UNSPACED_RUN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー・]+/gu;
+/** Stored types a known name may have: works and events written in Chinese or Japanese are too often common words. */
+const KNOWN_NAME_TYPES: readonly EntityType[] = ['person', 'organization', 'product'];
+
+/**
+ * Every piece of 2 to 8 characters of the opening's Chinese and Japanese, by place and longest first, with its key.
+ * GLiNER misses some stored names however its labels are worded (台積電, 景碩), so these keys are looked up with the
+ * spans' own.
+ */
+function unspacedPieces(text: string) {
+	return [...text.slice(0, KNOWN_NAME_TEXT_LENGTH).matchAll(UNSPACED_RUN)].flatMap(({ 0: run, index }) =>
+		Array.from({ length: run.length }, (_, at) => {
+			const longest = Math.min(KNOWN_NAME_MAX_LENGTH, run.length - at);
+			return Array.from({ length: Math.max(0, longest - KNOWN_NAME_MIN_LENGTH + 1) }, (_, cut) => {
+				const piece = run.slice(at, at + longest - cut);
+				return { text: piece, at: index + at, key: normalizeEntityName(piece) };
+			});
+		}).flat(),
+	);
+}
+
+/**
+ * Stored names among the pieces that no span has, as spans of their own: the longest at each place, counted across the
+ * text. A person with an account is left out, since display names such as 耳朵 are common words.
+ */
+function knownSpans(pieces: ReturnType<typeof unspacedPieces>, stored: readonly EntityCandidate[], spans: Map<string, Span>, text: string) {
+	const types = new Map<string, EntityType>();
+	// Most used first, so a key two entities share takes the type readers know it by.
+	for (const { query, type, account, score } of [...stored].sort((a, b) => b.uses - a.uses))
+		if (score === 1 && KNOWN_NAME_TYPES.includes(type) && !(type === 'person' && account) && !types.has(query)) types.set(query, type);
+	const known = new Map<string, Span>();
+	let covered = 0;
+	for (const { text: name, at, key } of pieces) {
+		const type = types.get(key);
+		if (at < covered || !type) continue;
+		covered = at + name.length;
+		const span = spans.get(spanKey(name)) ?? known.get(spanKey(name));
+		if (span) span.lead ||= at < LEAD_LENGTH;
+		else
+			known.set(spanKey(name), {
+				text: name,
+				type,
+				confidence: 0,
+				count: text.split(name).length - 1,
+				lead: at < LEAD_LENGTH,
+				candidates: [],
+				handle: false,
+				subject: 0,
+			});
+	}
+	return known;
 }
 
 /** Each candidate once, at its best score: most alike first, then most used. */
@@ -205,30 +568,48 @@ function rankCandidates(found: Iterable<EntityCandidate>) {
 	return [...best.values()].sort((a, b) => b.score - a.score || b.uses - a.uses);
 }
 
+const bySalience = ([, a]: [string, Span], [, b]: [string, Span]) =>
+	Number(b.lead) - Number(a.lead) || b.count - a.count || b.confidence - a.confidence;
+
 /**
- * Stored entities each name may be, most alike first, and whether the text opens with it. An @handle of a known X
- * account is that account's entity, with nothing left to ask.
+ * Stored entities each leading/frequent name may be, most alike first, and the stored names the opening has that
+ * GLiNER missed. An @handle of a known X account is that account's entity, with nothing left to disambiguate.
  */
 async function attachCandidates(spans: Map<string, Span>, text: string, env: CoreEnv) {
-	const lead = text.slice(0, LEAD_LENGTH).toLowerCase();
-	const handles = [...spans].filter(([, span]) => span.handle).map(([key]) => key);
-	const keys = [...new Set([...spans.keys()].flatMap(lookupKeys))];
-	const names = [...new Set([...spans.values()].map(({ text }) => text.toLowerCase()))];
+	const shortlisted = [...spans.entries()].sort(bySalience).slice(0, MAX_CANDIDATE_SPANS);
+	const shortlistedMap = new Map(shortlisted);
+	const handles = shortlisted.filter(([, span]) => span.handle).map(([key]) => key);
+	const pieces = unspacedPieces(text);
+	const keys = [...new Set([...shortlisted.flatMap(([key]) => lookupKeys(key)), ...pieces.map(({ key }) => key)])];
+	const names = [...new Set(shortlisted.map(([, { text }]) => text.toLowerCase()))];
 	const [stored, accounts] = await withCoreDb(env, (db) =>
-		Promise.all([listEntityCandidates(db, keys, names), listHandleEntities(db, handles)]),
+		Promise.all([
+			listEntityCandidates(db, keys, names),
+			handles.length
+				? db
+						.execute<{ handle: string; id: string; name: string; type: EntityType }>(sql`
+							SELECT lower(account.profile ->> 'handle') AS handle, entity.id::text, entity.name, entity.type
+							FROM entity_identities account JOIN entities entity ON entity.id = account.entity_id
+							WHERE account.source = 'twitter' AND lower(account.profile ->> 'handle') = ANY(${sql.param([...handles])}::text[])
+						`)
+						.then(({ rows }) => rows)
+				: [],
+		]),
 	);
 	for (const account of accounts) {
-		const span = spans.get(account.handle);
+		const span = shortlistedMap.get(account.handle);
 		if (span) span.entity = { name: account.name, type: account.type, id: account.id };
 	}
-	for (const [key, span] of spans) {
+	const known = knownSpans(pieces, stored, spans, text);
+	const ranked = [...shortlisted, ...known].sort(bySalience);
+	for (const [key, span] of ranked) {
 		const queries = new Set([...lookupKeys(key), span.text.toLowerCase()]);
 		let found = rankCandidates(stored.filter((candidate) => queries.has(candidate.query) && mayBe(span, candidate)));
 		// Single-use variants are noise once a name has several candidates.
 		if (found.some(({ uses }) => uses >= 2)) found = found.filter(({ uses }) => uses >= 2);
-		span.lead = lead.includes(key);
 		span.candidates = found.slice(0, MAX_CANDIDATES);
 	}
+	return { ranked: ranked.map(([, span]) => span), known: known.size };
 }
 
 /** A product that keeps releasing is one entity: its versions, tiers and sizes are not entities of their own. */
@@ -270,36 +651,24 @@ function namedQuestion(span: Span): JevQuestion {
 }
 
 /**
- * One Jev call settles each name, leading and most repeated names first, and asks of each whether it is one of the
- * text's main subjects: one question a name, so a text may have several subjects or none. Sets each settled span's entity and how
- * sure Jev is that it is a subject; returns the questions asked.
- *
- * A name no stored entity has becomes one only as a subject of the text. One a text names in passing, and no other
- * text is about, would be an entity of its own that nothing leads to: two in three were, each matched against the
- * rest for nothing. So only the names asked about as subjects are asked whether they are proper names.
+ * One Jev call asks which leading/frequent names are main subjects of the text, disambiguates their stored
+ * candidates, and checks whether an unmatched subject is a proper name of its own. Passing mentions are dropped.
  */
-async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, processingId: string) {
-	const ranked = [...spans].sort((a, b) => Number(b.lead) - Number(a.lead) || b.count - a.count || b.confidence - a.confidence);
+async function settleSpans(ranked: readonly Span[], text: string, env: CoreEnv, processingId: string) {
 	const questions: Record<string, JevQuestion> = {};
-	const subjects = ranked
-		.filter((span) => span.entity || span.candidates.length || span.confidence >= NAMED_CONFIDENCE)
-		.slice(0, MAX_SUBJECT_QUESTIONS);
-	const mayBeSubject = new Set(subjects);
-	const asked: { id: string; span: Span; fresh: boolean }[] = [];
-	for (const span of ranked) {
-		if (asked.length >= MAX_LINK_QUESTIONS) break;
-		const fresh = mayBeNew(span) && mayBeSubject.has(span);
-		if (span.entity || !(span.candidates.length || fresh)) continue;
-		const id = `q${asked.length}`;
-		if (span.candidates.length) questions[id] = candidateQuestion(span);
-		if (fresh) questions[`n${asked.length}`] = namedQuestion(span);
-		asked.push({ id, span, fresh });
-	}
-	for (const [index, span] of subjects.entries())
+	const subjects = ranked.filter((span) => span.entity || span.candidates.length || mayBeNew(span)).slice(0, MAX_SUBJECT_QUESTIONS);
+	const asked: { index: number; span: Span; fresh: boolean }[] = [];
+	for (const [index, span] of subjects.entries()) {
 		questions[`s${index}`] = {
 			type: 'noul',
 			instructions: `Is "${span.text}" one of the main subjects of this text, rather than something it only mentions in passing?`,
 		};
+		if (span.entity) continue;
+		const fresh = mayBeNew(span);
+		if (span.candidates.length) questions[`q${index}`] = candidateQuestion(span);
+		if (fresh) questions[`n${index}`] = namedQuestion(span);
+		asked.push({ index, span, fresh });
+	}
 	if (!Object.keys(questions).length) return { questions: 0, tokens: 0, model: undefined };
 
 	const result = await askJev(env, { feature: 'resource-entities', processing_id: processingId }, text, questions);
@@ -307,9 +676,10 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 		const answer = result.answers[`s${index}`];
 		if (answer && 'noul' in answer) span.subject = answer.noul;
 	}
-	for (const { id, span, fresh } of asked) {
-		const which = result.answers[id];
-		const named = fresh ? result.answers[`n${id.slice(1)}`] : undefined;
+	for (const { index, span, fresh } of asked) {
+		if (span.subject < SUBJECT_CONFIDENCE) continue;
+		const which = result.answers[`q${index}`];
+		const named = fresh ? result.answers[`n${index}`] : undefined;
 		// A name unsure between stored candidates is neither: only one that is none of them may be new.
 		if (which && 'choice' in which && which.choice !== 'none') {
 			const picked = span.candidates[Number(which.choice.slice(1))];
@@ -317,83 +687,63 @@ async function settleSpans(spans: Iterable<Span>, text: string, env: CoreEnv, pr
 			const needed =
 				picked && normalizeEntityName(picked.name) === normalizeEntityName(span.text) ? SAME_NAME_CONFIDENCE : CANDIDATE_CONFIDENCE;
 			if (picked && sure >= needed) span.entity = { name: picked.name, type: picked.type, id: picked.id };
-		} else if (
-			span.type !== 'place' &&
-			span.subject >= SUBJECT_CONFIDENCE &&
-			named &&
-			'noul' in named &&
-			named.noul >= NEW_ENTITY_CONFIDENCE
-		)
+		} else if (span.type !== 'place' && named && 'noul' in named && named.noul >= NEW_ENTITY_CONFIDENCE)
 			span.entity = { name: span.text, type: span.type, rejected: span.candidates.map(({ id }) => id) };
 	}
 	return { questions: Object.keys(questions).length, tokens: result.usage.input_tokens, model: result.model };
 }
 
-/**
- * Settled names that are one entity are one entity, a subject when the text is mainly about any of its names; subjects
- * and then the most named are kept. The site and the authors (`credited`) are kept only as subjects, as a company's
- * blog is about its own models.
- */
-function collectEntities(spans: Iterable<Span>, credited: readonly string[]): ResourceEntity[] {
-	const entities = new Map<
-		string,
-		{ name: string; type: EntityType; subject: boolean; id?: string; rejected?: string[]; names: string[]; count: number }
-	>();
+/** Settled subject spans that refer to the same entity are folded into one, most named first. */
+function collectEntities(spans: Iterable<Span>): ResourceEntity[] {
+	const entities = new Map<string, { name: string; type: EntityType; id?: string; rejected?: string[]; names: string[]; count: number }>();
 	for (const span of spans) {
-		if (!span.entity) continue;
+		if (!span.entity || span.subject < SUBJECT_CONFIDENCE) continue;
 		// A new name is one entity per type: the same name as another type is another thing.
 		const key = span.entity.id ?? `${span.entity.type}:${normalizeEntityName(span.entity.name)}`;
-		const entity = entities.get(key) ?? { ...span.entity, subject: false, names: [], count: 0 };
-		entity.subject ||= span.subject >= SUBJECT_CONFIDENCE;
+		const entity = entities.get(key) ?? { ...span.entity, names: [], count: 0 };
 		entity.count += span.count;
 		entity.names.push(span.text);
 		entities.set(key, entity);
 	}
-	const creditedKeys = new Set(credited.map(normalizeEntityName));
-	return [...entities.values()]
-		.filter((entity) => entity.subject || !creditedKeys.has(normalizeEntityName(entity.name)))
-		.sort((a, b) => Number(b.subject) - Number(a.subject) || b.count - a.count)
-		.slice(0, MAX_ENTITIES)
-		.map(({ count: _, ...entity }) => entity);
+	return [...entities.values()].sort((a, b) => b.count - a.count).map(({ count: _, ...entity }) => entity);
 }
 
 /**
- * Relates corpus originals through the named things they share. GLiNER finds the names, stored entities
- * written with the same or a similar name are the candidates, and one Jev call picks the candidate each name is,
- * tells a new name from a generic term, and says which names the text is mainly about.
+ * Relates corpus originals through the main subjects they share. GLiNER finds the names, stored entities
+ * written with the same or a similar name are the candidates, and one Jev call says which names the text is
+ * mainly about, picks the stored candidate each is, and tells a new name from a generic term.
  */
 export async function extractResourceEntities(
-	resource: Pick<DerivationSource, 'title' | 'content' | 'source' | 'byline'>,
+	resource: Readonly<{ title: string | null; content: string }>,
 	env: CoreEnv,
 	processingId: string,
 ): Promise<ResourceEntity[]> {
 	const startedAt = performance.now();
 	const text = `${resource.title ?? ''}\n${resource.content}`.trim().slice(0, ENTITY_TEXT_MAX_LENGTH);
 	if (!text) return [];
-	const limit = pLimit(NER_CONCURRENCY);
-	const chunks = await Promise.all(textChunks(text).map((chunk) => limit(() => findNames(chunk, env))));
-	const spans = collectSpans(chunks.map(({ found }) => found));
-	await attachCandidates(spans, text, env);
-	const link = await settleSpans(spans.values(), text, env, processingId);
-	const entities = collectEntities(spans.values(), [resource.source, ...resource.byline]);
+	const chunks = await Promise.all(textChunks(text).map((chunk) => findNames(chunk, env)));
+	const spans = collectSpans(chunks, text.slice(0, LEAD_LENGTH).toLowerCase());
+	const { ranked: shortlisted, known } = await attachCandidates(spans, text, env);
+	const link = await settleSpans(shortlisted, text, env, processingId);
+	const entities = collectEntities(shortlisted);
 	console.info({
 		tag: 'AI',
 		event: 'entities_completed',
 		processing_id: processingId,
 		latency_ms: Math.round(performance.now() - startedAt),
 		names: spans.size,
+		known_names: known,
 		questions: link.questions,
 		ner_tokens: chunks.reduce((sum, { tokens }) => sum + tokens, 0),
 		link_tokens: link.tokens,
 		link_model: link.model,
 		entities: entities.length,
-		subjects: entities.filter(({ subject }) => subject).length,
 	});
 	return entities;
 }
 
 /** Entities matched in one sweep, and how many at once. */
-const MATCH_BATCH = 300;
+const MATCH_BATCH = 40;
 const MATCH_CONCURRENCY = 4;
 /** How sure Jev must be before two entities merge, since a wrong merge moves Resources. */
 const MERGE_CONFIDENCE = 0.8;
@@ -481,7 +831,8 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 		// It stays an entity of its own, and is what Jev says the account is.
 		const kind = answers.kind;
 		const type = kind && (kind.probabilities[kind.choice] ?? 0) >= ACCOUNT_TYPE_CONFIDENCE ? kind.choice : undefined;
-		if (type && type in ACCOUNT_TYPES && type !== account.type) await setEntityType(db, account.id, type as keyof typeof ACCOUNT_TYPES);
+		if (type && type in ACCOUNT_TYPES && type !== account.type)
+			await db.execute(sql`UPDATE entities SET type = ${type as keyof typeof ACCOUNT_TYPES} WHERE id = ${account.id}::uuid`);
 		return 0;
 	}
 	console.info({
@@ -496,35 +847,10 @@ async function matchAccount(env: CoreEnv, db: NodePgDatabase, account: Unmatched
 }
 
 /**
- * A person named by one word (Biden, Elon) against the people whose full name that word begins or ends: Jev reads what
- * Resources say about them and picks the one meant, which the name merges into.
- */
-async function matchFullName(env: CoreEnv, db: NodePgDatabase, entity: UnmatchedEntity) {
-	const people = await listFullNames(db, entity.id, entity.name);
-	if (!people.length) return 0;
-	const criteria: Record<string, string> = Object.fromEntries(people.map((person, index) => [`c${index}`, `${person.name}, a person`]));
-	criteria.none = 'None of these, different people in different texts, or not sure';
-	const { answers } = await askJev(env, { feature: 'entity-matching', processing_id: entity.id }, describeEntity(entity), {
-		who: { type: 'choice', instructions: `Which person is "${entity.name}" in these texts?`, criteria },
-	});
-	const answer = answers.who;
-	if (!answer || answer.choice === 'none') return 0;
-	const person = people[Number(answer.choice.slice(1))];
-	if (!person || (answer.probabilities[answer.choice] ?? 0) < MERGE_CONFIDENCE) return 0;
-	if (!(await mergeEntities(db, entity.id, person.id))) return 0;
-	console.info({ tag: 'AI', event: 'entity_merged', by: 'full_name', name: entity.name, into: person.name });
-	return 1;
-}
-
-/**
- * An entity Resources name against the stored entities named alike, one question each, since several may be it. Those
- * Jev is sure are the same merge into the most named of them.
+ * An entity Resources are about against the stored entities named alike (including full names via alias trigrams), one
+ * question each, since several may be it. Those Jev is sure are the same merge into the most used of them.
  */
 async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: UnmatchedEntity) {
-	if (entity.type === 'person' && !/\s/u.test(entity.name)) {
-		const merged = await matchFullName(env, db, entity);
-		if (merged) return merged;
-	}
 	const candidates = await listMatchCandidates(db, entity, [entity.name, ...entity.names], LINKABLE_TYPES[entity.type]);
 	if (!candidates.length) return 0;
 	const questions: Record<string, JevNoulQuestion> = Object.fromEntries(
@@ -546,7 +872,12 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
 		same: same.map(({ name }) => name),
 		different: candidates.filter((candidate) => !same.includes(candidate)).map(({ name }) => name),
 	});
-	const [winner, ...losers] = [{ id: entity.id, name: entity.name, uses: entity.uses }, ...same].sort((a, b) => b.uses - a.uses);
+	// A person written in full keeps the name over one word for them, however much more the word is used: the word
+	// moves to the full name's aliases, so a text naming only "Biden" links to Joe Biden. Otherwise the more used stays.
+	const fullPerson = (candidate: { name: string; type: EntityType }) => candidate.type === 'person' && !isOneWordName(candidate.name);
+	const [winner, ...losers] = [{ id: entity.id, name: entity.name, type: entity.type, uses: entity.uses }, ...same].sort(
+		(a, b) => Number(fullPerson(b)) - Number(fullPerson(a)) || b.uses - a.uses,
+	);
 	let merged = 0;
 	for (const loser of losers)
 		if (await mergeEntities(db, loser.id, winner.id)) {
@@ -561,7 +892,16 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
  * logs which way found it (`by`). The sweep first removes the entities nothing holds.
  */
 export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
-	const removed = await removeOrphanEntities(db);
+	// Remove entities nothing holds any more (older than a day so active writers are left alone).
+	const { rowCount: removed } = await db.execute(sql`
+		DELETE FROM entities WHERE id IN (
+			SELECT e.id FROM entities e
+			WHERE e.created_at < NOW() - interval '1 day'
+				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id AND (used.subject OR used.authored))
+				AND NOT EXISTS (SELECT 1 FROM entity_identities account WHERE account.entity_id = e.id)
+			LIMIT ${ORPHAN_BATCH} FOR UPDATE SKIP LOCKED
+		)
+	`);
 	if (removed) console.info({ tag: 'AI', event: 'entities_orphaned', removed });
 	const entities = await claimUnmatchedEntities(db, MATCH_BATCH);
 	const limit = pLimit(MATCH_CONCURRENCY);
@@ -570,10 +910,10 @@ export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
 			limit(async () => {
 				try {
 					const merged = await (entity.scheme ? matchAccount(env, db, entity as UnmatchedAccount) : matchNamedEntity(env, db, entity));
-					await finishEntityMatch(db, entity.id);
+					await db.execute(sql`UPDATE entities SET match_due_at = NULL WHERE id = ${entity.id}::uuid`);
 					return merged;
 				} catch (error) {
-					await deferEntityMatch(db, entity.id);
+					await db.execute(sql`UPDATE entities SET match_due_at = NOW() + ${MATCH_RETRY} WHERE id = ${entity.id}::uuid`);
 					console.warn({ tag: 'AI', event: 'entity_match_failed', entity_id: entity.id, error: String(error) });
 					return 0;
 				}

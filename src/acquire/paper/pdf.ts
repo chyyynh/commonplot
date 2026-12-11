@@ -19,6 +19,8 @@ import {
 	OCR_ARTIFACT_VERSION,
 	OcrDocumentSchema,
 	type OcrDocument,
+	type PdfOutline,
+	PdfOutlineSchema,
 	type PdfPictureCrop,
 	pdfPictureCrops,
 	recognizePdf,
@@ -26,6 +28,7 @@ import {
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4_096;
+const MAX_OUTLINE_BYTES = 4 * 1024 * 1024;
 const PDF_RENDER_NAME = 'pdf-render-v1';
 const RENDER_BATCH_SIZE = 8;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -318,6 +321,32 @@ async function stagePdfPictures(env: CoreEnv, step: WorkflowStep, pdf: PdfSource
 	}
 }
 
+/** The stored PDF's own outline, as the renderer reads it: empty for a PDF that has none. */
+async function readPdfOutline(env: CoreEnv, inputContentHash: string): Promise<PdfOutline> {
+	const pdf = await env.R2.get(blobKey(inputContentHash));
+	if (!pdf) throw new NonRetryableError('PDF source object is missing');
+	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME).outline(pdf.body, pdf.size);
+	if (!response.ok) {
+		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'PDF outline error');
+		throw statusError(response.status, [400, 413, 415, 422], `PDF outline failed with ${response.status}: ${body}`);
+	}
+	const answer = JSON.parse(await readBoundedResponseText(response, MAX_OUTLINE_BYTES, 'PDF outline', true)) as { outline?: unknown };
+	return PdfOutlineSchema.parse(answer.outline);
+}
+
+/**
+ * The PDF's outline, asked in a step of its own, which the body waits for but never fails by: a PDF the renderer
+ * cannot open, or could not get to, is ranked as one without an outline.
+ */
+async function stagePdfOutline(env: CoreEnv, step: WorkflowStep, pdf: PdfSource, scope: string): Promise<PdfOutline> {
+	try {
+		return await stepJson(step, `read-pdf-outline-v1-${scope}`, PDF_PICTURES_STEP, () => readPdfOutline(env, pdf.inputContentHash));
+	} catch (error) {
+		console.warn({ tag: 'PDF_PARSE', event: 'pdf_outline_unread', source: pdf.sourceLabel, error: errorMessage(error) });
+		return [];
+	}
+}
+
 /**
  * Mistral reads the body of every PDF. Its first page is where it prints its DOI or arXiv id and its title; without a
  * printed title it is titled by its file name.
@@ -326,8 +355,9 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 	// A fetched PDF is one of several a run may read; an owned upload is the run's only one.
 	const scope = pdf.url ? blobKey(pdf.inputContentHash) : 'stored';
 	const crops = await stepJson(step, `read-pdf-ocr-v1-${scope}`, PDF_PARSE_STEP, async () => pdfPictureCrops(await pdfOcr(env, pdf)));
+	const outline = await stagePdfOutline(env, step, pdf, scope);
 	const pictures = await stagePdfPictures(env, step, pdf, scope, crops);
-	const body = await stepJson(step, `parse-pdf-body-v8-${scope}`, PDF_PARSE_STEP, async () => {
+	const body = await stepJson(step, `parse-pdf-body-v9-${scope}`, PDF_PARSE_STEP, async () => {
 		const pdfStorageKey = blobKey(pdf.inputContentHash);
 		// A PDF removed meanwhile was swept before its pictures were stored: nothing would remove them later.
 		if (!(await env.R2.head(pdfStorageKey))) {
@@ -337,8 +367,16 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		const { tree, references, paperIdentifierText, title, parse } = normalizeOcrPdf(
 			await pdfOcr(env, pdf),
 			new Map(Object.entries(pictures).map(([id, picture]) => [id, shownSize(picture)])),
+			outline,
 		);
-		console.info({ tag: 'PDF_PARSE', event: 'pdf_body_completed', source: pdf.sourceLabel, crops: crops.length, ...parse });
+		console.info({
+			tag: 'PDF_PARSE',
+			event: 'pdf_body_completed',
+			source: pdf.sourceLabel,
+			crops: crops.length,
+			outline: outline.length,
+			...parse,
+		});
 		return { tree, references, paperIdentifierText, title };
 	});
 	if (!body.tree.children.length) throw new NonRetryableError(`${pdf.sourceLabel} has no readable text`);
@@ -393,7 +431,7 @@ const READY_POLL_MS = 250;
 const PING_TIMEOUT_MS = 5_000;
 const RENDER_REQUEST_TIMEOUT_MS = 240_000;
 
-/** Durable Object-scheduled PDF renderer (pdf.js and canvas). Each call streams one R2 PDF into the container. */
+/** Durable Object-scheduled PDF renderer and reader (pdf.js and canvas). Each call streams one R2 PDF into the container. */
 export class PdfRender extends DurableObject<CoreEnv> {
 	constructor(ctx: DurableObjectState, env: CoreEnv) {
 		super(ctx, env);
@@ -403,19 +441,28 @@ export class PdfRender extends DurableObject<CoreEnv> {
 	}
 
 	/** Streams one PNG row per area. */
-	async render(input: ReadableStream<Uint8Array>, byteLength: number, areas: readonly (PdfArea & { id: string })[]) {
+	render(input: ReadableStream<Uint8Array>, byteLength: number, areas: readonly (PdfArea & { id: string })[]) {
+		return this.ask('render', input, byteLength, { 'x-pdf-areas': JSON.stringify(areas) });
+	}
+
+	/** The PDF's own outline as JSON: `{ outline: [{ depth, title }] }`. */
+	outline(input: ReadableStream<Uint8Array>, byteLength: number) {
+		return this.ask('outline', input, byteLength, {});
+	}
+
+	private async ask(what: 'render' | 'outline', input: ReadableStream<Uint8Array>, byteLength: number, headers: Record<string, string>) {
 		const port = await this.ensureReady(input, byteLength);
 		const startedAt = Date.now();
-		const response = await port.fetch('http://pdf-render/render', {
+		const response = await port.fetch(`http://pdf-render/${what}`, {
 			body: input.pipeThrough(new FixedLengthStream(byteLength)),
-			headers: { 'content-type': 'application/pdf', 'x-pdf-areas': JSON.stringify(areas) },
+			headers: { 'content-type': 'application/pdf', ...headers },
 			method: 'POST',
 			signal: AbortSignal.timeout(RENDER_REQUEST_TIMEOUT_MS),
 		});
 		console.info({
 			tag: 'PDF_PARSE',
 			event: 'pdf_render_request_completed',
-			areas: areas.length,
+			asked: what,
 			status: response.status,
 			duration_ms: Date.now() - startedAt,
 			byte_length: byteLength,

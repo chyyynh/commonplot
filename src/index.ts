@@ -5,8 +5,10 @@ import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { ResourceImportDispatchSchema } from './contracts/processing-target';
 import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
+import { MAX_CLIP_CHARACTERS, SPEECH_LANGUAGE, speechClipName } from './contracts/speech';
 import { matchEntities } from './derive/entities';
-import { rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
+import { speak } from './derive/speech';
+import { importProgress, rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
 import { admitRequests, reconcileRequests } from './ingest/requests';
 import { deleteOwnedImages } from './lib/image-rehosting';
@@ -14,7 +16,6 @@ import { runMonitors } from './monitors';
 import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
 import { consumeSearchSyncBatch } from './search/sync-consumer';
 import { withCoreDb } from './store/db';
-import { importProgress } from './store/derivations';
 import { deleteResource, findResourcesByUrls } from './store/resources';
 
 export { PdfRender } from './acquire/paper/pdf';
@@ -145,6 +146,16 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	requestResourceTranslation(resourceId: string, lang: string) {
 		const id = z.uuid().parse(resourceId);
 		return requestContentTranslation(this.env, id, z.enum(CONTENT_TRANSLATION_LANGS).parse(lang));
+	}
+
+	/**
+	 * A passage read aloud: its stored clip, made first if nobody has heard it. The app Worker decides what a
+	 * Resource's passages are and bills a clip that was made.
+	 */
+	speakPassage(text: string, language: string) {
+		const words = z.string().trim().min(1).max(MAX_CLIP_CHARACTERS).parse(text);
+		const spoken = z.string().regex(SPEECH_LANGUAGE).parse(language);
+		return speak(this.env, speechClipName(words, spoken), words, spoken);
 	}
 
 	/** Ranked corpus candidates with matched passages; the app Worker authoritatively filters and hydrates them. */

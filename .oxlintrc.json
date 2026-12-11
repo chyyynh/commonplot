@@ -24,8 +24,37 @@
 		"typescript/no-base-to-string": "error",
 		"typescript/only-throw-error": "error",
 		"typescript/prefer-promise-reject-errors": "error",
-		"typescript/no-deprecated": "error"
+		"typescript/no-deprecated": "error",
+		"eslint/no-restricted-imports": [
+			"error",
+			{
+				"patterns": [
+					{
+						"group": ["@/*", "@think/*", "@core/*"],
+						"message": "Core is mirrored as a standalone public repo and must not import outside workers/core-worker/."
+					}
+				]
+			}
+		]
 	},
+	"overrides": [
+		{
+			"files": ["src/contracts/**"],
+			"rules": {
+				"eslint/no-restricted-imports": [
+					"error",
+					{
+						"patterns": [
+							{
+								"group": ["cloudflare:*", "@/*", "@think/*", "@core/*"],
+								"message": "Contracts must stay pure data and Zod schemas without Cloudflare runtime or cross-workspace imports."
+							}
+						]
+					}
+				]
+			}
+		}
+	],
 	"options": {
 		"typeAware": true
 	}

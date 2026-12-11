@@ -1,8 +1,10 @@
-// Draws areas of a PDF's pages as images: figures and a paper's first page.
+// Draws areas of a PDF's pages as images, figures and a paper's first page, and reads a PDF's outline.
 // POST /render takes the PDF as its body and the areas in `x-pdf-areas`, each `{ id, page, box, scale }` where `box`
 // is `[left, top, right, bottom]` as fractions of the page and `scale` how many pixels a printed point becomes, and
 // answers one NDJSON row per area: `{ id, imageBase64 }`, a PNG or, where that is too large (a photograph), a JPEG,
 // or `{ id, error, retryable }` for one that could not be drawn.
+// POST /outline takes the PDF as its body and answers its own table of contents, the bookmarks its typesetter wrote:
+// `{ outline: [{ depth, title }] }` in reading order, `depth` counted from 0, and empty for a PDF that has none.
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -20,6 +22,10 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const JPEG_QUALITY = 90;
 const LOAD_TIMEOUT_MS = 30_000;
 const AREA_TIMEOUT_MS = 45_000;
+const OUTLINE_TIMEOUT_MS = 30_000;
+const MAX_OUTLINE = 2_000;
+const MAX_OUTLINE_DEPTH = 8;
+const MAX_TITLE_CHARS = 500;
 const DESTROY_TIMEOUT_MS = 10_000;
 
 const PDFJS = dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'));
@@ -133,17 +139,8 @@ async function writeRow(response, row) {
 	});
 }
 
-async function render(request, response) {
-	if (request.destroyed || response.destroyed) return;
-	if (!request.headers['content-type']?.toLowerCase().startsWith('application/pdf'))
-		throw new HttpError(415, 'Content-Type must be application/pdf.');
-	let areas;
-	try {
-		areas = JSON.parse(request.headers['x-pdf-areas'] ?? 'null');
-	} catch {
-		throw new HttpError(400, 'Invalid areas.');
-	}
-	if (!validAreas(areas)) throw new HttpError(400, 'Invalid areas.');
+/** The request's PDF opened for `use`, which answers from it, and freed afterwards. */
+async function withDocument(request, response, use) {
 	const abort = new AbortController();
 	const onClose = () => {
 		if (!response.writableEnded) abort.abort();
@@ -168,19 +165,7 @@ async function render(request, response) {
 			if (error instanceof Error && error.message.includes('timed out')) throw error;
 			throw new HttpError(422, error instanceof Error ? error.message : 'PDF could not be read.');
 		}
-		response.writeHead(200, { 'content-type': 'application/x-ndjson' });
-		for (const area of areas) {
-			if (abort.signal.aborted || response.destroyed) return;
-			let row;
-			try {
-				row = { id: area.id, imageBase64: (await renderArea(document, area, abort.signal)).toString('base64') };
-			} catch (error) {
-				if (abort.signal.aborted) return;
-				row = { id: area.id, error: String(error?.message ?? error).slice(0, 1000), retryable: !(error instanceof HttpError) };
-			}
-			await writeRow(response, row);
-		}
-		response.end();
+		await use(document, abort.signal);
 	} finally {
 		response.removeListener('close', onClose);
 		if (task) {
@@ -195,11 +180,55 @@ async function render(request, response) {
 	}
 }
 
+async function render(request, response) {
+	let areas;
+	try {
+		areas = JSON.parse(request.headers['x-pdf-areas'] ?? 'null');
+	} catch {
+		throw new HttpError(400, 'Invalid areas.');
+	}
+	if (!validAreas(areas)) throw new HttpError(400, 'Invalid areas.');
+	await withDocument(request, response, async (document, signal) => {
+		response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+		for (const area of areas) {
+			if (signal.aborted || response.destroyed) return;
+			let row;
+			try {
+				row = { id: area.id, imageBase64: (await renderArea(document, area, signal)).toString('base64') };
+			} catch (error) {
+				if (signal.aborted) return;
+				row = { id: area.id, error: String(error?.message ?? error).slice(0, 1000), retryable: !(error instanceof HttpError) };
+			}
+			await writeRow(response, row);
+		}
+		response.end();
+	});
+}
+
+async function outline(request, response) {
+	await withDocument(request, response, async (document, signal) => {
+		const entries = [];
+		const walk = (items, depth) => {
+			for (const item of items ?? []) {
+				if (entries.length >= MAX_OUTLINE) return;
+				entries.push({ depth, title: String(item.title ?? '').slice(0, MAX_TITLE_CHARS) });
+				if (depth < MAX_OUTLINE_DEPTH) walk(item.items, depth + 1);
+			}
+		};
+		walk(await bounded(document.getOutline(), OUTLINE_TIMEOUT_MS, { signal, label: 'PDF outline' }), 0);
+		if (signal.aborted) return;
+		response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ outline: entries }));
+	});
+}
+
+const ANSWERS = { '/render': render, '/outline': outline };
+
 // One PDF at a time keeps memory to one document's; a few more wait their turn, and the rest are told to retry.
 let queue = Promise.resolve();
 let pending = 0;
 const server = createServer((request, response) => {
-	if (request.method !== 'POST' || request.url !== '/render') {
+	const answer = request.method === 'POST' ? ANSWERS[request.url] : undefined;
+	if (!answer) {
 		response.writeHead(404).end();
 		return;
 	}
@@ -210,7 +239,10 @@ const server = createServer((request, response) => {
 	pending++;
 	queue = queue.then(async () => {
 		try {
-			await render(request, response);
+			if (request.destroyed || response.destroyed) return;
+			if (!request.headers['content-type']?.toLowerCase().startsWith('application/pdf'))
+				throw new HttpError(415, 'Content-Type must be application/pdf.');
+			await answer(request, response);
 		} catch (error) {
 			console.error({ event: 'pdf_render_failed', error: String(error?.message ?? error) });
 			if (response.headersSent) response.destroy();

@@ -28,7 +28,15 @@ import {
 } from '../src/contracts/resource-kinds.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const SOURCE_DIRS = ['src/store', 'src/search'];
+
+/** Every TypeScript source file under `dir`, recursively (excluding ambient `.d.ts`). */
+function tsFiles(dir) {
+	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) return tsFiles(path);
+		return entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts') ? [path] : [];
+	});
+}
 
 /** Reads a template literal starting after its opening backtick; returns text parts, expressions and the end. */
 function readTemplate(source, start) {
@@ -127,11 +135,7 @@ function scan(file) {
 	return { file: relative(root, file), statements, definitions };
 }
 
-const files = SOURCE_DIRS.flatMap((dir) =>
-	readdirSync(join(root, dir))
-		.filter((name) => name.endsWith('.ts'))
-		.map((name) => join(root, dir, name)),
-).map(scan);
+const files = tsFiles(join(root, 'src')).map(scan);
 // Module constants such as READABLE_ORIGINAL_SQL may be imported by another file.
 const shared = files.flatMap(({ definitions }) => definitions.filter(({ name }) => /^[A-Z][A-Z_]*_SQL$/.test(name)));
 const MAX_VARIANTS = 64;

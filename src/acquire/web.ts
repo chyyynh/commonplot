@@ -12,7 +12,7 @@ import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { fetchPage } from '../lib/page-fetcher';
-import { readBoundedBytes, responseError } from '../lib/response';
+import { BROWSER_USER_AGENT, readBoundedBytes, responseError } from '../lib/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
 import { readDiscourseTopic } from './discourse';
 import { embedOf } from './links';
@@ -22,7 +22,6 @@ import type { ExtractionResult, HtmlEnhancer, ReadDocument } from './types';
 
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
-const GENERIC_WEB_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36';
 const FOOTNOTE_TARGET = /^#fn:(.+)$/;
 const FOOTNOTE_ID = /^fn:(.+)$/;
 // Defuddle strips a site name it knows; pages without one keep it on the <title>
@@ -304,7 +303,7 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 	const { response, url: fetchedUrl } = await fetchPage(url, {
 		timeoutMs: GENERIC_FETCH_TIMEOUT_MS,
 		headers: {
-			'User-Agent': GENERIC_WEB_USER_AGENT,
+			'User-Agent': BROWSER_USER_AGENT,
 			Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.8,*/*;q=0.5',
 			'Accept-Language': 'en-US,en;q=0.9,zh-TW;q=0.8,zh;q=0.7',
 		},

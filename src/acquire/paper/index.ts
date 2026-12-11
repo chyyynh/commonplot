@@ -2,6 +2,7 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
+import pLimit from 'p-limit';
 import { z } from 'zod';
 import { cleanText, stringifyMarkdown } from '../../contracts/markdown';
 import {
@@ -22,14 +23,22 @@ import { askJev, mostLikely } from '../../lib/jev';
 import { crawlerUserAgent, errorMessage, fetchJson, fetchOk } from '../../lib/response';
 import { stepJson } from '../../lib/workflow-step';
 import type { AcquiredResource, PaperContentSource, ReadDocument } from '../types';
-import { lookupDoiWork, searchCrossrefWorks, type WorkCandidate } from './crossref';
+import {
+	fetchCrossrefDepositedReferences,
+	lookupDoiWork,
+	matchReferenceCandidates,
+	type ReferenceCandidate,
+	searchCrossrefWorks,
+	type WorkCandidate,
+} from './crossref';
 import { stagePdfDocument, storePublicPdfResponse } from './pdf.ts';
 
 const PAPER_METADATA_STEP = { retries: { limit: 2, delay: '15 seconds', backoff: 'exponential' }, timeout: '30 seconds' } as const;
 
 const OPENALEX_BASE = 'https://api.openalex.org';
+const OPENALEX_BATCH_SIZE = 50;
+const MAX_REFERENCED_WORKS = 250;
 const REQUEST_TIMEOUT_MS = 8_000;
-const MAX_OPENALEX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const CONTENT_REQUEST_TIMEOUT_MS = 90_000;
 const TITLE_CHECK_CHARS = 6_000;
 /** Less text than this is an abstract or a stub, whatever it names. */
@@ -66,6 +75,7 @@ const OpenAlexWorkSchema = z.object({
 	publication_date: z.string().nullish(),
 	cited_by_count: z.int().nonnegative().nullish(),
 	referenced_works_count: z.int().nonnegative().nullish(),
+	referenced_works: z.array(z.string()).nullish(),
 	authorships: z.array(z.object({ author: z.object({ display_name: z.string().nullish() }) })).nullish(),
 	abstract_inverted_index: z.record(z.string(), z.array(z.int().nonnegative())).nullish(),
 	primary_location: OpenAlexLocationSchema.nullish(),
@@ -135,9 +145,13 @@ function normalizeOpenAlexWork(work: OpenAlexWork, inputIdentifiers: readonly Pa
 			.map(({ word }) => word)
 			.join(' ')
 			.trim() || undefined;
+	const referencedWorks = [
+		...new Set((work.referenced_works ?? []).map((id) => normalizeOpenAlexId(id)).filter((id): id is string => id !== null)),
+	].slice(0, MAX_REFERENCED_WORKS);
 	return {
 		contentPdfUrl,
 		identifiers,
+		referencedWorks,
 		preprint: work.type === 'preprint',
 		metadata: {
 			title: work.title ?? undefined,
@@ -165,7 +179,6 @@ async function resolveOpenAlexPaper(input: { apiKey?: string; identifiers: reado
 		timeoutMs: REQUEST_TIMEOUT_MS,
 		permanent: [400, 401, 403, 410, 422],
 		missing: [404],
-		maxBytes: MAX_OPENALEX_RESPONSE_BYTES,
 		headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
 	});
 	return work && normalizeOpenAlexWork(work, input.identifiers);
@@ -222,10 +235,62 @@ async function stageFetchedPaperPdf(
 	}
 }
 
+const OpenAlexReferencedWorksResponseSchema = z.object({
+	results: z.array(
+		z.object({
+			doi: z.string().nullish(),
+			title: z.string().nullish(),
+			locations: z.array(z.object({ landing_page_url: z.string().nullish(), pdf_url: z.string().nullish() })).nullish(),
+		}),
+	),
+});
+
+/** Batch-loads a paper's referenced works from OpenAlex so printed citations can match their DOIs and arXiv ids. */
+async function fetchOpenAlexReferencedWorks(apiKey: string, openAlexIds: readonly string[]): Promise<ReferenceCandidate[]> {
+	const key = apiKey.trim();
+	if (!key || !openAlexIds.length) return [];
+	const chunks: string[][] = [];
+	for (let offset = 0; offset < openAlexIds.length; offset += OPENALEX_BATCH_SIZE)
+		chunks.push(openAlexIds.slice(offset, offset + OPENALEX_BATCH_SIZE));
+	const limit = pLimit(3);
+	const pages = await Promise.all(
+		chunks.map((chunk) =>
+			limit(() =>
+				fetchJson(
+					`${OPENALEX_BASE}/works?filter=${encodeURIComponent(`openalex:${chunk.join('|')}`)}&per_page=${chunk.length}&select=doi,title,locations`,
+					OpenAlexReferencedWorksResponseSchema,
+					{
+						label: 'OpenAlex referenced works',
+						timeoutMs: REQUEST_TIMEOUT_MS,
+						permanent: [400, 401, 403, 410, 422],
+						headers: { Accept: 'application/json', Authorization: `Bearer ${key}` },
+					},
+				),
+			),
+		),
+	);
+	return pages.flatMap(({ results }) =>
+		results.flatMap((work) => {
+			const title = work.title ? normalizeBibliographicText(work.title) : '';
+			if (!title) return [];
+			let arxivId = normalizeArxivId(work.doi);
+			if (!arxivId) {
+				for (const location of work.locations ?? []) {
+					arxivId = normalizeArxivId(location.landing_page_url) ?? normalizeArxivId(location.pdf_url);
+					if (arxivId) break;
+				}
+			}
+			const providerDoi = normalizeDoi(work.doi);
+			const doi = providerDoi && providerDoi !== (arxivId ? arxivDoi(arxivId) : null) ? providerDoi : null;
+			return doi || arxivId ? [{ doi, arxivId, title, text: '' }] : [];
+		}),
+	);
+}
+
 /** OpenAlex describes every paper it has indexed; OpenAlex failing after its retries reads as not indexed. */
 async function stagePaperMetadata(env: CoreEnv, step: WorkflowStep, input: { identifiers: PaperIdentifier[]; processingId: string }) {
 	const startedAt = Date.now();
-	const work = await stepJson(step, 'resolve-paper-openalex-v7', PAPER_METADATA_STEP, () =>
+	const work = await stepJson(step, 'resolve-paper-openalex-v8', PAPER_METADATA_STEP, () =>
 		resolveOpenAlexPaper({ apiKey: env.OPENALEX_API_KEY, identifiers: input.identifiers }),
 	).catch((error: unknown) => {
 		console.error({
@@ -375,6 +440,50 @@ export async function stagePaper(
 	const fullText = await readFullText();
 	if (!fullText) return null;
 	const { text, source: contentSource } = fullText;
+	let references = text.references ?? [];
+	const unresolved = references.flatMap((entry, index) => (entry.doi || entry.arxivId ? [] : [{ index, text: entry.text }]));
+	const publisherDoi = identity.doi && !identity.doi.startsWith('10.48550/') ? identity.doi : null;
+	if (unresolved.length && (work?.referencedWorks.length || publisherDoi)) {
+		const enriched = await stepJson(step, 'enrich-paper-references-v1', PAPER_METADATA_STEP, async () => {
+			const openAlexCandidates = work?.referencedWorks.length
+				? await fetchOpenAlexReferencedWorks(env.OPENALEX_API_KEY, work.referencedWorks)
+				: [];
+			const source = openAlexCandidates.length ? 'openalex' : publisherDoi ? 'crossref' : 'none';
+			const candidates = openAlexCandidates.length
+				? openAlexCandidates
+				: publisherDoi
+					? await fetchCrossrefDepositedReferences(publisherDoi)
+					: [];
+			const matched = candidates.length
+				? matchReferenceCandidates(unresolved, candidates).map(({ index, doi, arxivId }) => ({ index, doi, arxivId }))
+				: [];
+			console.info({
+				tag: 'RESOURCE_REFERENCES',
+				event: 'reference_enrichment_completed',
+				processing_id: processingId,
+				source,
+				candidate_count: candidates.length,
+				unresolved_reference_count: unresolved.length,
+				matched_count: matched.length,
+			});
+			return matched;
+		}).catch((error: unknown) => {
+			console.warn({
+				tag: 'RESOURCE_REFERENCES',
+				event: 'reference_enrichment_failed',
+				processing_id: processingId,
+				error: errorMessage(error),
+			});
+			return [];
+		});
+		if (enriched.length) {
+			const byIndex = new Map(enriched.map((hit) => [hit.index, hit]));
+			references = references.map((entry, index) => {
+				const hit = byIndex.get(index);
+				return hit ? { ...entry, doi: hit.doi, arxivId: hit.arxivId } : entry;
+			});
+		}
+	}
 	const { abstract, authors, publicationDate, title, ...kindMetadata } = work?.metadata ?? {
 		title: candidate?.title,
 		authors: candidate?.authors,
@@ -397,7 +506,7 @@ export async function stagePaper(
 		title: title?.trim() || text.title || null,
 		summary: abstract?.trim() || null,
 		tree: text.tree,
-		references: text.references ?? [],
+		references,
 		publishedDate: publishedDate && !Number.isNaN(publishedDate.getTime()) ? publishedDate.toISOString() : null,
 		creators: authors?.length ? authors.map((literal) => ({ role: 'author', literal })) : (text.creators ?? []),
 		// arXiv keeps every PDF it hosts, and most carry no license OpenAlex can report; this only links to it.

@@ -20,7 +20,6 @@ function withoutWidgets<T extends Parents>(parent: T): T {
 }
 
 const LESSWRONG_GRAPHQL_URL = 'https://www.lesswrong.com/graphql';
-const MAX_LESSWRONG_RESPONSE_BYTES = 8 * 1024 * 1024;
 /** The line LessWrong opens a linkpost with when the post itself does not carry the link. */
 const LINKPOST_LEAD = /^This is a linkpost for \[?(https?:\/\/[^\]\s)]+)/;
 
@@ -68,7 +67,6 @@ async function scrapeLessWrong(postId: string) {
 	const payload = await fetchJson(LESSWRONG_GRAPHQL_URL, LessWrongGraphQlSchema, {
 		label: 'LessWrong GraphQL',
 		timeoutMs: 15_000,
-		maxBytes: MAX_LESSWRONG_RESPONSE_BYTES,
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ query: POST_QUERY, variables: { id: postId } }),
