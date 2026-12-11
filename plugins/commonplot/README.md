@@ -1,8 +1,8 @@
-# commonplot for Claude and ChatGPT
+# commonplot for Claude
 
 [commonplot](https://www.commonplot.co) keeps the articles, papers, posts and
 videos you want to read, and the notebooks and documents you write from them.
-This plugin connects your commonplot library to Claude or ChatGPT.
+This plugin connects your commonplot library to Claude.
 
 ## What it does
 
@@ -19,20 +19,19 @@ This plugin connects your commonplot library to Claude or ChatGPT.
   papers". The assistant can create and rename notebooks, write and edit
   their documents, and add and remove sources. An item you had not saved is saved when it is filed. It deletes a
   document or a source from a notebook only when you ask, and it
-  can delete only a notebook that is empty; your host asks you before each
+  can delete only a notebook that is empty; Claude asks you before each
   change.
 
 ## What's inside
 
 | Part | Purpose |
 | --- | --- |
-| `.mcp.json`, `mcp.json` | The commonplot MCP server at `https://www.commonplot.co/api/mcp` |
+| `.mcp.json` | The commonplot MCP server at `https://www.commonplot.co/api/mcp` |
 | `skills/recommend-reads` | When to show recommendations as save cards |
 | `skills/my-saves` | How to find and answer from your saves, notebooks and documents |
 | `skills/notebooks` | When and how to work in a notebook |
-| `.claude-plugin/plugin.json` | Claude manifest |
-| `.claude-plugin/icon.png` | Icon for both hosts |
-| `plugin.json` | ChatGPT manifest and listing |
+| `.claude-plugin/plugin.json` | Manifest and directory listing |
+| `.claude-plugin/icon.png` | Icon |
 
 The plugin runs no local code. It talks only to the commonplot MCP server
 above, over HTTPS, signed in with OAuth.
@@ -42,8 +41,8 @@ above, over HTTPS, signed in with OAuth.
 You need a commonplot account. When you first use the plugin, the assistant
 asks you to sign in to commonplot and allow the connection. Reading
 notebooks and documents, adding to notebooks, and changing them are three
-separate permissions; depending on the app, you grant them when you connect or
-the first time the assistant needs one.
+separate permissions; you grant them when you connect or the first time
+Claude needs one.
 
 Disconnect any time in commonplot under **Settings → Account → Connected
 apps**, which ends access immediately.
@@ -51,8 +50,8 @@ apps**, which ends access immediately.
 ## Data and privacy
 
 What the assistant reads from commonplot, such as a save's text or a notebook,
-is sent to that assistant's provider (Anthropic or OpenAI) to answer you, and
-is governed by its privacy policy. commonplot does not log the URLs, user ids
+is sent to Anthropic to answer you, and is governed by Anthropic's privacy
+policy. commonplot does not log the URLs, user ids
 or tokens of plugin requests. See the
 [commonplot privacy policy](https://www.commonplot.co/privacy) and
 [terms](https://www.commonplot.co/terms).
