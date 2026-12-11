@@ -8,7 +8,11 @@
 		"url": "https://www.commonplot.co"
 	},
 	"homepage": "https://www.commonplot.co",
+	"icon": "./.claude-plugin/icon.png",
+	"documentationUrl": "https://docs.commonplot.co/user/chatgpt-and-claude/",
+	"supportUrl": "https://docs.commonplot.co/user/troubleshooting/",
 	"privacyPolicyUrl": "https://www.commonplot.co/privacy",
+	"termsOfServiceUrl": "https://www.commonplot.co/terms",
 	"repository": "https://github.com/chyyynh/commonplot",
 	"license": "MIT",
 	"keywords": ["reading", "bookmarks", "research", "papers", "notes", "notebooks"]

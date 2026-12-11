@@ -31,6 +31,7 @@ This plugin connects your commonplot library to Claude or ChatGPT.
 | `skills/my-saves` | How to find and answer from your saves, notebooks and documents |
 | `skills/notebooks` | When and how to work in a notebook |
 | `.claude-plugin/plugin.json` | Claude manifest |
+| `.claude-plugin/icon.png` | Icon for both hosts |
 | `plugin.json` | ChatGPT manifest and listing |
 
 The plugin runs no local code. It talks only to the commonplot MCP server
