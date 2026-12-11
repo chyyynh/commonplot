@@ -18,7 +18,7 @@ DOI, a video's channel, a post's author), writes it to Postgres, then derives
 summaries, entities, translations and search vectors.
 
 This repository also holds the [commonplot plugin](plugins/commonplot) for
-Claude and ChatGPT.
+Claude.
 
 ## Sources
 

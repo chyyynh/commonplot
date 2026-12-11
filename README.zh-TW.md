@@ -16,7 +16,7 @@
 Resource：抓取並解析內容，認出它是什麼（論文的 DOI、影片的頻道、貼文的作者），
 寫進 Postgres，再產生摘要、entity、翻譯和搜尋向量。
 
-這個 repo 也放了給 Claude 和 ChatGPT 用的 [commonplot plugin](plugins/commonplot)。
+這個 repo 也放了給 Claude 用的 [commonplot plugin](plugins/commonplot)。
 
 ## 來源
 
