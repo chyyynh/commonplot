@@ -357,7 +357,7 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 	const crops = await stepJson(step, `read-pdf-ocr-v1-${scope}`, PDF_PARSE_STEP, async () => pdfPictureCrops(await pdfOcr(env, pdf)));
 	const outline = await stagePdfOutline(env, step, pdf, scope);
 	const pictures = await stagePdfPictures(env, step, pdf, scope, crops);
-	const body = await stepJson(step, `parse-pdf-body-v8-${scope}`, PDF_PARSE_STEP, async () => {
+	const body = await stepJson(step, `parse-pdf-body-v9-${scope}`, PDF_PARSE_STEP, async () => {
 		const pdfStorageKey = blobKey(pdf.inputContentHash);
 		// A PDF removed meanwhile was swept before its pictures were stored: nothing would remove them later.
 		if (!(await env.R2.head(pdfStorageKey))) {
