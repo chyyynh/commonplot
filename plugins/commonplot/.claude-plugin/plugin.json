@@ -1,13 +1,14 @@
 {
 	"name": "commonplot",
 	"displayName": "commonplot",
-	"version": "2.2.5",
+	"version": "2.2.6",
 	"description": "Save the articles, papers, posts and videos Claude recommends to your commonplot library with one tap, search and ask about what you saved, and work in your notebooks when you ask.",
 	"author": {
 		"name": "commonplot",
 		"url": "https://www.commonplot.co"
 	},
 	"homepage": "https://www.commonplot.co",
+	"privacyPolicyUrl": "https://www.commonplot.co/privacy",
 	"repository": "https://github.com/chyyynh/commonplot",
 	"license": "MIT",
 	"keywords": ["reading", "bookmarks", "research", "papers", "notes", "notebooks"]
