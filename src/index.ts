@@ -136,9 +136,9 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return { deleted, images, carriers: carriers.length };
 	}
 
-	/** Renders the first page of a paper or a document over its image, for those that arrived before this and after a design change. */
+	/** Draws the first page of a paper or a document as its image, for those that arrived before it was drawn this way. */
 	renderPaperPage(resourceId: string) {
-		return stagePaperPage(this.env, z.uuid().parse(resourceId), { replace: true });
+		return stagePaperPage(this.env, z.uuid().parse(resourceId));
 	}
 
 	/**

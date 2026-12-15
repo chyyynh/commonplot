@@ -375,7 +375,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				when: (persistence.kind === 'paper' || persistence.kind === 'document') && written,
 				run: () =>
 					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
-						await stagePaperPage(this.env, resourceId, { replace: false });
+						await stagePaperPage(this.env, resourceId);
 					}),
 			},
 		];

@@ -61,7 +61,7 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
  * - `metadata`: the stable attributes stored in `kind_metadata`.
  * - `medium`: what its content is, which picks how it is read.
  * - `titled`: the original has its own title; a post is only its text, and an image only what it shows.
- * - `sitePreview`: may borrow its site's preview image.
+ * - `sitePreview`: may borrow its site's preview image. A paper's and a document's image is its first page instead.
  */
 export const RESOURCE_KINDS = {
 	/** An article or a discussion thread on the web. */
@@ -93,7 +93,7 @@ export const RESOURCE_KINDS = {
 		}),
 		medium: 'text',
 		titled: true,
-		sitePreview: true,
+		sitePreview: false,
 	},
 	/** A PDF that is not a paper: fetched from a URL, or uploaded. */
 	document: { metadata: z.null(), medium: 'text', titled: true, sitePreview: false },

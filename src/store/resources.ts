@@ -7,7 +7,7 @@ import { linkedResourceUrls, resourceLinks } from '../acquire/links';
 import type { NormalizedResource } from '../acquire/normalize';
 import type { AcquisitionInput } from '../acquire/types';
 import { numberBlocks } from '../contracts/block-ids';
-import { type HostedPreview, normalizedResourceImageUrl, PAPER_PAGE_SIZE } from '../contracts/image-mapping';
+import { type HostedPreview, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
 import { clipExcerpt, excerptOf, stringifyMarkdown } from '../contracts/markdown';
 import { canonicalPaperUrl, paperIdentifiersFromIdentity } from '../contracts/paper-identity';
@@ -262,8 +262,9 @@ async function writeCanonicalResource(
 		: sql`1`;
 	// Icons and small avatars are dropped here; host-wide default cards are detected and cleared after commit.
 	const preview = previewForWrite(resource);
-	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that.
-	const keepsImage = resource.kind === 'paper' || resource.kind === 'document';
+	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that;
+	// the picture of what was something else before is its site's, and goes.
+	const keepsImage = sql`(${resource.kind === 'paper' || resource.kind === 'document'}::boolean AND kind IN ('paper', 'document'))`;
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = JSON.stringify(body.tree);
 	const excerpt = RESOURCE_KINDS[resource.kind].titled
@@ -275,9 +276,9 @@ async function writeCanonicalResource(
 		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
 		${
 			existing
-				? sql`CASE WHEN ${keepsImage}::boolean THEN og_image_url ELSE ${preview.url} END,
-				      CASE WHEN ${keepsImage}::boolean THEN og_image_width ELSE ${preview.width}::integer END,
-				      CASE WHEN ${keepsImage}::boolean THEN og_image_height ELSE ${preview.height}::integer END`
+				? sql`CASE WHEN ${keepsImage} THEN og_image_url ELSE ${preview.url} END,
+				      CASE WHEN ${keepsImage} THEN og_image_width ELSE ${preview.width}::integer END,
+				      CASE WHEN ${keepsImage} THEN og_image_height ELSE ${preview.height}::integer END`
 				: sql`${preview.url}, ${preview.width}, ${preview.height}`
 		},
 		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${JSON.stringify(byline)}::jsonb, ${subjectResourceId}::uuid,
@@ -686,33 +687,28 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	};
 }
 
-/**
- * Where the PDF of a paper or a document is: stored by its bytes (its own, or the upload it is), or only linked,
- * a document at its own address. `hasPage` says its image is already a first page.
- */
-export async function loadPaperPageSource(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ pdfHash: string | null; hasPage: boolean }>(sql`
+/** The stored PDF of a paper or a document, its own or the upload it is; null for one only linked. */
+export async function loadPaperPdfHash(db: NodePgDatabase, resourceId: string) {
+	const { rows } = await db.execute<{ pdfHash: string | null }>(sql`
 		SELECT
 			COALESCE(resource.pdf_hash, (
 				SELECT stored.content_hash FROM stored_objects stored
 				WHERE stored.id = resource.stored_object_id AND stored.status = 'ready' AND stored.media_type = ${PDF_MIME}
-			)) AS "pdfHash",
-			COALESCE(resource.og_image_url IS NOT NULL AND resource.og_image_width = ${PAPER_PAGE_SIZE.width}
-				AND resource.og_image_height = ${PAPER_PAGE_SIZE.height}, false) AS "hasPage"
+			)) AS "pdfHash"
 		FROM resources resource WHERE resource.id = ${resourceId}::uuid AND resource.kind IN ('paper', 'document')
 	`);
-	return rows[0] ?? null;
+	return rows[0]?.pdfHash ?? null;
 }
 
 export async function writePaperPage(
 	db: NodePgDatabase,
 	resourceId: string,
-	image: Readonly<{ deliveryUrl: string; width: number; height: number }>,
+	image: Readonly<{ url: string; width: number | null; height: number | null }>,
 ) {
 	await db.execute(sql`
-		UPDATE resources SET og_image_url = ${image.deliveryUrl}, og_image_width = ${image.width}, og_image_height = ${image.height},
+		UPDATE resources SET og_image_url = ${image.url}, og_image_width = ${image.width}, og_image_height = ${image.height},
 			updated_at = NOW()
-		WHERE id = ${resourceId}::uuid
+		WHERE id = ${resourceId}::uuid AND og_image_url IS DISTINCT FROM ${image.url}
 	`);
 }
 
