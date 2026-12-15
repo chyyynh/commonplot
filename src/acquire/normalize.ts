@@ -100,7 +100,8 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 		tree,
 		source,
 		fileType: resource.fileType ?? null,
-		previewImageUrl: resource.previewImageUrl ?? null,
+		// A paper's or a document's image is its first page, hosted once it is stored (`stagePaperPage`).
+		previewImageUrl: resource.kind === 'paper' || resource.kind === 'document' ? null : (resource.previewImageUrl ?? null),
 		subjectUrl,
 		creators: ResourceCreatorsSchema.parse(resource.creators ?? []),
 		kindMetadata,

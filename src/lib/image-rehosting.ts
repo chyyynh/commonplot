@@ -3,14 +3,7 @@ import { hash } from 'node:crypto';
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import pLimit from 'p-limit';
-import {
-	type HostedResourceImage,
-	type ImageOwner,
-	isHostedImageUrl,
-	PAPER_PAGE_SIZE,
-	type ResourceImageSource,
-	resourceImageOwner,
-} from '../contracts/image-mapping';
+import { type HostedResourceImage, type ImageOwner, isHostedImageUrl, type ResourceImageSource } from '../contracts/image-mapping';
 import { crawlerUserAgent, errorMessage, fetchOk, readBoundedBytes } from './response';
 
 const REHOST_TIMEOUT_MS = 8_000;
@@ -138,16 +131,6 @@ async function storedImage(
 	const existing = await hostedImage(images, `${owner.prefix}-${name}`);
 	if (existing) return existing;
 	return uploadImage(images, owner, name, await load());
-}
-
-/** One stored page per paper and PDF, so another PDF renders anew; `render` runs only when it is missing. */
-export async function hostedPaperPage(images: ImagesBinding, resourceId: string, pdf: string, render: () => Promise<ArrayBuffer>) {
-	const image = await storedImage(images, resourceImageOwner(resourceId), hash('sha256', `paper-page-v2:${pdf}`, 'hex'), async () => ({
-		bytes: await render(),
-		filename: 'paper-page.png',
-		metadata: { resourceId, ...PAPER_PAGE_SIZE },
-	}));
-	return { deliveryUrl: deliveryUrl(image), ...PAPER_PAGE_SIZE };
 }
 
 /** One stored copy per owner and source URL (already normalized by `resourceImageSources`), so acquiring a Resource again reuses its images. */

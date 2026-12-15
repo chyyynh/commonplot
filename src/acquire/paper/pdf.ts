@@ -3,15 +3,15 @@ import { hash } from 'node:crypto';
 import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import pLimit from 'p-limit';
-import { keyImageOwner, PAPER_PAGE_SIZE } from '../../contracts/image-mapping.ts';
+import { keyImageOwner, resourceImageOwner } from '../../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../../contracts/paper-identity.ts';
 import { blobKey, structuredPdfDocumentKey, PDF_MIME } from '../../contracts/storage-keys.ts';
 import { coreExports } from '../../exports.ts';
-import { deleteOwnedImages, hostedPaperPage, type HostedPicture, hostOwnedImage, ownedImage } from '../../lib/image-rehosting.ts';
+import { deleteOwnedImages, type HostedPicture, hostOwnedImage, ownedImage } from '../../lib/image-rehosting.ts';
 import { errorMessage, limitByteStream, readBoundedBytes, readBoundedResponseText, statusError } from '../../lib/response.ts';
 import { stepJson } from '../../lib/workflow-step.ts';
 import { withCoreDb } from '../../store/db';
-import { loadPaperPageSource, writePaperPage } from '../../store/resources';
+import { loadPaperPdfHash, writePaperPage } from '../../store/resources';
 import type { ReadDocument } from '../types.ts';
 import {
 	MAX_OCR_RESPONSE_BYTES,
@@ -131,43 +131,40 @@ async function renderAreas(input: ReadableStream<Uint8Array>, byteLength: number
 	return renderedRows(response);
 }
 
-/** One area of a PDF's page as an image, from a stream of exactly `byteLength` bytes. */
-async function renderPdfArea(input: ReadableStream<Uint8Array>, byteLength: number, area: PdfArea): Promise<Buffer> {
-	for await (const row of await renderAreas(input, byteLength, [{ id: 'area', ...area }])) return rowImage(row, 'area').bytes;
+/** The whole first page at twice its printed size: a Letter or A4 page about 1,200 px wide. How much of it shows is its card's to say. */
+const FIRST_PAGE = { id: 'page', page: 0, box: [0, 0, 1, 1], scale: 2 } as const;
+
+async function drawFirstPage(env: CoreEnv, pdfHash: string) {
+	const pdf = await env.R2.get(blobKey(pdfHash));
+	if (!pdf) throw new NonRetryableError('Paper PDF is not stored');
+	for await (const row of await renderAreas(pdf.body, pdf.size, [FIRST_PAGE])) return rowImage(row, 'paper-page');
 	throw new Error('PDF render returned nothing');
 }
 
-/** The whole first page at twice its printed size: a Letter or A4 page about 1,200 px wide, more than a card shows. */
-const WHOLE_FIRST_PAGE = { page: 0, box: [0, 0, 1, 1], scale: 2 } as const;
-
-/** The top of the stored PDF's first page, a little taller than a card's frame shows, as Images keeps it. */
-async function firstPageTop(env: CoreEnv, pdfHash: string) {
-	const pdf = await env.R2.get(blobKey(pdfHash));
-	if (!pdf) throw new NonRetryableError('Paper PDF is not stored');
-	const page = await renderPdfArea(pdf.body, pdf.size, WHOLE_FIRST_PAGE);
-	const top = await env.IMAGES.input(new Blob([new Uint8Array(page)]).stream())
-		.transform({ ...PAPER_PAGE_SIZE, fit: 'cover', gravity: 'top' })
-		.output({ format: 'image/png' });
-	return top.response().arrayBuffer();
-}
-
 /**
- * Hosts the first page of a paper or a document as its image, the one a card shows, over an image from its site:
- * that is often just a logo. `replace` renders over a first page it already has; otherwise such a one is left alone.
- * Null when there is nothing to do, no stored PDF (one read from its page has none), or it cannot be drawn.
+ * Hosts the first page of a paper or a document as its image, the only one it has: its site's is often just a logo.
+ * One is stored per PDF, so it is drawn once. Null when there is no stored PDF (one read from its page has none), or
+ * it cannot be drawn.
  */
-export async function stagePaperPage(env: CoreEnv, resourceId: string, { replace }: { replace: boolean }) {
-	const paper = await withCoreDb(env, (db) => loadPaperPageSource(db, resourceId));
-	const pdfHash = paper?.pdfHash;
-	if (!paper || !pdfHash || (paper.hasPage && !replace)) return null;
-	const image = await hostedPaperPage(env.IMAGES, resourceId, pdfHash, () => firstPageTop(env, pdfHash)).catch((error: unknown) => {
+export async function stagePaperPage(env: CoreEnv, resourceId: string) {
+	const pdfHash = await withCoreDb(env, (db) => loadPaperPdfHash(db, resourceId));
+	if (!pdfHash) return null;
+	const owner = resourceImageOwner(resourceId);
+	const name = hash('sha256', `paper-page-v3:${pdfHash}`, 'hex');
+	try {
+		let image = await ownedImage(env.IMAGES, owner, name);
+		if (!image) {
+			const { bytes, filename } = await drawFirstPage(env, pdfHash);
+			image = await hostOwnedImage(env.IMAGES, owner, name, bytes, filename);
+		}
+		const page = image;
+		await withCoreDb(env, (db) => writePaperPage(db, resourceId, page));
+		return page;
+	} catch (error) {
 		if (!(error instanceof NonRetryableError)) throw error;
 		console.warn({ tag: 'PAPER_PAGE', event: 'pdf_refused', resource_id: resourceId, error: errorMessage(error) });
 		return null;
-	});
-	if (!image) return null;
-	await withCoreDb(env, (db) => writePaperPage(db, resourceId, image));
-	return image;
+	}
 }
 
 /** A crop's hosted picture, by its id: what the body's image nodes name. */
