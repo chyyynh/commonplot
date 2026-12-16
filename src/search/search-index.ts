@@ -228,12 +228,30 @@ const InterestInputSchema = z.strictObject({
 	publishedAfter: z.date(),
 });
 
-/** Matches asked of Vectorize for a reader's interests. */
+/** New publications asked for across a reader's interests, at least how many for each, and the most interests kept apart. */
 const INTEREST_TOP_K = 50;
+const INTEREST_CLUSTERS_MAX = 4;
+const INTEREST_CLUSTER_MIN_TOP_K = 25;
+/** The most Vectorize answers with ids and scores alone. */
+const VECTORIZE_MAX_TOP_K = 100;
+/** Cosine similarity above which an engaged item joins an existing interest cluster instead of starting a new one. */
+const INTEREST_CLUSTER_MERGE = 0.65;
+
+function normalize(vector: readonly number[]): number[] | null {
+	const length = Math.hypot(...vector);
+	if (length === 0) return null;
+	return vector.map((value) => value / length);
+}
+
+function dot(a: readonly number[], b: readonly number[]): number {
+	let sum = 0;
+	for (let index = 0; index < a.length; index += 1) sum += a[index]! * (b[index] ?? 0);
+	return sum;
+}
 
 /**
- * Publications since `publishedAfter` nearest the weighted mean of the items' document vectors, nearest first with
- * their cosine similarity; the items themselves are not listed.
+ * Publications since `publishedAfter` nearest the reader's interest clusters, nearest first with
+ * their best cosine similarity; the items themselves are not listed.
  */
 export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestInputSchema>) {
 	const { items, publishedAfter } = InterestInputSchema.parse(input);
@@ -241,22 +259,48 @@ export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestI
 		env,
 		items.map((item) => item.resourceId),
 	);
-	const mean: number[] = [];
+	// Items arrive heaviest-first, so greedy cosine clustering separates distinct interests without averaging them out.
+	const clusters: Array<{ sum: number[]; centroid: number[]; size: number }> = [];
 	for (const { resourceId, weight } of items) {
-		const vector = vectors.get(resourceId);
-		if (!vector) continue;
-		const length = Math.hypot(...vector);
-		for (const [index, value] of vector.entries()) mean[index] = (mean[index] ?? 0) + (weight * value) / length;
+		const raw = vectors.get(resourceId);
+		const unit = raw && normalize(raw);
+		if (!unit) continue;
+		let best: { cluster: (typeof clusters)[number]; similarity: number } | null = null;
+		for (const cluster of clusters) {
+			const similarity = dot(unit, cluster.centroid);
+			if (!best || similarity > best.similarity) best = { cluster, similarity };
+		}
+		if (best && (best.similarity >= INTEREST_CLUSTER_MERGE || clusters.length >= INTEREST_CLUSTERS_MAX)) {
+			for (let index = 0; index < unit.length; index += 1) {
+				best.cluster.sum[index] = (best.cluster.sum[index] ?? 0) + weight * unit[index]!;
+			}
+			best.cluster.centroid = normalize(best.cluster.sum) ?? best.cluster.centroid;
+			best.cluster.size += 1;
+		} else {
+			clusters.push({ sum: unit.map((value) => weight * value), centroid: unit, size: 1 });
+		}
 	}
-	if (!mean.length) return [];
-	// Scored as a raw query, a match's score is its cosine similarity; document vectors only.
-	const { matches } = await env.CORPUS_VECTORS.query(mean, {
-		topK: INTEREST_TOP_K,
-		filter: { role: 'doc', published_at: { $gte: Math.floor(publishedAfter.getTime() / 1000) } },
-	});
+	if (!clusters.length) return [];
+	const filter = { role: 'doc', published_at: { $gte: Math.floor(publishedAfter.getTime() / 1000) } };
+	const wanted = Math.max(INTEREST_CLUSTER_MIN_TOP_K, Math.ceil(INTEREST_TOP_K / clusters.length));
+	// Scored as raw queries, each match's score is its cosine similarity; document vectors only.
+	// What the reader already has sits nearest its own interest and is dropped after, so it is asked for on top.
+	const pages = await Promise.all(
+		clusters.map(({ centroid, size }) =>
+			env.CORPUS_VECTORS.query(centroid, { topK: Math.min(wanted + size, VECTORIZE_MAX_TOP_K), filter }),
+		),
+	);
+	const bestByVector = new Map<string, number>();
+	for (const { matches } of pages) {
+		for (const match of matches) {
+			const prev = bestByVector.get(match.id);
+			if (prev === undefined || match.score > prev) bestByVector.set(match.id, match.score);
+		}
+	}
+	const merged = [...bestByVector].map(([id, similarity]) => ({ id, similarity })).sort((a, b) => b.similarity - a.similarity);
 	return nearestSubjects(
 		env,
-		matches.map((match) => ({ id: match.id, similarity: match.score })),
+		merged,
 		items.map((item) => item.resourceId),
 	);
 }

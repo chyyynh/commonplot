@@ -60,6 +60,11 @@ function speechLength(text: string): number {
 	return length;
 }
 
+/** About how many seconds `text` takes to say, before its clip tells. */
+export function speechSeconds(text: string): number {
+	return Math.round((speechLength(text) / 6) * 10) / 10;
+}
+
 /** A passage this long is about half a minute of sound and four seconds in the making, which a listener waits once. */
 const MAX_PASSAGE_LENGTH = 160;
 
