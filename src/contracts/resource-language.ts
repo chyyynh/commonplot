@@ -21,9 +21,15 @@ export function isWrittenInOriginal(originalLang: string, lang: ContentTranslati
 	return originalLang === lang || originalLang.startsWith(`${lang}-`);
 }
 
+/** Kinds whose content is read as words and may be translated (prose kinds and video transcripts). */
+export function isTranslatableKind(kind: ResourceKind): boolean {
+	const { medium } = RESOURCE_KINDS[kind];
+	return medium === 'text' || medium === 'video';
+}
+
 /** The one translation policy: whatever is read as words translates into every language but its own. */
 export function isTranslatable(resource: { kind: ResourceKind; originalLang: string }, lang: ContentTranslationLang): boolean {
-	return RESOURCE_KINDS[resource.kind].medium !== 'image' && !isWrittenInOriginal(resource.originalLang, lang);
+	return isTranslatableKind(resource.kind) && !isWrittenInOriginal(resource.originalLang, lang);
 }
 
 /** Longer automatic translations wait for a reader to request and pay for them. */

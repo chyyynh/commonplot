@@ -66,8 +66,8 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
 export const RESOURCE_KINDS = {
 	/** An article or a discussion thread on the web. */
 	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true },
-	/** A web page that is not an article: a repository, documentation, a reference entry, a product page or a listing. */
-	page: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true },
+	/** A web page that is not read as prose: a repository, documentation, a reference entry, a product page or a listing. Its card shows its preview image and title; its page previews it and opens the original. */
+	page: { metadata: z.null(), medium: 'page', titled: true, sitePreview: true },
 	post: {
 		metadata: z.strictObject({ attachments: z.array(ResourceMediaAttachmentSchema).max(16) }),
 		medium: 'text',
@@ -116,7 +116,7 @@ export const RESOURCE_KINDS = {
 >;
 
 export type ResourceKind = keyof typeof RESOURCE_KINDS;
-type ResourceMedium = 'text' | 'video' | 'image';
+type ResourceMedium = 'text' | 'video' | 'image' | 'page';
 export type ResourceKindMetadata = z.infer<(typeof RESOURCE_KINDS)[ResourceKind]['metadata']>;
 export const RESOURCE_KIND_NAMES = Object.keys(RESOURCE_KINDS) as ResourceKind[];
 

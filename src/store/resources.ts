@@ -268,7 +268,7 @@ async function writeCanonicalResource(
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = JSON.stringify(body.tree);
 	const excerpt = RESOURCE_KINDS[resource.kind].titled
-		? (resource.kind === 'paper' && clipExcerpt(resource.summary)) || excerptOf(body.tree)
+		? ((resource.kind === 'paper' || resource.kind === 'page') && clipExcerpt(resource.summary)) || excerptOf(body.tree)
 		: null;
 	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal }) => ({ role, name: literal }));
 	const values = sql`
