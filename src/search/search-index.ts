@@ -228,10 +228,12 @@ const InterestInputSchema = z.strictObject({
 	publishedAfter: z.date(),
 });
 
-/** Matches asked of Vectorize per interest cluster, and the most distinct interest clusters kept. */
+/** New publications asked for across a reader's interests, at least how many for each, and the most interests kept apart. */
 const INTEREST_TOP_K = 50;
 const INTEREST_CLUSTERS_MAX = 4;
 const INTEREST_CLUSTER_MIN_TOP_K = 25;
+/** The most Vectorize answers with ids and scores alone. */
+const VECTORIZE_MAX_TOP_K = 100;
 /** Cosine similarity above which an engaged item joins an existing interest cluster instead of starting a new one. */
 const INTEREST_CLUSTER_MERGE = 0.65;
 
@@ -258,7 +260,7 @@ export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestI
 		items.map((item) => item.resourceId),
 	);
 	// Items arrive heaviest-first, so greedy cosine clustering separates distinct interests without averaging them out.
-	const clusters: Array<{ sum: number[]; centroid: number[] }> = [];
+	const clusters: Array<{ sum: number[]; centroid: number[]; size: number }> = [];
 	for (const { resourceId, weight } of items) {
 		const raw = vectors.get(resourceId);
 		const unit = raw && normalize(raw);
@@ -273,15 +275,21 @@ export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestI
 				best.cluster.sum[index] = (best.cluster.sum[index] ?? 0) + weight * unit[index]!;
 			}
 			best.cluster.centroid = normalize(best.cluster.sum) ?? best.cluster.centroid;
+			best.cluster.size += 1;
 		} else {
-			clusters.push({ sum: unit.map((value) => weight * value), centroid: unit });
+			clusters.push({ sum: unit.map((value) => weight * value), centroid: unit, size: 1 });
 		}
 	}
 	if (!clusters.length) return [];
 	const filter = { role: 'doc', published_at: { $gte: Math.floor(publishedAfter.getTime() / 1000) } };
-	const topK = Math.max(INTEREST_CLUSTER_MIN_TOP_K, Math.ceil(INTEREST_TOP_K / clusters.length));
+	const wanted = Math.max(INTEREST_CLUSTER_MIN_TOP_K, Math.ceil(INTEREST_TOP_K / clusters.length));
 	// Scored as raw queries, each match's score is its cosine similarity; document vectors only.
-	const pages = await Promise.all(clusters.map((cluster) => env.CORPUS_VECTORS.query(cluster.centroid, { topK, filter })));
+	// What the reader already has sits nearest its own interest and is dropped after, so it is asked for on top.
+	const pages = await Promise.all(
+		clusters.map(({ centroid, size }) =>
+			env.CORPUS_VECTORS.query(centroid, { topK: Math.min(wanted + size, VECTORIZE_MAX_TOP_K), filter }),
+		),
+	);
 	const bestByVector = new Map<string, number>();
 	for (const { matches } of pages) {
 		for (const match of matches) {
