@@ -226,11 +226,12 @@ const InterestInputSchema = z.strictObject({
 		.min(1)
 		.max(200),
 	publishedAfter: z.date(),
+	/** The most interests kept apart; with one, the items count as a single subject. */
+	maxClusters: z.int().positive().default(4),
 });
 
-/** New publications asked for across a reader's interests, at least how many for each, and the most interests kept apart. */
+/** New publications asked for across a reader's interests, and at least how many for each. */
 const INTEREST_TOP_K = 50;
-const INTEREST_CLUSTERS_MAX = 4;
 const INTEREST_CLUSTER_MIN_TOP_K = 25;
 /** The most Vectorize answers with ids and scores alone. */
 const VECTORIZE_MAX_TOP_K = 100;
@@ -254,7 +255,7 @@ function dot(a: readonly number[], b: readonly number[]): number {
  * their best cosine similarity; the items themselves are not listed.
  */
 export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestInputSchema>) {
-	const { items, publishedAfter } = InterestInputSchema.parse(input);
+	const { items, publishedAfter, maxClusters } = InterestInputSchema.parse(input);
 	const vectors = await readDocumentVectors(
 		env,
 		items.map((item) => item.resourceId),
@@ -270,7 +271,7 @@ export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestI
 			const similarity = dot(unit, cluster.centroid);
 			if (!best || similarity > best.similarity) best = { cluster, similarity };
 		}
-		if (best && (best.similarity >= INTEREST_CLUSTER_MERGE || clusters.length >= INTEREST_CLUSTERS_MAX)) {
+		if (best && (best.similarity >= INTEREST_CLUSTER_MERGE || clusters.length >= maxClusters)) {
 			for (let index = 0; index < unit.length; index += 1) {
 				best.cluster.sum[index] = (best.cluster.sum[index] ?? 0) + weight * unit[index]!;
 			}
