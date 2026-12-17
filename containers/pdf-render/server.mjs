@@ -2,7 +2,7 @@
 // POST /render takes the PDF as its body, optional `x-pdf-areas` JSON (up to MAX_AREAS items, each
 // `{ id, page, box, scale }` where `box` is `[left, top, right, bottom]` as page fractions and `scale` is pixels
 // per printed point), and optional `x-pdf-outline: 1` to emit `{ outline: [{ depth, title }] }` as the first NDJSON row.
-// Each area emits `{ id, imageBase64 }` (PNG, or JPEG if PNG exceeds MAX_IMAGE_BYTES) or `{ id, error, retryable }`.
+// Each area emits `{ id, width, height, imageBase64 }` (PNG, or JPEG if PNG exceeds MAX_IMAGE_BYTES) or `{ id, error, retryable }`.
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -11,7 +11,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 const PORT = 8080;
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
-const MAX_AREAS = 9;
+const MAX_AREAS = 65;
 const MAX_PENDING = 4;
 const MAX_SCALE = 4;
 const MAX_SIDE = 8192;
@@ -96,36 +96,30 @@ async function readBody(request) {
 	return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
 }
 
-async function renderArea(document, { page: pageIndex, box: [left, top, right, bottom], scale: wanted }, signal) {
-	if (pageIndex >= document.numPages) throw new HttpError(422, `The PDF has no page ${pageIndex + 1}.`);
-	const page = await document.getPage(pageIndex + 1);
-	try {
-		const printed = page.getViewport({ scale: 1 });
-		const width = (right - left) * printed.width;
-		const height = (bottom - top) * printed.height;
-		if (!(width > 0 && height > 0)) throw new HttpError(422, 'PDF page has no drawable area.');
-		const scale = Math.min(wanted, MAX_SIDE / width, MAX_SIDE / height, Math.sqrt(MAX_PIXELS / width / height));
-		const viewport = page.getViewport({ scale });
-		const canvas = createCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
-		const context = canvas.getContext('2d');
-		context.fillStyle = '#ffffff';
-		context.fillRect(0, 0, canvas.width, canvas.height);
-		// The page drawn shifted so that only the area falls on the canvas.
-		const renderTask = page.render({
-			canvas,
-			canvasContext: context,
-			viewport,
-			transform: [1, 0, 0, 1, -left * viewport.width, -top * viewport.height],
-		});
-		await bounded(renderTask.promise, AREA_TIMEOUT_MS, { signal, onAbort: () => renderTask.cancel(), label: 'PDF page render' });
-		const png = await canvas.encode('png');
-		if (png.length <= MAX_IMAGE_BYTES) return png;
-		const jpeg = await canvas.encode('jpeg', JPEG_QUALITY);
-		if (jpeg.length > MAX_IMAGE_BYTES) throw new HttpError(422, `Rendered image exceeds ${MAX_IMAGE_BYTES} bytes.`);
-		return jpeg;
-	} finally {
-		page.cleanup();
-	}
+async function renderPageArea(page, { box: [left, top, right, bottom], scale: wanted }, signal) {
+	const printed = page.getViewport({ scale: 1 });
+	const width = (right - left) * printed.width;
+	const height = (bottom - top) * printed.height;
+	if (!(width > 0 && height > 0)) throw new HttpError(422, 'PDF page has no drawable area.');
+	const scale = Math.min(wanted, MAX_SIDE / width, MAX_SIDE / height, Math.sqrt(MAX_PIXELS / width / height));
+	const viewport = page.getViewport({ scale });
+	const canvas = createCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
+	const context = canvas.getContext('2d');
+	context.fillStyle = '#ffffff';
+	context.fillRect(0, 0, canvas.width, canvas.height);
+	// The page drawn shifted so that only the area falls on the canvas.
+	const renderTask = page.render({
+		canvas,
+		canvasContext: context,
+		viewport,
+		transform: [1, 0, 0, 1, -left * viewport.width, -top * viewport.height],
+	});
+	await bounded(renderTask.promise, AREA_TIMEOUT_MS, { signal, onAbort: () => renderTask.cancel(), label: 'PDF page render' });
+	const png = await canvas.encode('png');
+	if (png.length <= MAX_IMAGE_BYTES) return { bytes: png, width: canvas.width, height: canvas.height };
+	const jpeg = await canvas.encode('jpeg', JPEG_QUALITY);
+	if (jpeg.length > MAX_IMAGE_BYTES) throw new HttpError(422, `Rendered image exceeds ${MAX_IMAGE_BYTES} bytes.`);
+	return { bytes: jpeg, width: canvas.width, height: canvas.height };
 }
 
 async function writeRow(response, row) {
@@ -212,16 +206,37 @@ async function render(request, response) {
 				await writeRow(response, { outline: [] });
 			}
 		}
+		// Group areas by page so multiple crops on the same page share one `getPage` and `cleanup`.
+		const byPage = new Map();
 		for (const area of areas) {
+			const group = byPage.get(area.page);
+			if (group) group.push(area);
+			else byPage.set(area.page, [area]);
+		}
+		for (const [pageIndex, pageAreas] of byPage) {
 			if (signal.aborted || response.destroyed) return;
-			let row;
-			try {
-				row = { id: area.id, imageBase64: (await renderArea(document, area, signal)).toString('base64') };
-			} catch (error) {
-				if (signal.aborted) return;
-				row = { id: area.id, error: String(error?.message ?? error).slice(0, 1000), retryable: !(error instanceof HttpError) };
+			if (pageIndex >= document.numPages) {
+				for (const area of pageAreas)
+					await writeRow(response, { id: area.id, error: `The PDF has no page ${pageIndex + 1}.`, retryable: false });
+				continue;
 			}
-			await writeRow(response, row);
+			const page = await document.getPage(pageIndex + 1);
+			try {
+				for (const area of pageAreas) {
+					if (signal.aborted || response.destroyed) return;
+					let row;
+					try {
+						const { bytes, width, height } = await renderPageArea(page, area, signal);
+						row = { id: area.id, width, height, imageBase64: bytes.toString('base64') };
+					} catch (error) {
+						if (signal.aborted) return;
+						row = { id: area.id, error: String(error?.message ?? error).slice(0, 1000), retryable: !(error instanceof HttpError) };
+					}
+					await writeRow(response, row);
+				}
+			} finally {
+				page.cleanup();
+			}
 		}
 		response.end();
 	});

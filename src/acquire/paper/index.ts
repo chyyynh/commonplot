@@ -473,6 +473,27 @@ async function stageStoredPaperPdf(env: CoreEnv, step: WorkflowStep, input: { pd
 	}
 }
 
+/** Loads OpenAlex referenced works in a checkpointed step (run in parallel with PDF download/OCR/rendering). */
+async function stageReferenceCandidates(
+	env: CoreEnv,
+	step: WorkflowStep,
+	openAlexIds: readonly string[],
+	processingId: string,
+): Promise<ReferenceCandidate[]> {
+	if (!openAlexIds.length) return [];
+	return stepJson(step, 'fetch-paper-references-v1', PAPER_METADATA_STEP, () =>
+		fetchOpenAlexReferencedWorks(env.OPENALEX_API_KEY, openAlexIds),
+	).catch((error: unknown) => {
+		console.warn({
+			tag: 'RESOURCE_REFERENCES',
+			event: 'reference_enrichment_failed',
+			processing_id: processingId,
+			error: errorMessage(error),
+		});
+		return [];
+	});
+}
+
 /**
  * A paper is its full text; null when no source holds one that passes its check. Without an OpenAlex record, the work its
  * PDF was identified as (or doi.org CSL JSON) describes it. The paper lives at its canonical identifier URL, not at the
@@ -496,9 +517,39 @@ export async function stagePaper(
 	const identifiers = mergePaperIdentifiers(
 		input.identifiers.filter((identifier): identifier is PaperIdentifier => isPaperIdentifierScheme(identifier.scheme)),
 	);
-	const resolved = candidate?.work
-		? { work: candidate.work, fallback: null }
-		: await stagePaperMetadata(env, step, { identifiers, allowDoiFallback: !candidate, processingId });
+	const fetchArxiv = (arxivId: string) =>
+		stageFetchedPaperPdf(env, step, {
+			stepName: 'download-paper-arxiv-pdf-v1',
+			label: 'arXiv PDF request',
+			requestUrl: `https://arxiv.org/pdf/${arxivId}`,
+			permanent: [400, 403, 404, 410],
+			headers: { 'User-Agent': crawlerUserAgent() },
+			errorEvent: 'arxiv_pdf_failed',
+			processingId,
+		});
+	const inputArxivId = paperIdentityFromIdentifiers(identifiers)?.arxivId;
+	let resolved: { work: NormalizedOpenAlexWork | null; fallback: WorkCandidate | null };
+	let prefetchedArxiv: ReadDocument | null | undefined;
+	let prefetchedReferences: ReferenceCandidate[] | undefined;
+
+	if (!input.pdf && !candidate?.work && inputArxivId) {
+		// arXiv URL: overlap OpenAlex metadata + referenced works with downloading, OCRing and rendering the arXiv PDF.
+		const [meta, arxiv] = await Promise.all([
+			stagePaperMetadata(env, step, { identifiers, allowDoiFallback: !candidate, processingId }).then(async (res) => ({
+				...res,
+				refs: res.work?.referencedWorks.length ? await stageReferenceCandidates(env, step, res.work.referencedWorks, processingId) : [],
+			})),
+			fetchArxiv(inputArxivId),
+		]);
+		resolved = { work: meta.work, fallback: meta.fallback };
+		prefetchedReferences = meta.refs;
+		prefetchedArxiv = arxiv;
+	} else {
+		resolved = candidate?.work
+			? { work: candidate.work, fallback: null }
+			: await stagePaperMetadata(env, step, { identifiers, allowDoiFallback: !candidate, processingId });
+	}
+
 	const work = resolved.work;
 	const fallback = candidate ?? resolved.fallback;
 	const resourceIdentifiers = work ? mergePaperIdentifiers([...work.identifiers, ...identifiers]) : identifiers;
@@ -519,17 +570,7 @@ export async function stagePaper(
 		if (input.pdf) {
 			return stringifyMarkdown(input.pdf.tree).length >= MIN_FULL_TEXT_CHARS ? { text: input.pdf, source: 'pdf' as const } : null;
 		}
-		const arxiv = identity.arxivId
-			? await stageFetchedPaperPdf(env, step, {
-					stepName: 'download-paper-arxiv-pdf-v1',
-					label: 'arXiv PDF request',
-					requestUrl: `https://arxiv.org/pdf/${identity.arxivId}`,
-					permanent: [400, 403, 404, 410],
-					headers: { 'User-Agent': crawlerUserAgent() },
-					errorEvent: 'arxiv_pdf_failed',
-					processingId,
-				})
-			: null;
+		const arxiv = prefetchedArxiv !== undefined ? prefetchedArxiv : identity.arxivId ? await fetchArxiv(identity.arxivId) : null;
 		// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
 		if (arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS) return { text: arxiv, source: 'arxiv_pdf' as const };
 		const stored = input.storedPdfHash
@@ -550,33 +591,25 @@ export async function stagePaper(
 			: null;
 		return (await checked(pdf, 'openalex_pdf')) ?? checked((await input.readPage?.()) ?? null, 'page');
 	};
-	const fullText = await readFullText();
+	const needRefs = prefetchedReferences === undefined && !!work?.referencedWorks.length && (!input.pdf || !!input.pdf.references?.length);
+	const [fullText, referenceCandidates] = await Promise.all([
+		readFullText(),
+		needRefs ? stageReferenceCandidates(env, step, work.referencedWorks, processingId) : Promise.resolve(prefetchedReferences ?? []),
+	]);
 	if (!fullText) return null;
 	const { text, source: contentSource } = fullText;
 	let references = text.references ?? [];
-	const unresolved = references.map((entry, index) => ({ index, text: entry.text, doi: entry.doi, arxivId: entry.arxivId }));
-	if (unresolved.length && work?.referencedWorks.length) {
-		const enriched = await stepJson(step, 'enrich-paper-references-v2', PAPER_METADATA_STEP, async () => {
-			const candidates = await fetchOpenAlexReferencedWorks(env.OPENALEX_API_KEY, work.referencedWorks);
-			const matched = candidates.length ? matchReferenceCandidates(unresolved, candidates) : [];
-			console.info({
-				tag: 'RESOURCE_REFERENCES',
-				event: 'reference_enrichment_completed',
-				processing_id: processingId,
-				source: 'openalex',
-				candidate_count: candidates.length,
-				unresolved_reference_count: unresolved.length,
-				matched_count: matched.length,
-			});
-			return matched;
-		}).catch((error: unknown) => {
-			console.warn({
-				tag: 'RESOURCE_REFERENCES',
-				event: 'reference_enrichment_failed',
-				processing_id: processingId,
-				error: errorMessage(error),
-			});
-			return [];
+	if (references.length && referenceCandidates.length) {
+		const unresolved = references.map((entry, index) => ({ index, text: entry.text, doi: entry.doi, arxivId: entry.arxivId }));
+		const enriched = matchReferenceCandidates(unresolved, referenceCandidates);
+		console.info({
+			tag: 'RESOURCE_REFERENCES',
+			event: 'reference_enrichment_completed',
+			processing_id: processingId,
+			source: 'openalex',
+			candidate_count: referenceCandidates.length,
+			unresolved_reference_count: unresolved.length,
+			matched_count: enriched.length,
 		});
 		if (enriched.length) {
 			const byIndex = new Map(enriched.map((hit) => [hit.index, hit]));
