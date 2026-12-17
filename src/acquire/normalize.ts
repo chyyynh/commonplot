@@ -1,6 +1,7 @@
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { Heading, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
+import { isHostedImageUrl } from '../contracts/image-mapping';
 import { resourceBody, stringifyMarkdown } from '../contracts/markdown';
 import { isPaperIdentifierScheme } from '../contracts/paper-identity';
 import { ResourceIdentifierSchema, ResourceIdentifiersSchema } from '../contracts/resource';
@@ -100,8 +101,13 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 		tree,
 		source,
 		fileType: resource.fileType ?? null,
-		// A paper's or a document's image is its first page, hosted once it is stored (`stagePaperPage`).
-		previewImageUrl: resource.kind === 'paper' || resource.kind === 'document' ? null : (resource.previewImageUrl ?? null),
+		// A paper's or a document's image is only its hosted first page, never its site's OG image.
+		previewImageUrl:
+			resource.kind === 'paper' || resource.kind === 'document'
+				? resource.previewImageUrl && isHostedImageUrl(resource.previewImageUrl)
+					? resource.previewImageUrl
+					: null
+				: (resource.previewImageUrl ?? null),
 		subjectUrl,
 		creators: ResourceCreatorsSchema.parse(resource.creators ?? []),
 		kindMetadata,

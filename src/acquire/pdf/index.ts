@@ -3,9 +3,9 @@ import { hash } from 'node:crypto';
 import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import pLimit from 'p-limit';
-import { keyImageOwner, resourceImageOwner } from '../../contracts/image-mapping.ts';
+import { keyImageOwner } from '../../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../../contracts/paper-identity.ts';
-import { blobKey, structuredPdfDocumentKey, PDF_MIME } from '../../contracts/storage-keys.ts';
+import { blobKey, PDF_MIME, structuredPdfDocumentKey } from '../../contracts/storage-keys.ts';
 import { coreExports } from '../../exports.ts';
 import { deleteOwnedImages, type HostedPicture, hostOwnedImage, ownedImage } from '../../lib/image-rehosting.ts';
 import { errorMessage, limitByteStream, readBoundedBytes, readBoundedResponseText, statusError } from '../../lib/response.ts';
@@ -17,18 +17,17 @@ import {
 	MAX_OCR_RESPONSE_BYTES,
 	normalizeOcrPdf,
 	OCR_ARTIFACT_VERSION,
-	OcrDocumentSchema,
 	type OcrDocument,
+	OcrDocumentSchema,
 	type PdfOutline,
 	PdfOutlineSchema,
 	type PdfPictureCrop,
 	pdfPictureCrops,
 	recognizePdf,
-} from './pdf-ocr.ts';
+} from './ocr.ts';
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4_096;
-const MAX_OUTLINE_BYTES = 4 * 1024 * 1024;
 const PDF_RENDER_NAME = 'pdf-render-v1';
 const RENDER_BATCH_SIZE = 8;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -40,6 +39,10 @@ const MAX_ROW_BYTES = Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 4_096;
 const PICTURE_SCALE = 4;
 const PICTURE_SHOWN_SCALE = 2;
 const pictureName = (id: string) => `${id}-x${PICTURE_SCALE}`;
+const COVER_ID = 'cover';
+const COVER_NAME = 'cover-v1';
+/** The whole first page at twice its printed size (~1,200 px wide for Letter/A4). */
+const FIRST_PAGE = { id: COVER_ID, page: 0, box: [0, 0, 1, 1], scale: 2 } as const;
 const PDF_PARSE_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
 /** Drawing waits its turn at the renderer: a busy one is asked again for some minutes before the body goes on without. */
 const PDF_PICTURES_STEP = { retries: { limit: 4, delay: '15 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
@@ -76,7 +79,7 @@ async function* renderedRows(response: Response): AsyncGenerator<Record<string, 
 	if (!response.body) throw new Error('PDF render response is empty');
 	const stream = limitByteStream(
 		response.body,
-		RENDER_BATCH_SIZE * MAX_ROW_BYTES,
+		(RENDER_BATCH_SIZE + 2) * MAX_ROW_BYTES,
 		() => new NonRetryableError('PDF render batch is too large'),
 	);
 	const reader = stream.getReader();
@@ -121,18 +124,20 @@ function rowImage(row: Record<string, unknown>, id: string): { bytes: Buffer; fi
 	throw new NonRetryableError('Rendered area is not a bounded PNG or JPEG');
 }
 
-/** Streams one row per area from the renderer; a row carries the area's PNG or why it failed. */
-async function renderAreas(input: ReadableStream<Uint8Array>, byteLength: number, areas: readonly (PdfArea & { id: string })[]) {
-	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME).render(input, byteLength, areas);
+/** Streams outline (optional) and one image row per area from the renderer. */
+async function renderAreas(
+	input: ReadableStream<Uint8Array>,
+	byteLength: number,
+	areas: readonly (PdfArea & { id: string })[],
+	options: { outline?: boolean } = {},
+) {
+	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME).render(input, byteLength, areas, options);
 	if (!response.ok) {
 		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'PDF render error');
 		throw statusError(response.status, [400, 413, 415, 422], `PDF render failed with ${response.status}: ${body}`);
 	}
 	return renderedRows(response);
 }
-
-/** The whole first page at twice its printed size: a Letter or A4 page about 1,200 px wide. How much of it shows is its card's to say. */
-const FIRST_PAGE = { id: 'page', page: 0, box: [0, 0, 1, 1], scale: 2 } as const;
 
 async function drawFirstPage(env: CoreEnv, pdfHash: string) {
 	const pdf = await env.R2.get(blobKey(pdfHash));
@@ -142,20 +147,18 @@ async function drawFirstPage(env: CoreEnv, pdfHash: string) {
 }
 
 /**
- * Hosts the first page of a paper or a document as its image, the only one it has: its site's is often just a logo.
- * One is stored per PDF, so it is drawn once. Null when there is no stored PDF (one read from its page has none), or
- * it cannot be drawn.
+ * Hosts the first page of a stored PDF as its cover image under `keyImageOwner('pdf', pdfHash)` and records it on
+ * `resourceId`. Used for backfills and as a fallback when rendering was busy during ingest.
  */
 export async function stagePaperPage(env: CoreEnv, resourceId: string) {
 	const pdfHash = await withCoreDb(env, (db) => loadPaperPdfHash(db, resourceId));
 	if (!pdfHash) return null;
-	const owner = resourceImageOwner(resourceId);
-	const name = hash('sha256', `paper-page-v3:${pdfHash}`, 'hex');
+	const owner = keyImageOwner('pdf', pdfHash);
 	try {
-		let image = await ownedImage(env.IMAGES, owner, name);
+		let image = await ownedImage(env.IMAGES, owner, COVER_NAME);
 		if (!image) {
 			const { bytes, filename } = await drawFirstPage(env, pdfHash);
-			image = await hostOwnedImage(env.IMAGES, owner, name, bytes, filename);
+			image = await hostOwnedImage(env.IMAGES, owner, COVER_NAME, bytes, filename);
 		}
 		const page = image;
 		await withCoreDb(env, (db) => writePaperPage(db, resourceId, page));
@@ -169,54 +172,76 @@ export async function stagePaperPage(env: CoreEnv, resourceId: string) {
 
 /** A crop's hosted picture, by its id: what the body's image nodes name. */
 type PdfPictures = Record<string, HostedPicture>;
+type HostedPdfAssets = { outline: PdfOutline; cover: HostedPicture | null; pictures: PdfPictures };
 
-/** The pictures of a stored PDF already hosted, which a retried step resumes from. */
-async function hostedPdfPictures(env: CoreEnv, inputContentHash: string, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
+/** The cover and figure pictures of a stored PDF already hosted, which a retried step resumes from. */
+async function hostedPdfAssets(
+	env: CoreEnv,
+	inputContentHash: string,
+	crops: readonly PdfPictureCrop[],
+): Promise<Omit<HostedPdfAssets, 'outline'>> {
 	const owner = keyImageOwner('pdf', inputContentHash);
-	const hosted: PdfPictures = {};
+	const cover = await ownedImage(env.IMAGES, owner, COVER_NAME);
+	const pictures: PdfPictures = {};
 	for (let offset = 0; offset < crops.length; offset += RENDER_BATCH_SIZE) {
 		await Promise.all(
 			crops.slice(offset, offset + RENDER_BATCH_SIZE).map(async ({ id }) => {
 				const picture = await ownedImage(env.IMAGES, owner, pictureName(id));
-				if (picture) hosted[id] = picture;
+				if (picture) pictures[id] = picture;
 			}),
 		);
 	}
-	return hosted;
+	return { cover, pictures };
 }
 
 /**
- * Draws and hosts a stored PDF's pictures, kept for the PDF, whose bytes decide them, until it goes. A picture is
- * optional, as any body's is: one that cannot be drawn or hosted is left out, and one that may yet be (the renderer
- * busy, Images unreachable) fails the step after the rest are hosted, so that it is tried again from them.
+ * Reads a stored PDF's outline, draws its first-page cover, and crops its body figures in the fewest possible
+ * container passes (1 pass for PDFs with up to 8 figures). All images are owned by `pdf:${inputContentHash}`.
  */
-async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
+async function hostPdfAssets(env: CoreEnv, inputContentHash: string, crops: readonly PdfPictureCrop[]): Promise<HostedPdfAssets> {
 	const owner = keyImageOwner('pdf', inputContentHash);
 	const pdfStorageKey = blobKey(inputContentHash);
-	const hosted = await hostedPdfPictures(env, inputContentHash, crops);
+	const hosted = await hostedPdfAssets(env, inputContentHash, crops);
+	let cover = hosted.cover;
+	const pictures = hosted.pictures;
+	let outline: PdfOutline = [];
 	const failed = new Map<string, ReturnType<typeof renderFailure>>();
-	const missing = crops.filter(({ id }) => !hosted[id]);
-	for (let offset = 0; offset < missing.length; offset += RENDER_BATCH_SIZE) {
-		const batch = missing.slice(offset, offset + RENDER_BATCH_SIZE);
+
+	const missingCrops = crops.filter(({ id }) => !pictures[id]);
+	const batches: (PdfArea & { id: string })[][] = [];
+	for (let offset = 0; offset < missingCrops.length; offset += RENDER_BATCH_SIZE) {
+		batches.push(
+			missingCrops.slice(offset, offset + RENDER_BATCH_SIZE).map(({ id, page, box }) => ({ id, page, box, scale: PICTURE_SCALE })),
+		);
+	}
+	if (!batches.length) batches.push([]);
+	// Piggyback the first-page cover onto the first batch (server MAX_AREAS = RENDER_BATCH_SIZE + 1).
+	if (!cover) batches[0]!.unshift(FIRST_PAGE);
+
+	for (const [batchIndex, batch] of batches.entries()) {
+		const wantOutline = batchIndex === 0;
 		try {
 			const pdf = await env.R2.get(pdfStorageKey);
 			if (!pdf) throw new NonRetryableError('PDF source object is missing');
-			const rows = await renderAreas(
-				pdf.body,
-				pdf.size,
-				batch.map(({ id, page, box }) => ({ id, page, box, scale: PICTURE_SCALE })),
-			);
+			const rows = await renderAreas(pdf.body, pdf.size, batch, { outline: wantOutline });
 			const expected = new Set(batch.map(({ id }) => id));
 			const uploadLimit = pLimit(3);
 			const uploads: Promise<void>[] = [];
 			for await (const row of rows) {
+				if (wantOutline && 'outline' in row) {
+					const parsed = PdfOutlineSchema.safeParse(row.outline);
+					if (parsed.success) outline = parsed.data;
+					continue;
+				}
 				const id = row.id;
 				if (typeof id !== 'string' || !expected.delete(id)) throw new Error('PDF render returned an unexpected or duplicate ID');
 				uploads.push(
 					uploadLimit(async () => {
 						try {
-							const { bytes, filename } = rowImage(row, id);
-							hosted[id] = await hostOwnedImage(env.IMAGES, owner, pictureName(id), bytes, filename);
+							const { bytes, filename } = rowImage(row, id === COVER_ID ? 'paper-page' : id);
+							const uploaded = await hostOwnedImage(env.IMAGES, owner, id === COVER_ID ? COVER_NAME : pictureName(id), bytes, filename);
+							if (id === COVER_ID) cover = uploaded;
+							else pictures[id] = uploaded;
 						} catch (error) {
 							failed.set(id, renderFailure(error));
 						}
@@ -226,20 +251,26 @@ async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: re
 			await Promise.all(uploads);
 			for (const id of expected) failed.set(id, { reason: 'PDF render ended before this area was returned', retryable: true });
 		} catch (error) {
-			for (const { id } of batch) if (!hosted[id]) failed.set(id, renderFailure(error));
+			for (const { id } of batch) {
+				const ready = id === COVER_ID ? cover : pictures[id];
+				if (!ready) failed.set(id, renderFailure(error));
+			}
 		}
 	}
+
 	const [firstId, first] = [...failed][0] ?? [];
 	console.info({
 		tag: 'PDF_PARSE',
-		event: 'pdf_pictures_hosted',
+		event: 'pdf_assets_hosted',
 		crop_count: crops.length,
-		ready_count: Object.keys(hosted).length,
+		ready_count: Object.keys(pictures).length,
+		has_cover: cover !== null,
+		outline_count: outline.length,
 		...(first ? { first_failure: `${firstId}: ${first.reason}` } : {}),
 	});
 	if ([...failed.values()].some(({ retryable }) => retryable))
-		throw new Error(`PDF pictures incomplete: ${Object.keys(hosted).length}/${crops.length}; ${firstId}: ${first?.reason}`);
-	return hosted;
+		throw new Error(`PDF assets incomplete: ${Object.keys(pictures).length}/${crops.length}; ${firstId}: ${first?.reason}`);
+	return { outline, cover, pictures };
 }
 
 /** A picture as large as it is shown: its pixels at the scale a reader sees it, which a sharp screen fills. */
@@ -303,57 +334,36 @@ async function pdfOcr(env: CoreEnv, { inputContentHash, sourceLabel }: PdfSource
 }
 
 /**
- * The PDF's pictures hosted: drawn in a step of their own, which the body waits for but never fails by. When its tries
- * are spent, the body has the pictures hosted by then.
+ * Outline, first-page cover, and body figures hosted in one step that the body waits for but never fails by.
+ * When retries are spent, the body proceeds with whatever cover and figures were hosted by then.
  */
-async function stagePdfPictures(env: CoreEnv, step: WorkflowStep, pdf: PdfSource, scope: string, crops: readonly PdfPictureCrop[]) {
-	if (!crops.length) return {};
+async function stagePdfAssets(
+	env: CoreEnv,
+	step: WorkflowStep,
+	pdf: PdfSource,
+	scope: string,
+	crops: readonly PdfPictureCrop[],
+): Promise<HostedPdfAssets> {
 	try {
-		return await stepJson(step, `host-pdf-pictures-v1-${scope}`, PDF_PICTURES_STEP, () =>
-			hostPdfPictures(env, pdf.inputContentHash, crops),
+		return await stepJson(step, `render-pdf-assets-v1-${scope}`, PDF_PICTURES_STEP, () => hostPdfAssets(env, pdf.inputContentHash, crops));
+	} catch (error) {
+		console.warn({ tag: 'PDF_PARSE', event: 'pdf_assets_incomplete', source: pdf.sourceLabel, error: errorMessage(error) });
+		const found = await stepJson(step, `find-pdf-assets-v1-${scope}`, PDF_PARSE_STEP, () =>
+			hostedPdfAssets(env, pdf.inputContentHash, crops),
 		);
-	} catch (error) {
-		console.warn({ tag: 'PDF_PARSE', event: 'pdf_pictures_incomplete', source: pdf.sourceLabel, error: errorMessage(error) });
-		return stepJson(step, `find-pdf-pictures-v1-${scope}`, PDF_PARSE_STEP, () => hostedPdfPictures(env, pdf.inputContentHash, crops));
-	}
-}
-
-/** The stored PDF's own outline, as the renderer reads it: empty for a PDF that has none. */
-async function readPdfOutline(env: CoreEnv, inputContentHash: string): Promise<PdfOutline> {
-	const pdf = await env.R2.get(blobKey(inputContentHash));
-	if (!pdf) throw new NonRetryableError('PDF source object is missing');
-	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME).outline(pdf.body, pdf.size);
-	if (!response.ok) {
-		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'PDF outline error');
-		throw statusError(response.status, [400, 413, 415, 422], `PDF outline failed with ${response.status}: ${body}`);
-	}
-	const answer = JSON.parse(await readBoundedResponseText(response, MAX_OUTLINE_BYTES, 'PDF outline', true)) as { outline?: unknown };
-	return PdfOutlineSchema.parse(answer.outline);
-}
-
-/**
- * The PDF's outline, asked in a step of its own, which the body waits for but never fails by: a PDF the renderer
- * cannot open, or could not get to, is ranked as one without an outline.
- */
-async function stagePdfOutline(env: CoreEnv, step: WorkflowStep, pdf: PdfSource, scope: string): Promise<PdfOutline> {
-	try {
-		return await stepJson(step, `read-pdf-outline-v1-${scope}`, PDF_PICTURES_STEP, () => readPdfOutline(env, pdf.inputContentHash));
-	} catch (error) {
-		console.warn({ tag: 'PDF_PARSE', event: 'pdf_outline_unread', source: pdf.sourceLabel, error: errorMessage(error) });
-		return [];
+		return { outline: [], ...found };
 	}
 }
 
 /**
- * Mistral reads the body of every PDF. Its first page is where it prints its DOI or arXiv id and its title; without a
- * printed title it is titled by its file name.
+ * Mistral reads the body of every PDF, and PdfRender supplies its outline, first-page cover, and figure crops.
+ * Its first page is where it prints its DOI or arXiv id and its title; without a printed title it is titled by its file name.
  */
 export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: PdfSource): Promise<ReadDocument> {
 	// A fetched PDF is one of several a run may read; an owned upload is the run's only one.
 	const scope = pdf.url ? blobKey(pdf.inputContentHash) : 'stored';
 	const crops = await stepJson(step, `read-pdf-ocr-v1-${scope}`, PDF_PARSE_STEP, async () => pdfPictureCrops(await pdfOcr(env, pdf)));
-	const outline = await stagePdfOutline(env, step, pdf, scope);
-	const pictures = await stagePdfPictures(env, step, pdf, scope, crops);
+	const { outline, cover, pictures } = await stagePdfAssets(env, step, pdf, scope, crops);
 	const body = await stepJson(step, `parse-pdf-body-v9-${scope}`, PDF_PARSE_STEP, async () => {
 		const pdfStorageKey = blobKey(pdf.inputContentHash);
 		// A PDF removed meanwhile was swept before its pictures were stored: nothing would remove them later.
@@ -385,6 +395,7 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		printed: { ...paperIdentityFromText(body.paperIdentifierText), title: body.title },
 		fileType: PDF_MIME,
 		pdfHash: pdf.inputContentHash,
+		...(cover ? { previewImageUrl: cover.url, previewImageWidth: cover.width, previewImageHeight: cover.height } : {}),
 		tree: body.tree,
 		references: body.references,
 	};
@@ -430,6 +441,8 @@ const RENDER_REQUEST_TIMEOUT_MS = 240_000;
 
 /** Durable Object-scheduled PDF renderer and reader (pdf.js and canvas). Each call streams one R2 PDF into the container. */
 export class PdfRender extends DurableObject<CoreEnv> {
+	private starting: Promise<Fetcher> | null = null;
+
 	constructor(ctx: DurableObjectState, env: CoreEnv) {
 		super(ctx, env);
 		// Inactivity timeouts do not survive a Durable Object restart.
@@ -437,29 +450,30 @@ export class PdfRender extends DurableObject<CoreEnv> {
 		if (container?.running) void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS));
 	}
 
-	/** Streams one PNG row per area. */
-	render(input: ReadableStream<Uint8Array>, byteLength: number, areas: readonly (PdfArea & { id: string })[]) {
-		return this.ask('render', input, byteLength, { 'x-pdf-areas': JSON.stringify(areas) });
-	}
-
-	/** The PDF's own outline as JSON: `{ outline: [{ depth, title }] }`. */
-	outline(input: ReadableStream<Uint8Array>, byteLength: number) {
-		return this.ask('outline', input, byteLength, {});
-	}
-
-	private async ask(what: 'render' | 'outline', input: ReadableStream<Uint8Array>, byteLength: number, headers: Record<string, string>) {
+	/** Streams optional outline row plus one PNG/JPEG row per area. */
+	async render(
+		input: ReadableStream<Uint8Array>,
+		byteLength: number,
+		areas: readonly (PdfArea & { id: string })[],
+		options: { outline?: boolean } = {},
+	) {
 		const port = await this.ensureReady(input, byteLength);
 		const startedAt = Date.now();
-		const response = await port.fetch(`http://pdf-render/${what}`, {
+		const response = await port.fetch('http://pdf-render/render', {
 			body: input.pipeThrough(new FixedLengthStream(byteLength)),
-			headers: { 'content-type': 'application/pdf', ...headers },
+			headers: {
+				'content-type': 'application/pdf',
+				...(areas.length ? { 'x-pdf-areas': JSON.stringify(areas) } : {}),
+				...(options.outline ? { 'x-pdf-outline': '1' } : {}),
+			},
 			method: 'POST',
 			signal: AbortSignal.timeout(RENDER_REQUEST_TIMEOUT_MS),
 		});
 		console.info({
 			tag: 'PDF_PARSE',
 			event: 'pdf_render_request_completed',
-			asked: what,
+			areas: areas.length,
+			outline: !!options.outline,
 			status: response.status,
 			duration_ms: Date.now() - startedAt,
 			byte_length: byteLength,
@@ -468,6 +482,21 @@ export class PdfRender extends DurableObject<CoreEnv> {
 	}
 
 	private async ensureReady(input: ReadableStream<Uint8Array>, byteLength: number): Promise<Fetcher> {
+		try {
+			// Single-flight startup so concurrent cold-start requests do not race `container.start()`.
+			if (!this.starting) {
+				this.starting = this.startContainer(byteLength).finally(() => {
+					this.starting = null;
+				});
+			}
+			return await this.starting;
+		} catch (error) {
+			await input.cancel('PDF container failed to become ready');
+			throw error;
+		}
+	}
+
+	private async startContainer(byteLength: number): Promise<Fetcher> {
 		const startedAt = Date.now();
 		const coldStart = !this.ctx.container?.running;
 		try {
@@ -509,7 +538,6 @@ export class PdfRender extends DurableObject<CoreEnv> {
 				waited_ms: Date.now() - startedAt,
 				error: errorMessage(error),
 			});
-			await input.cancel('PDF container failed to become ready');
 			throw error;
 		}
 	}

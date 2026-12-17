@@ -1,7 +1,7 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
-import { stagePaperPage } from '../acquire/paper/pdf';
+import { stagePaperPage } from '../acquire/pdf';
 import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
@@ -370,9 +370,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					}),
 			},
 			{
-				// The card of a paper or a document shows its first page, whatever image its site gave it.
+				// Fallback when a PDF's cover page could not be rendered during acquisition (e.g. busy renderer).
 				name: 'paper-page',
-				when: (persistence.kind === 'paper' || persistence.kind === 'document') && written,
+				when: (persistence.kind === 'paper' || persistence.kind === 'document') && written && !hosted.previewImageUrl && !!hosted.pdfHash,
 				run: () =>
 					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
 						await stagePaperPage(this.env, resourceId);

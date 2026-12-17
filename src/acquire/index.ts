@@ -12,7 +12,7 @@ import { stageStoredImage } from './image';
 import { stageLessWrongAcquisition } from './lesswrong';
 import { normalizeAcquiredResource } from './normalize';
 import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
-import { stagePdfDocument } from './paper/pdf.ts';
+import { stagePdfDocument } from './pdf';
 import { stageTwitterAcquisition } from './twitter';
 import type { AcquiredResource, AcquisitionInput, ExtraResourceKey, ExtractionResult, PlatformResource, ReadDocument } from './types';
 import { stageWebAcquisition } from './web';

@@ -1,6 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { z } from 'zod';
-import { stagePaperPage } from './acquire/paper/pdf';
+import { stagePaperPage } from './acquire/pdf';
 import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { ResourceImportDispatchSchema } from './contracts/processing-target';
@@ -18,7 +18,7 @@ import { consumeSearchSyncBatch } from './search/sync-consumer';
 import { withCoreDb } from './store/db';
 import { deleteResource, findResourcesByUrls } from './store/resources';
 
-export { PdfRender } from './acquire/paper/pdf';
+export { PdfRender } from './acquire/pdf';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
 export { ResourceProcessingV2Workflow } from './ingest/workflow';
 export { ResourceDerivationWorkflow } from './derive/workflow';

@@ -17,7 +17,7 @@ import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
 import { readDiscourseTopic } from './discourse';
 import { embedOf } from './links';
 import { withoutPageHeading } from './normalize';
-import { stagePdfDocument, storePublicPdfResponse } from './paper/pdf.ts';
+import { stagePdfDocument, storePublicPdfResponse } from './pdf';
 import type { ExtractionResult, HtmlEnhancer, ReadDocument } from './types';
 
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;

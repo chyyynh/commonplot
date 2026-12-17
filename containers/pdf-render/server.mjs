@@ -1,10 +1,8 @@
-// Draws areas of a PDF's pages as images, figures and a paper's first page, and reads a PDF's outline.
-// POST /render takes the PDF as its body and the areas in `x-pdf-areas`, each `{ id, page, box, scale }` where `box`
-// is `[left, top, right, bottom]` as fractions of the page and `scale` how many pixels a printed point becomes, and
-// answers one NDJSON row per area: `{ id, imageBase64 }`, a PNG or, where that is too large (a photograph), a JPEG,
-// or `{ id, error, retryable }` for one that could not be drawn.
-// POST /outline takes the PDF as its body and answers its own table of contents, the bookmarks its typesetter wrote:
-// `{ outline: [{ depth, title }] }` in reading order, `depth` counted from 0, and empty for a PDF that has none.
+// Draws areas of a PDF's pages as images (figures and first-page cover) and optionally reads its outline.
+// POST /render takes the PDF as its body, optional `x-pdf-areas` JSON (up to MAX_AREAS items, each
+// `{ id, page, box, scale }` where `box` is `[left, top, right, bottom]` as page fractions and `scale` is pixels
+// per printed point), and optional `x-pdf-outline: 1` to emit `{ outline: [{ depth, title }] }` as the first NDJSON row.
+// Each area emits `{ id, imageBase64 }` (PNG, or JPEG if PNG exceeds MAX_IMAGE_BYTES) or `{ id, error, retryable }`.
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -13,7 +11,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 const PORT = 8080;
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
-const MAX_AREAS = 8;
+const MAX_AREAS = 9;
 const MAX_PENDING = 4;
 const MAX_SCALE = 4;
 const MAX_SIDE = 8192;
@@ -50,7 +48,6 @@ class HttpError extends Error {
 function validAreas(areas) {
 	return (
 		Array.isArray(areas) &&
-		areas.length > 0 &&
 		areas.length <= MAX_AREAS &&
 		new Set(areas.map((area) => area?.id)).size === areas.length &&
 		areas.every(
@@ -180,16 +177,41 @@ async function withDocument(request, response, use) {
 	}
 }
 
+async function readOutlineEntries(document, signal) {
+	const entries = [];
+	const walk = (items, depth) => {
+		for (const item of items ?? []) {
+			if (entries.length >= MAX_OUTLINE) return;
+			entries.push({ depth, title: String(item.title ?? '').slice(0, MAX_TITLE_CHARS) });
+			if (depth < MAX_OUTLINE_DEPTH) walk(item.items, depth + 1);
+		}
+	};
+	walk(await bounded(document.getOutline(), OUTLINE_TIMEOUT_MS, { signal, label: 'PDF outline' }), 0);
+	return entries;
+}
+
 async function render(request, response) {
 	let areas;
 	try {
-		areas = JSON.parse(request.headers['x-pdf-areas'] ?? 'null');
+		areas = request.headers['x-pdf-areas'] ? JSON.parse(request.headers['x-pdf-areas']) : [];
 	} catch {
 		throw new HttpError(400, 'Invalid areas.');
 	}
-	if (!validAreas(areas)) throw new HttpError(400, 'Invalid areas.');
+	const wantOutline = request.headers['x-pdf-outline'] === '1';
+	if (!validAreas(areas) || (!wantOutline && areas.length === 0)) throw new HttpError(400, 'Invalid areas.');
 	await withDocument(request, response, async (document, signal) => {
 		response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+		if (wantOutline) {
+			try {
+				const entries = await readOutlineEntries(document, signal);
+				if (signal.aborted || response.destroyed) return;
+				await writeRow(response, { outline: entries });
+			} catch (error) {
+				if (signal.aborted) return;
+				console.warn({ event: 'pdf_outline_failed', error: String(error?.message ?? error) });
+				await writeRow(response, { outline: [] });
+			}
+		}
 		for (const area of areas) {
 			if (signal.aborted || response.destroyed) return;
 			let row;
@@ -205,23 +227,7 @@ async function render(request, response) {
 	});
 }
 
-async function outline(request, response) {
-	await withDocument(request, response, async (document, signal) => {
-		const entries = [];
-		const walk = (items, depth) => {
-			for (const item of items ?? []) {
-				if (entries.length >= MAX_OUTLINE) return;
-				entries.push({ depth, title: String(item.title ?? '').slice(0, MAX_TITLE_CHARS) });
-				if (depth < MAX_OUTLINE_DEPTH) walk(item.items, depth + 1);
-			}
-		};
-		walk(await bounded(document.getOutline(), OUTLINE_TIMEOUT_MS, { signal, label: 'PDF outline' }), 0);
-		if (signal.aborted) return;
-		response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ outline: entries }));
-	});
-}
-
-const ANSWERS = { '/render': render, '/outline': outline };
+const ANSWERS = { '/render': render };
 
 // One PDF at a time keeps memory to one document's; a few more wait their turn, and the rest are told to retry.
 let queue = Promise.resolve();

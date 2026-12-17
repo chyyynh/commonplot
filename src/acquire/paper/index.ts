@@ -22,6 +22,7 @@ import type { ResourceIdentifier } from '../../contracts/resource';
 import { askJev, mostLikely } from '../../lib/jev';
 import { crawlerUserAgent, errorMessage, fetchJson, fetchOk } from '../../lib/response';
 import { stepJson } from '../../lib/workflow-step';
+import { stagePdfDocument, storePublicPdfResponse } from '../pdf';
 import type { AcquiredResource, PaperContentSource, ReadDocument } from '../types';
 import {
 	fetchCrossrefDepositedReferences,
@@ -31,7 +32,6 @@ import {
 	searchCrossrefWorks,
 	type WorkCandidate,
 } from './crossref';
-import { stagePdfDocument, storePublicPdfResponse } from './pdf.ts';
 
 const PAPER_METADATA_STEP = { retries: { limit: 2, delay: '15 seconds', backoff: 'exponential' }, timeout: '30 seconds' } as const;
 
@@ -184,19 +184,30 @@ async function resolveOpenAlexPaper(input: { apiKey?: string; identifiers: reado
 	return work && normalizeOpenAlexWork(work, input.identifiers);
 }
 
-const titleWords = (text: string) =>
-	new Set(
-		text
-			.normalize('NFKC')
-			.toLowerCase()
-			.match(/[\p{L}\p{N}]+/gu),
-	);
+const WORD_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'word' });
+const CJK = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}]/u;
 
-/** Whether the start of a text has at least half of a title's longer words. */
+function titleTokens(text: string): Set<string> {
+	const tokens = new Set<string>();
+	for (const { segment, isWordLike } of WORD_SEGMENTER.segment(text.normalize('NFKC').toLowerCase())) {
+		if (!isWordLike) continue;
+		if (CJK.test(segment)) {
+			for (const char of segment) if (CJK.test(char)) tokens.add(char);
+		} else {
+			tokens.add(segment);
+		}
+	}
+	return tokens;
+}
+
+/** Whether the start of a text has at least half of a title's significant tokens (CJK chars or words >= 4 chars). */
 function startsWithTitle(text: string, title: string) {
-	const start = titleWords(text.slice(0, TITLE_CHECK_CHARS));
-	const words = [...titleWords(title)].filter((word) => word.length >= 4);
-	return words.filter((word) => start.has(word)).length * 2 >= words.length;
+	const start = titleTokens(text.slice(0, TITLE_CHECK_CHARS));
+	const all = [...titleTokens(title)];
+	const significant = all.filter((token) => CJK.test(token) || token.length >= 4);
+	const tokens = significant.length ? significant : all;
+	if (!tokens.length) return true;
+	return tokens.filter((token) => start.has(token)).length * 2 >= tokens.length;
 }
 
 /** Downloads a paper's PDF, checkpoints its bytes in R2, and reads its body; failures mean this source has nothing. */
@@ -315,7 +326,7 @@ async function stagePaperMetadata(env: CoreEnv, step: WorkflowStep, input: { ide
 
 /** What a paper's full text gives it, from a PDF or its page. */
 type FullText = Pick<AcquiredResource, 'title' | 'tree' | 'creators'> &
-	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'pdfHash'>>;
+	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'pdfHash' | 'previewImageUrl' | 'previewImageWidth' | 'previewImageHeight'>>;
 
 /**
  * Whether a text fetched for a work is that work's full text: long enough, opening with its title, and not what Jev reads as
@@ -404,7 +415,11 @@ export async function stagePaper(
 	// identifier makes that paper's own, the PDF the stored paper keeps (what its PDF view shows, and a publisher may no longer
 	// serve it), a licensed PDF, then the paper's web page.
 	const readFullText = async () => {
-		if (input.pdf) return checked(input.pdf, 'pdf');
+		// An uploaded or fetched PDF in hand was already confirmed as this work by `printedWorkMatch` or `stageIdentify`;
+		// skip a redundant Jev full-text check and only ensure it is not a stub.
+		if (input.pdf) {
+			return stringifyMarkdown(input.pdf.tree).length >= MIN_FULL_TEXT_CHARS ? { text: input.pdf, source: 'pdf' as const } : null;
+		}
 		const arxiv = identity.arxivId
 			? await stageFetchedPaperPdf(env, step, {
 					stepName: 'download-paper-arxiv-pdf-v1',
@@ -503,6 +518,13 @@ export async function stagePaper(
 		contentSource,
 		fileType: text.fileType ?? null,
 		...(text.pdfHash ? { pdfHash: text.pdfHash } : {}),
+		...(text.previewImageUrl
+			? {
+					previewImageUrl: text.previewImageUrl,
+					previewImageWidth: text.previewImageWidth ?? null,
+					previewImageHeight: text.previewImageHeight ?? null,
+				}
+			: {}),
 		title: title?.trim() || text.title || null,
 		summary: abstract?.trim() || null,
 		tree: text.tree,

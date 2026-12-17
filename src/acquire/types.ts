@@ -2,7 +2,7 @@ import type { Root } from 'mdast';
 import type { PaperIdentity } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
 import type { ResourceCreator, ResourceKind, ResourceKindMetadata, ResourcePlatform } from '../contracts/resource-kinds';
-import type { ReferenceCitation } from './paper/citations';
+import type { ReferenceCitation } from './pdf/citations';
 
 /** One reader line: whole sentences from one speaker, timed from its first cue. */
 export type YouTubeTranscriptLine = Readonly<{ speakerTurn: boolean; startTime: number; text: string }>;
@@ -40,6 +40,8 @@ export type AcquiredResource = {
 	/** The stored PDF a PDF representation was read from, by SHA-256. */
 	pdfHash?: string;
 	previewImageUrl?: string | null;
+	previewImageWidth?: number | null;
+	previewImageHeight?: number | null;
 	subjectUrl?: string | null;
 	/** Non-preferred alias keys carried across redirects (e.g. a Hacker News thread pointing at a linked article). */
 	extraKeys?: readonly ExtraResourceKey[];

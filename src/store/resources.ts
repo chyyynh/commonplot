@@ -650,7 +650,7 @@ function committed(stored: StoredResource, outcome: PersistOutcome) {
 }
 
 /**
- * What a reacquisition starts from: an uploaded image's stored bytes, read again, or else the external URL and
+ * What a reacquisition starts from: an uploaded image's or PDF's stored bytes, read again, or else the external URL and
  * identifiers. An image's caption is written in the language of whoever added it.
  */
 export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: string): Promise<AcquisitionInput> {
@@ -660,12 +660,15 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 		identifiers: unknown;
 		kind: ResourceKind;
 		fileType: string | null;
-		imageHash: string | null;
+		storedObjectId: string | null;
+		storedHash: string | null;
+		storedFileName: string | null;
 		addedLang: string | null;
 	}>(sql`
 		SELECT resource.url, resource.pdf_hash AS "pdfHash", resource.kind, resource.file_type AS "fileType",
-			(SELECT stored.content_hash FROM stored_objects stored WHERE stored.id = resource.stored_object_id AND stored.status = 'ready')
-				AS "imageHash",
+			resource.stored_object_id::text AS "storedObjectId",
+			stored.content_hash AS "storedHash",
+			stored.file_name AS "storedFileName",
 			(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id) AS "addedLang",
 			COALESCE((
 				SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
@@ -673,12 +676,21 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 				-- A Hacker News thread that discussed it is not how it is fetched.
 				FROM resource_keys WHERE resource_id = resource.id AND scheme <> 'url' AND (scheme <> 'hackernews' OR resource.resource_platform = 'hackernews')
 			), '[]'::jsonb) AS identifiers
-		FROM resources resource WHERE resource.id = ${resourceId}::uuid
+		FROM resources resource
+		LEFT JOIN stored_objects stored ON stored.id = resource.stored_object_id AND stored.status = 'ready'
+		WHERE resource.id = ${resourceId}::uuid
 	`);
 	const stored = rows[0];
 	if (!stored) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
-	if (stored.kind === 'image' && stored.imageHash && stored.fileType)
-		return { kind: 'storedImage', image: { contentHash: stored.imageHash, mediaType: stored.fileType, lang: stored.addedLang } };
+	if (stored.kind === 'image' && stored.storedHash && stored.fileType)
+		return { kind: 'storedImage', image: { contentHash: stored.storedHash, mediaType: stored.fileType, lang: stored.addedLang } };
+	if (stored.storedObjectId && stored.storedHash && stored.fileType === PDF_MIME && !stored.url) {
+		return {
+			kind: 'storedPdf',
+			objectId: stored.storedObjectId,
+			pdf: { contentHash: stored.storedHash, fileName: stored.storedFileName },
+		};
+	}
 	const url = ResourceUrlSchema.safeParse(stored.url).data;
 	if (!url) throw new NonRetryableError(`Resource ${resourceId} has no valid external HTTP URL and cannot be reacquired`);
 	const { pdfHash } = stored;

@@ -27,6 +27,8 @@ type ResourceImageFields = Readonly<{
 	creators: readonly ResourceCreator[];
 	kindMetadata: ResourceKindMetadata | null;
 	previewImageUrl: string | null;
+	previewImageWidth?: number | null;
+	previewImageHeight?: number | null;
 	tree: Root;
 }>;
 
@@ -118,7 +120,7 @@ export function resourceImageSources(resource: ResourceImageFields, resourceId: 
 	const own = resourceImageOwner(resourceId);
 	const attachments = attachmentUrls(resource.kindMetadata);
 	add(attachments[0], own);
-	add(resource.previewImageUrl, own, true);
+	if (resource.previewImageUrl && !isHostedImageUrl(resource.previewImageUrl)) add(resource.previewImageUrl, own, true);
 	for (const url of attachments.slice(1)) add(url, own);
 	for (const { avatarUrl, account } of resource.creators) if (account) add(avatarUrl, keyImageOwner(account.platform, account.id), true);
 	// A body's pictures stay readable where their page keeps them, so each is optional, and only the first ones are hosted.
@@ -155,7 +157,8 @@ export function withHostedImages<T extends ResourceImageFields>(
 		return image.deliveryUrl;
 	};
 	const metadata = resource.kindMetadata;
-	const preview = resource.previewImageUrl === null ? undefined : hosted(resource.previewImageUrl);
+	const alreadyHostedPreview = resource.previewImageUrl !== null && isHostedImageUrl(resource.previewImageUrl);
+	const preview = resource.previewImageUrl === null || alreadyHostedPreview ? undefined : hosted(resource.previewImageUrl);
 	const pictures = new Map<string, ImagePresentation>();
 	for (const image of bodyImages(resource.tree)) {
 		const copy = hosted(image.url);
@@ -176,9 +179,9 @@ export function withHostedImages<T extends ResourceImageFields>(
 			metadata && 'attachments' in metadata
 				? { ...metadata, attachments: metadata.attachments.map((attachment) => ({ ...attachment, url: required(attachment.url) })) }
 				: metadata,
-		previewImageUrl: preview?.deliveryUrl ?? null,
-		previewImageWidth: preview?.width ?? null,
-		previewImageHeight: preview?.height ?? null,
+		previewImageUrl: alreadyHostedPreview ? resource.previewImageUrl : (preview?.deliveryUrl ?? null),
+		previewImageWidth: alreadyHostedPreview ? (resource.previewImageWidth ?? null) : (preview?.width ?? null),
+		previewImageHeight: alreadyHostedPreview ? (resource.previewImageHeight ?? null) : (preview?.height ?? null),
 	};
 }
 
