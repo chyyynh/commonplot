@@ -136,26 +136,21 @@ function rowImage(
 	throw new NonRetryableError('Rendered area is not a bounded PNG or JPEG');
 }
 
-/** Streams outline (optional) and one image row per area from the renderer. */
-async function renderAreas(
-	input: ReadableStream<Uint8Array>,
-	byteLength: number,
+/** Streams optional outline and one image row per area from the renderer for a stored PDF in R2. */
+async function renderStoredPdf(
+	env: CoreEnv,
+	pdfHash: string,
 	areas: readonly (PdfArea & { id: string })[],
 	options: { outline?: boolean } = {},
 ) {
-	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME).render(input, byteLength, areas, options);
+	const pdf = await env.R2.get(blobKey(pdfHash));
+	if (!pdf) throw new NonRetryableError('PDF source object is missing');
+	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME).render(pdf.body, pdf.size, areas, options);
 	if (!response.ok) {
 		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'PDF render error');
 		throw statusError(response.status, [400, 413, 415, 422], `PDF render failed with ${response.status}: ${body}`);
 	}
 	return renderedRows(response, areas.length);
-}
-
-async function drawFirstPage(env: CoreEnv, pdfHash: string) {
-	const pdf = await env.R2.get(blobKey(pdfHash));
-	if (!pdf) throw new NonRetryableError('Paper PDF is not stored');
-	for await (const row of await renderAreas(pdf.body, pdf.size, [FIRST_PAGE])) return rowImage(row, 'paper-page');
-	throw new Error('PDF render returned nothing');
 }
 
 /**
@@ -169,8 +164,12 @@ export async function stagePaperPage(env: CoreEnv, resourceId: string) {
 	try {
 		let image = await ownedImage(env.IMAGES, owner, COVER_NAME);
 		if (!image) {
-			const { bytes, filename, dimensions } = await drawFirstPage(env, pdfHash);
-			image = await hostOwnedImage(env.IMAGES, owner, COVER_NAME, bytes, filename, dimensions);
+			for await (const row of await renderStoredPdf(env, pdfHash, [FIRST_PAGE])) {
+				const { bytes, filename, dimensions } = rowImage(row, 'paper-page');
+				image = await hostOwnedImage(env.IMAGES, owner, COVER_NAME, bytes, filename, dimensions);
+				break;
+			}
+			if (!image) throw new Error('PDF render returned nothing');
 		}
 		const page = image;
 		await withCoreDb(env, (db) => writePaperPage(db, resourceId, page));
@@ -192,11 +191,8 @@ async function hostPdfCoverAndOutline(
 ): Promise<{ outline: PdfOutline; cover: HostedPicture | null }> {
 	const owner = keyImageOwner('pdf', inputContentHash);
 	let cover = await ownedImage(env.IMAGES, owner, COVER_NAME);
-	const pdf = await env.R2.get(blobKey(inputContentHash));
-	if (!pdf) throw new NonRetryableError('PDF source object is missing');
 	let outline: PdfOutline = [];
-	const areas = cover ? [] : [FIRST_PAGE];
-	for await (const row of await renderAreas(pdf.body, pdf.size, areas, { outline: true })) {
+	for await (const row of await renderStoredPdf(env, inputContentHash, cover ? [] : [FIRST_PAGE], { outline: true })) {
 		if ('outline' in row) {
 			const parsed = PdfOutlineSchema.safeParse(row.outline);
 			if (parsed.success) outline = parsed.data;
@@ -231,7 +227,6 @@ async function hostedPdfPictures(env: CoreEnv, inputContentHash: string, crops: 
 /** Crops and hosts a PDF's body figures in one container pass (up to 64 figures) using the already-warm container. */
 async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
 	const owner = keyImageOwner('pdf', inputContentHash);
-	const pdfStorageKey = blobKey(inputContentHash);
 	const pictures = await hostedPdfPictures(env, inputContentHash, crops);
 	const missingCrops = crops.filter(({ id }) => !pictures[id]);
 	if (!missingCrops.length) return pictures;
@@ -242,9 +237,7 @@ async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: re
 			.slice(offset, offset + RENDER_BATCH_SIZE)
 			.map(({ id, page, box }) => ({ id, page, box, scale: PICTURE_SCALE }));
 		try {
-			const pdf = await env.R2.get(pdfStorageKey);
-			if (!pdf) throw new NonRetryableError('PDF source object is missing');
-			const rows = await renderAreas(pdf.body, pdf.size, batch);
+			const rows = await renderStoredPdf(env, inputContentHash, batch);
 			const expected = new Set(batch.map(({ id }) => id));
 			const uploadLimit = pLimit(3);
 			const uploads: Promise<void>[] = [];

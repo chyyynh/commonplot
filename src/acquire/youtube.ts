@@ -132,12 +132,16 @@ async function fetchChannelAvatar(youtubeApiKey: string, channelId: string): Pro
  */
 async function servedThumbnail(urls: readonly string[]): Promise<string | null> {
 	const candidates = [...new Set(urls.flatMap((url) => [url, url.split('?')[0]!]))];
-	for (const url of candidates) {
-		const response = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(THUMBNAIL_CHECK_TIMEOUT_MS) }).catch(() => null);
-		if (response?.ok) return url;
-	}
-	console.warn({ tag: 'YOUTUBE', msg: 'No thumbnail served', candidates: candidates.length });
-	return null;
+	const checked = await Promise.all(
+		candidates.map(async (url) => {
+			const response = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(THUMBNAIL_CHECK_TIMEOUT_MS) }).catch(() => null);
+			await response?.body?.cancel();
+			return response?.ok ? url : null;
+		}),
+	);
+	const served = checked.find((url) => url !== null) ?? null;
+	if (!served) console.warn({ tag: 'YOUTUBE', msg: 'No thumbnail served', candidates: candidates.length });
+	return served;
 }
 
 async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
@@ -154,7 +158,10 @@ async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
 	const durationSeconds = isoDurationSeconds(video.contentDetails.duration);
 	const chapters = parseChaptersFromDescription(snippet.description);
 
-	const channelAvatar = await fetchChannelAvatar(youtubeApiKey, snippet.channelId);
+	const [channelAvatar, previewImageUrl] = await Promise.all([
+		fetchChannelAvatar(youtubeApiKey, snippet.channelId),
+		servedThumbnail(snippet.thumbnails),
+	]);
 	const channelTitle = snippet.channelTitle.trim();
 
 	console.info({ tag: 'YOUTUBE', msg: 'Video fetched', title: snippet.title });
@@ -178,7 +185,7 @@ async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
 				]
 			: [],
 		kindMetadata: durationSeconds === null ? {} : { durationSeconds },
-		previewImageUrl: await servedThumbnail(snippet.thumbnails),
+		previewImageUrl,
 		chapters,
 	} satisfies Omit<PlatformResource, 'tree'> & { audioLanguage: string | null; chapters: YouTubeChapter[] };
 }

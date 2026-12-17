@@ -147,27 +147,22 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			const images = await stageResourceImages(this.env, step, instanceId, resourceImageSources(pictured, owner.resourceId));
 			return { ...owner, images };
 		};
-		const judge = () => stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId);
 		// Monitor entries judge before hosting images so rejected entries store none; non-monitor requests overlap the
 		// single Jev judge pass with image hosting, dropping any speculative fresh images if the page is rejected.
-		let judged: Awaited<ReturnType<typeof judge>>;
-		let earlyImages: Awaited<ReturnType<typeof hostImages>> | null = null;
-		if (target.requester === 'monitor') {
-			judged = await judge();
-		} else {
-			const [judgeResult, imageResult] = await Promise.allSettled([judge(), hostImages(raw)]);
-			if (judgeResult.status === 'rejected') {
-				if (imageResult.status === 'fulfilled' && imageResult.value.fresh)
-					await step.do('drop-rejected-images-v1', async () => ({
-						deleted: await deleteOwnedImages(this.env.IMAGES, imageResult.value.resourceId),
-					}));
-				throw judgeResult.reason;
-			}
-			if (imageResult.status === 'rejected') throw imageResult.reason;
-			judged = judgeResult.value;
-			earlyImages = imageResult.value;
+		const earlyImagesP = target.requester === 'monitor' ? null : hostImages(raw);
+		const [judgeResult, imageResult] = await Promise.allSettled([
+			stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId),
+			earlyImagesP,
+		]);
+		if (judgeResult.status === 'rejected') {
+			if (imageResult.status === 'fulfilled' && imageResult.value?.fresh)
+				await step.do('drop-rejected-images-v1', async () => ({
+					deleted: await deleteOwnedImages(this.env.IMAGES, imageResult.value!.resourceId),
+				}));
+			throw judgeResult.reason;
 		}
-		const { resource, quality, boilerplateAsked, boilerplateRemoved } = judged;
+		if (imageResult.status === 'rejected') throw imageResult.reason;
+		const { resource, quality, boilerplateAsked, boilerplateRemoved } = judgeResult.value;
 		Object.assign(run, {
 			resourceKind: resource.kind,
 			resourcePlatform: resource.resourcePlatform,
@@ -180,7 +175,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
 		if (quality !== null && quality < MONITOR_QUALITY_MIN && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
 			return { outcome: 'rejected', quality };
-		const owned = earlyImages ?? (await hostImages(resource));
+		const owned = imageResult.value ?? (await hostImages(resource));
 		const persistenceTarget = this.persistenceTarget(target, resource.kind, owned.resourceId);
 		console.info({
 			tag: 'WORKFLOW',

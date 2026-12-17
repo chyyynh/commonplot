@@ -527,31 +527,19 @@ export async function stagePaper(
 			errorEvent: 'arxiv_pdf_failed',
 			processingId,
 		});
-	const inputArxivId = paperIdentityFromIdentifiers(identifiers)?.arxivId;
-	let resolved: { work: NormalizedOpenAlexWork | null; fallback: WorkCandidate | null };
-	let prefetchedArxiv: ReadDocument | null | undefined;
-	let prefetchedReferences: ReferenceCandidate[] | undefined;
+	const metadataP = candidate?.work
+		? Promise.resolve({ work: candidate.work, fallback: null })
+		: stagePaperMetadata(env, step, { identifiers, allowDoiFallback: !candidate, processingId });
+	const inputArxivId = !input.pdf ? paperIdentityFromIdentifiers(identifiers)?.arxivId : undefined;
+	const earlyArxivP = inputArxivId ? fetchArxiv(inputArxivId) : null;
+	const referencesP = metadataP.then(({ work }) =>
+		work?.referencedWorks.length && (!input.pdf || input.pdf.references?.length)
+			? stageReferenceCandidates(env, step, work.referencedWorks, processingId)
+			: [],
+	);
 
-	if (!input.pdf && !candidate?.work && inputArxivId) {
-		// arXiv URL: overlap OpenAlex metadata + referenced works with downloading, OCRing and rendering the arXiv PDF.
-		const [meta, arxiv] = await Promise.all([
-			stagePaperMetadata(env, step, { identifiers, allowDoiFallback: !candidate, processingId }).then(async (res) => ({
-				...res,
-				refs: res.work?.referencedWorks.length ? await stageReferenceCandidates(env, step, res.work.referencedWorks, processingId) : [],
-			})),
-			fetchArxiv(inputArxivId),
-		]);
-		resolved = { work: meta.work, fallback: meta.fallback };
-		prefetchedReferences = meta.refs;
-		prefetchedArxiv = arxiv;
-	} else {
-		resolved = candidate?.work
-			? { work: candidate.work, fallback: null }
-			: await stagePaperMetadata(env, step, { identifiers, allowDoiFallback: !candidate, processingId });
-	}
-
-	const work = resolved.work;
-	const fallback = candidate ?? resolved.fallback;
+	const { work, fallback: doiFallback } = await metadataP;
+	const fallback = candidate ?? doiFallback;
 	const resourceIdentifiers = work ? mergePaperIdentifiers([...work.identifiers, ...identifiers]) : identifiers;
 	const identity = paperIdentityFromIdentifiers(resourceIdentifiers);
 	if (!identity) throw new TypeError('A paper requires a DOI, arXiv, or OpenAlex identifier');
@@ -570,7 +558,7 @@ export async function stagePaper(
 		if (input.pdf) {
 			return stringifyMarkdown(input.pdf.tree).length >= MIN_FULL_TEXT_CHARS ? { text: input.pdf, source: 'pdf' as const } : null;
 		}
-		const arxiv = prefetchedArxiv !== undefined ? prefetchedArxiv : identity.arxivId ? await fetchArxiv(identity.arxivId) : null;
+		const arxiv = earlyArxivP ? await earlyArxivP : identity.arxivId ? await fetchArxiv(identity.arxivId) : null;
 		// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
 		if (arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS) return { text: arxiv, source: 'arxiv_pdf' as const };
 		const stored = input.storedPdfHash
@@ -591,11 +579,7 @@ export async function stagePaper(
 			: null;
 		return (await checked(pdf, 'openalex_pdf')) ?? checked((await input.readPage?.()) ?? null, 'page');
 	};
-	const needRefs = prefetchedReferences === undefined && !!work?.referencedWorks.length && (!input.pdf || !!input.pdf.references?.length);
-	const [fullText, referenceCandidates] = await Promise.all([
-		readFullText(),
-		needRefs ? stageReferenceCandidates(env, step, work.referencedWorks, processingId) : Promise.resolve(prefetchedReferences ?? []),
-	]);
+	const [fullText, referenceCandidates] = await Promise.all([readFullText(), referencesP]);
 	if (!fullText) return null;
 	const { text, source: contentSource } = fullText;
 	let references = text.references ?? [];
