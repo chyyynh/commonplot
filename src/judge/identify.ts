@@ -10,16 +10,23 @@ import { stepJson } from '../lib/workflow-step';
 
 /** An error or bot-check page fails its acquisition only when Jev is this sure; a wrong guess would fail a real page. */
 const ERROR_PAGE_CONFIDENCE = 0.8;
+/** Below this no answer stands out, and the document is a `page`: a wrong guess would put a site's menus up as an article. */
+const ARTICLE_CONFIDENCE = 0.5;
 /** Jev picks a candidate work from this probability; on 41 PDFs every pick it made was right. */
 const WORK_CONFIDENCE = 0.8;
 
-/** What a page or PDF reads as, as Jev is asked (the wording the thresholds were measured with); each maps to a kind or fails. */
+/**
+ * What a page or PDF reads as, as Jev is asked (the wording the thresholds were measured with); each maps to a kind or
+ * fails. A `page` is shown without its text, so what tells it from an article is whether it is there to be read through,
+ * not which site it is on.
+ */
 const DOCUMENT_KINDS = {
-	article: 'A news story, blog post, essay or opinion piece',
+	article:
+		'A piece of writing to read from start to finish, on any kind of site: a news story, blog post, essay, opinion piece, letter or long-form explainer',
 	thread: 'A discussion thread: a forum post, comments or replies',
 	paper: 'A scholarly research paper: a journal or conference article, preprint or working paper',
 	book: 'A book, a report (such as a survey, technical or policy report or white paper), or a slide deck',
-	page: 'Another web page: a code repository, documentation, encyclopedia entry, AI model card, product page or listing',
+	page: 'A web page to look at, use or look things up in rather than read through: a landing or home page, product or project page, app or interactive tool, code repository, documentation, encyclopedia entry, AI model card, directory, listing or list of links',
 	error: 'An error page: not found, server error or an empty page',
 	blocked: 'A blocked page: a login wall, paywall, captcha or bot check instead of the content',
 } as const;
@@ -38,14 +45,14 @@ export function parseKindAnswer(
 	url: string | null | undefined,
 	fileType?: string | null,
 ): Identification['kind'] {
-	const [answer = 'article', confidence = 0] = mostLikely(probabilities) ?? [];
+	const [answer, confidence] = mostLikely(probabilities) ?? ['article', 1];
 	// An upload is its owner's file whatever it reads as.
 	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && url) {
 		throw new NonRetryableError(
 			`${answer === 'error' ? 'gone' : 'blocked'}: the page reads as ${answer === 'error' ? 'an error' : 'a blocked'} page (${confidence.toFixed(2)})`,
 		);
 	}
-	return fileType === PDF_MIME ? 'document' : answer === 'page' ? 'page' : 'blog';
+	return fileType === PDF_MIME ? 'document' : answer === 'page' || confidence < ARTICLE_CONFIDENCE ? 'page' : 'blog';
 }
 
 /**
