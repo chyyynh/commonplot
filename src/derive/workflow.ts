@@ -137,14 +137,27 @@ export async function pendingDerivations(tx: NodePgDatabase, resourceId: string,
 	};
 }
 
-/** What an import shows for the content translations of `revision`: running while one is open, failed once one failed. */
-export async function importProgress(db: NodePgDatabase, resourceId: string, revision: number): Promise<'running' | 'failed' | null> {
-	const { rows } = await db.execute<{ status: 'pending' | 'done' | 'failed' }>(sql`
-		SELECT status FROM resource_derivations
-		WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND revision = ${revision}
+/** What Web's ready imports show for their content translations, batched in one query across all requested Resources. */
+export async function importProgressBatch(
+	db: NodePgDatabase,
+	items: readonly { resourceId: string; revision: number }[],
+): Promise<Record<string, 'running' | 'failed' | null>> {
+	if (!items.length) return {};
+	const payload = items.map(({ resourceId, revision }) => ({ resource_id: resourceId, revision }));
+	const { rows } = await db.execute<{ resourceId: string; status: 'running' | 'failed' | null }>(sql`
+		SELECT item.resource_id::text AS "resourceId",
+		       CASE
+		         WHEN bool_or(derivation.status = 'pending') THEN 'running'
+		         WHEN bool_or(derivation.status = 'failed') THEN 'failed'
+		       END AS status
+		FROM jsonb_to_recordset(${JSON.stringify(payload)}::jsonb) AS item(resource_id uuid, revision integer)
+		LEFT JOIN resource_derivations derivation
+		  ON derivation.resource_id = item.resource_id
+		 AND derivation.kind = 'translation'
+		 AND derivation.revision = item.revision
+		GROUP BY item.resource_id
 	`);
-	const states = rows.map(({ status }) => status);
-	return states.includes('pending') ? 'running' : states.includes('failed') ? 'failed' : null;
+	return Object.fromEntries(rows.map(({ resourceId, status }) => [resourceId, status]));
 }
 
 /** Settles a content translation as done for `revision`; null keeps whatever text it has (skipped/empty). */

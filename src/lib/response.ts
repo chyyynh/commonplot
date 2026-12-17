@@ -3,7 +3,7 @@ import type { z } from 'zod';
 
 // How our fetches introduce themselves to sources that ask for a contact.
 const CRAWLER_SITE = 'https://www.commonplot.co';
-export const CRAWLER_CONTACT = 'hello@commonplot.co';
+const CRAWLER_CONTACT = 'hello@commonplot.co';
 const DEFAULT_MAX_JSON_BYTES = 8 * 1024 * 1024;
 
 /** An identifying User-Agent: product token, site and contact inbox. */

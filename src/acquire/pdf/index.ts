@@ -10,8 +10,6 @@ import { coreExports } from '../../exports.ts';
 import { deleteOwnedImages, type HostedPicture, hostOwnedImage, ownedImage } from '../../lib/image-rehosting.ts';
 import { errorMessage, limitByteStream, readBoundedBytes, readBoundedResponseText, statusError } from '../../lib/response.ts';
 import { stepJson } from '../../lib/workflow-step.ts';
-import { withCoreDb } from '../../store/db';
-import { loadPaperPdfHash, writePaperPage } from '../../store/resources';
 import type { ReadDocument } from '../types.ts';
 import {
 	MAX_OCR_RESPONSE_BYTES,
@@ -154,29 +152,22 @@ async function renderStoredPdf(
 }
 
 /**
- * Hosts the first page of a stored PDF as its cover image under `keyImageOwner('pdf', pdfHash)` and records it on
- * `resourceId`. Used for backfills and as a fallback when rendering was busy during ingest.
+ * Hosts the first page of a stored PDF as its cover image under `keyImageOwner('pdf', pdfHash)`.
+ * Pure R2/Images/PdfRender operation (no DB access); returns null if the PDF cannot be rendered.
  */
-export async function stagePaperPage(env: CoreEnv, resourceId: string) {
-	const pdfHash = await withCoreDb(env, (db) => loadPaperPdfHash(db, resourceId));
-	if (!pdfHash) return null;
+export async function hostPaperCover(env: CoreEnv, pdfHash: string): Promise<HostedPicture | null> {
 	const owner = keyImageOwner('pdf', pdfHash);
 	try {
-		let image = await ownedImage(env.IMAGES, owner, COVER_NAME);
-		if (!image) {
-			for await (const row of await renderStoredPdf(env, pdfHash, [FIRST_PAGE])) {
-				const { bytes, filename, dimensions } = rowImage(row, 'paper-page');
-				image = await hostOwnedImage(env.IMAGES, owner, COVER_NAME, bytes, filename, dimensions);
-				break;
-			}
-			if (!image) throw new Error('PDF render returned nothing');
+		const existing = await ownedImage(env.IMAGES, owner, COVER_NAME);
+		if (existing) return existing;
+		for await (const row of await renderStoredPdf(env, pdfHash, [FIRST_PAGE])) {
+			const { bytes, filename, dimensions } = rowImage(row, 'paper-page');
+			return await hostOwnedImage(env.IMAGES, owner, COVER_NAME, bytes, filename, dimensions);
 		}
-		const page = image;
-		await withCoreDb(env, (db) => writePaperPage(db, resourceId, page));
-		return page;
+		throw new Error('PDF render returned nothing');
 	} catch (error) {
 		if (!(error instanceof NonRetryableError)) throw error;
-		console.warn({ tag: 'PAPER_PAGE', event: 'pdf_refused', resource_id: resourceId, error: errorMessage(error) });
+		console.warn({ tag: 'PAPER_PAGE', event: 'pdf_refused', pdf_hash: pdfHash, error: errorMessage(error) });
 		return null;
 	}
 }

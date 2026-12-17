@@ -1,5 +1,4 @@
 import { DurableObject } from 'cloudflare:workers';
-import { attemptCaptions } from '../acquire/youtube-captions.ts';
 import { coreExports } from '../exports.ts';
 
 /**
@@ -9,11 +8,16 @@ import { coreExports } from '../exports.ts';
  */
 const FETCHER_HINTS: readonly DurableObjectLocationHint[] = ['wnam', 'enam', 'weur', 'apac'];
 
-type PageRequest = { headers: Record<string, string>; timeoutMs: number };
-type FetchedPage = { status: number; url: string; headers: Record<string, string>; body: ReadableStream<Uint8Array> | null };
+export type PageRequest = { method?: string; headers: Record<string, string>; body?: string; timeoutMs: number };
+export type FetchedPage = { status: number; url: string; headers: Record<string, string>; body: ReadableStream<Uint8Array> | null };
 
-async function fetchPageHere(url: string, { headers, timeoutMs }: PageRequest): Promise<FetchedPage> {
-	const response = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+async function fetchPageHere(url: string, { method, headers, body, timeoutMs }: PageRequest): Promise<FetchedPage> {
+	const response = await fetch(url, {
+		...(method ? { method } : {}),
+		headers,
+		...(body !== undefined ? { body } : {}),
+		signal: AbortSignal.timeout(timeoutMs),
+	});
 	return { status: response.status, url: response.url, headers: Object.fromEntries(response.headers), body: response.body };
 }
 
@@ -21,10 +25,6 @@ async function fetchPageHere(url: string, { headers, timeoutMs }: PageRequest): 
 export class PageFetcher extends DurableObject<CoreEnv> {
 	attempt(url: string, request: PageRequest): Promise<FetchedPage> {
 		return fetchPageHere(url, request);
-	}
-
-	youtubeCaptions(videoId: string, audioLanguage: string | null) {
-		return attemptCaptions(videoId, audioLanguage);
 	}
 }
 

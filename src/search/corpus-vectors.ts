@@ -25,7 +25,7 @@ const CHUNK_OVERLAP_TOKENS = 40;
 const MAX_CHUNKS = 32;
 const HARD_SPLIT_CHARS = 300;
 
-const CJK = /[぀-ヿ㐀-鿿가-힯]/g;
+const CJK = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}]/gu;
 
 /** bge-m3 reads one token per CJK character and about 1.3 per other word. */
 function estimateTokens(text: string): number {

@@ -14,6 +14,8 @@ import { canonicalPaperUrl, paperIdentifiersFromIdentity } from '../contracts/pa
 import { ResourceIdentifiersSchema } from '../contracts/resource';
 import {
 	type EntityIdentityProfile,
+	kindHas,
+	normalizeEntityName,
 	type ResourceBylineEntry,
 	type ResourceKind,
 	type ResourcePlatform,
@@ -23,7 +25,6 @@ import {
 import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
-import { normalizeEntityName } from '../derive/entities';
 import { pendingDerivations, syncDerivations } from '../derive/workflow';
 import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL, REQUEST_LOCK } from './db';
 
@@ -264,7 +265,7 @@ async function writeCanonicalResource(
 	const preview = previewForWrite(resource);
 	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that;
 	// the picture of what was something else before is its site's, and goes.
-	const keepsImage = sql`(${resource.kind === 'paper' || resource.kind === 'document'}::boolean AND kind IN ('paper', 'document'))`;
+	const keepsImage = sql`(${kindHas(resource.kind, 'pdf')}::boolean AND ${kindWhere(sql`kind`, 'pdf')})`;
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = JSON.stringify(body.tree);
 	// A web page's opening words are its menus and buttons, so only its site's own description says what it is.

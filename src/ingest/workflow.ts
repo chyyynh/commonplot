@@ -1,13 +1,13 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
-import { stagePaperPage } from '../acquire/pdf';
+import { hostPaperCover } from '../acquire/pdf';
 import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
-import type { ResourceKind } from '../contracts/resource-kinds';
+import { kindHas, type ResourceKind } from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
 import { blobKey } from '../contracts/storage-keys';
 import { admitPendingTranslations, deriveEntities } from '../derive/workflow';
@@ -17,7 +17,13 @@ import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
-import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type ResourcePersistenceTarget } from '../store/resources';
+import {
+	claimImageOwner,
+	loadReacquisitionSource,
+	persistResolvedResource,
+	type ResourcePersistenceTarget,
+	writePaperPage,
+} from '../store/resources';
 import { admitRequests, enqueueMonitorDrafts, failRequests, judgeMonitorRequests } from './requests';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
@@ -367,10 +373,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			{
 				// Fallback when a PDF's cover page could not be rendered during acquisition (e.g. busy renderer).
 				name: 'paper-page',
-				when: (persistence.kind === 'paper' || persistence.kind === 'document') && written && !hosted.previewImageUrl && !!hosted.pdfHash,
+				when: kindHas(persistence.kind, 'pdf') && written && !hosted.previewImageUrl && !!hosted.pdfHash,
 				run: () =>
 					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
-						await stagePaperPage(this.env, resourceId);
+						const page = await hostPaperCover(this.env, hosted.pdfHash!);
+						if (page) await withCoreDb(this.env, (db) => writePaperPage(db, resourceId, page));
 					}),
 			},
 		];

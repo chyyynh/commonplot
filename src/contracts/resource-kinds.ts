@@ -62,17 +62,19 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
  * - `medium`: what its content is, which picks how it is read.
  * - `titled`: the original has its own title; a post is only its text, and an image only what it shows.
  * - `sitePreview`: may borrow its site's preview image. A paper's and a document's image is its first page instead.
+ * - `pdf`: rendered from a PDF, so its cover is its hosted first page and it opens as a PDF reader.
  *
  * Filters list the kinds in this order.
  */
 export const RESOURCE_KINDS = {
 	/** An article or a discussion thread on the web. */
-	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true },
+	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true, pdf: false },
 	post: {
 		metadata: z.strictObject({ attachments: z.array(ResourceMediaAttachmentSchema).max(16) }),
 		medium: 'text',
 		titled: false,
 		sitePreview: false,
+		pdf: false,
 	},
 	video: {
 		metadata: z.strictObject({
@@ -82,6 +84,7 @@ export const RESOURCE_KINDS = {
 		medium: 'video',
 		titled: true,
 		sitePreview: false,
+		pdf: false,
 	},
 	paper: {
 		metadata: z.strictObject({
@@ -94,11 +97,12 @@ export const RESOURCE_KINDS = {
 		medium: 'text',
 		titled: true,
 		sitePreview: false,
+		pdf: true,
 	},
 	/** A web page that is not read as prose: a repository, documentation, a reference entry, a product page or a listing. It is shown as its preview image and title, and opens the original. */
-	page: { metadata: z.null(), medium: 'page', titled: true, sitePreview: true },
+	page: { metadata: z.null(), medium: 'page', titled: true, sitePreview: true, pdf: false },
 	/** A PDF that is not a paper: fetched from a URL, or uploaded. */
-	document: { metadata: z.null(), medium: 'text', titled: true, sitePreview: false },
+	document: { metadata: z.null(), medium: 'text', titled: true, sitePreview: false, pdf: true },
 	/** A picture. Its text is what Core read in it: what it shows, then the words written in it. */
 	image: {
 		/** Its size in pixels; null until Core has read it. */
@@ -106,6 +110,7 @@ export const RESOURCE_KINDS = {
 		medium: 'image',
 		titled: false,
 		sitePreview: false,
+		pdf: false,
 	},
 } as const satisfies Record<
 	string,
@@ -114,6 +119,7 @@ export const RESOURCE_KINDS = {
 		medium: ResourceMedium;
 		titled: boolean;
 		sitePreview: boolean;
+		pdf: boolean;
 	}
 >;
 
@@ -123,7 +129,7 @@ export type ResourceKindMetadata = z.infer<(typeof RESOURCE_KINDS)[ResourceKind]
 export const RESOURCE_KIND_NAMES = Object.keys(RESOURCE_KINDS) as ResourceKind[];
 
 /** The kinds whose `rule` is true, for SQL `kind IN (…)` filters. */
-export type ResourceKindRule = 'titled' | 'sitePreview';
+export type ResourceKindRule = 'titled' | 'sitePreview' | 'pdf';
 
 export function resourceKindsWhere(rule: ResourceKindRule, value = true): ResourceKind[] {
 	return RESOURCE_KIND_NAMES.filter((kind) => RESOURCE_KINDS[kind][rule] === value);
@@ -157,3 +163,15 @@ export const ENTITY_IDENTITY_SOURCES = ['lesswrong', 'twitter', 'youtube'] as co
 export type EntityIdentitySource = (typeof ENTITY_IDENTITY_SOURCES)[number];
 /** What an account shows, as its latest Resource had it; its name is its entity's and each byline's. */
 export type EntityIdentityProfile = Readonly<{ handle?: string; avatarUrl?: string; profileUrl?: string; verified?: boolean }>;
+
+/**
+ * Case, width, spacing, dashes and punctuation never tell two entities apart. A parenthetical qualifier,
+ * the maker, does only for a single bare word ("Pi (Inflection AI)"); a longer or versioned name is
+ * already specific, so "GPT-6 Astra (OpenAI)" is "GPT-6 Astra".
+ */
+export function normalizeEntityName(name: string): string {
+	const normalized = name.normalize('NFKC').toLowerCase().trim();
+	const bare = normalized.replace(/\s*\([^)]*\)\s*$/u, '');
+	const specific = bare !== normalized && (/\s/u.test(bare) || /\d/u.test(bare));
+	return (specific ? bare : normalized).replace(/[\s\p{Pd}_.·・'’"]+/gu, '');
+}

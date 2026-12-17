@@ -1,6 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { z } from 'zod';
-import { stagePaperPage } from './acquire/pdf';
+import { hostPaperCover } from './acquire/pdf';
 import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { ResourceImportDispatchSchema } from './contracts/processing-target';
@@ -8,7 +8,7 @@ import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url'
 import { MAX_CLIP_CHARACTERS, SPEECH_LANGUAGE, speechClipName } from './contracts/speech';
 import { matchEntities } from './derive/entities';
 import { speak } from './derive/speech';
-import { importProgress, rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
+import { importProgressBatch, rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
 import { admitRequests, reconcileRequests } from './ingest/requests';
 import { deleteOwnedImages } from './lib/image-rehosting';
@@ -16,7 +16,7 @@ import { runMonitors } from './monitors';
 import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
 import { consumeSearchSyncBatch } from './search/sync-consumer';
 import { withCoreDb } from './store/db';
-import { deleteResource, findResourcesByUrls } from './store/resources';
+import { deleteResource, findResourcesByUrls, loadPaperPdfHash, writePaperPage } from './store/resources';
 
 export { PdfRender } from './acquire/pdf';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
@@ -86,13 +86,8 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 			.array(z.strictObject({ resourceId: z.uuid(), revision: z.number().int().positive() }))
 			.max(50)
 			.parse(input);
-		return withCoreDb(this.env, async (db) =>
-			Object.fromEntries(
-				await Promise.all(
-					items.map(async ({ resourceId, revision }) => [resourceId, await importProgress(db, resourceId, revision)] as const),
-				),
-			),
-		);
+		if (!items.length) return {};
+		return withCoreDb(this.env, (db) => importProgressBatch(db, items));
 	}
 
 	/**
@@ -137,8 +132,13 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	}
 
 	/** Draws the first page of a paper or a document as its image, for those that arrived before it was drawn this way. */
-	renderPaperPage(resourceId: string) {
-		return stagePaperPage(this.env, z.uuid().parse(resourceId));
+	async renderPaperPage(resourceId: string) {
+		const id = z.uuid().parse(resourceId);
+		const pdfHash = await withCoreDb(this.env, (db) => loadPaperPdfHash(db, id));
+		if (!pdfHash) return null;
+		const page = await hostPaperCover(this.env, pdfHash);
+		if (page) await withCoreDb(this.env, (db) => writePaperPage(db, id, page));
+		return page;
 	}
 
 	/**
