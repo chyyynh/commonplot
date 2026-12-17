@@ -267,9 +267,12 @@ async function writeCanonicalResource(
 	const keepsImage = sql`(${resource.kind === 'paper' || resource.kind === 'document'}::boolean AND kind IN ('paper', 'document'))`;
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = JSON.stringify(body.tree);
-	const excerpt = RESOURCE_KINDS[resource.kind].titled
-		? ((resource.kind === 'paper' || resource.kind === 'page') && clipExcerpt(resource.summary)) || excerptOf(body.tree)
-		: null;
+	// A web page's opening words are its menus and buttons, so only its site's own description says what it is.
+	const excerpt = !RESOURCE_KINDS[resource.kind].titled
+		? null
+		: resource.kind === 'page'
+			? clipExcerpt(resource.summary)
+			: (resource.kind === 'paper' && clipExcerpt(resource.summary)) || excerptOf(body.tree);
 	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal }) => ({ role, name: literal }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},

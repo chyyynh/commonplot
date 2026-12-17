@@ -66,7 +66,7 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
 export const RESOURCE_KINDS = {
 	/** An article or a discussion thread on the web. */
 	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true },
-	/** A web page that is not read as prose: a repository, documentation, a reference entry, a product page or a listing. Its card shows its preview image and title; its page previews it and opens the original. */
+	/** A web page that is not read as prose: a repository, documentation, a reference entry, a product page or a listing. It is shown as its preview image and title, and opens the original. */
 	page: { metadata: z.null(), medium: 'page', titled: true, sitePreview: true },
 	post: {
 		metadata: z.strictObject({ attachments: z.array(ResourceMediaAttachmentSchema).max(16) }),
