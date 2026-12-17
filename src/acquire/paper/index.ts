@@ -58,8 +58,6 @@ const OpenAlexLocationSchema = z.object({
 	source: z.object({ display_name: z.string().nullish() }).nullish(),
 });
 
-const OpenAlexAuthorSchema = z.object({ author: z.object({ display_name: z.string().nullish() }) });
-
 const OpenAlexWorkSchema = z.object({
 	id: z.string(),
 	doi: z.string().nullish(),
@@ -68,7 +66,7 @@ const OpenAlexWorkSchema = z.object({
 	publication_year: z.int().nullish(),
 	publication_date: z.string().nullish(),
 	referenced_works: z.array(z.string()).nullish(),
-	authorships: z.array(OpenAlexAuthorSchema).nullish(),
+	authorships: z.array(z.object({ author: z.object({ display_name: z.string().nullish() }) })).nullish(),
 	abstract_inverted_index: z.record(z.string(), z.array(z.int().nonnegative())).nullish(),
 	primary_location: OpenAlexLocationSchema.nullish(),
 	best_oa_location: OpenAlexLocationSchema.nullish(),
@@ -78,6 +76,16 @@ const OpenAlexWorkSchema = z.object({
 });
 const WORK_FIELDS = Object.keys(OpenAlexWorkSchema.shape).join(',');
 const OpenAlexWorksResponseSchema = z.object({ results: z.array(OpenAlexWorkSchema) });
+const OpenAlexReferencedWorkSchema = OpenAlexWorkSchema.pick({
+	doi: true,
+	title: true,
+	publication_year: true,
+	authorships: true,
+	primary_location: true,
+	locations: true,
+});
+const REFERENCED_WORK_FIELDS = Object.keys(OpenAlexReferencedWorkSchema.shape).join(',');
+const OpenAlexReferencedWorksResponseSchema = z.object({ results: z.array(OpenAlexReferencedWorkSchema) });
 
 type OpenAlexWork = z.infer<typeof OpenAlexWorkSchema>;
 type NormalizedOpenAlexWork = ReturnType<typeof normalizeOpenAlexWork>;
@@ -111,19 +119,6 @@ export type WorkCandidate = Readonly<{
 
 const firstString = (value: string | string[] | null | undefined) => (Array.isArray(value) ? value[0] : value)?.trim() || null;
 
-function cslDate(work: z.infer<typeof DoiWorkSchema>) {
-	const parts = (work.published ?? work.issued)?.['date-parts'][0];
-	const year = parts?.[0];
-	if (typeof year !== 'number' || !Number.isInteger(year) || year < 1800 || year > 2199) return { year: null, publicationDate: null };
-	const month = parts?.[1];
-	const day = parts?.[2];
-	const publicationDate =
-		typeof month === 'number' && month >= 1 && month <= 12 && typeof day === 'number' && day >= 1 && day <= 31
-			? `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
-			: null;
-	return { year, publicationDate };
-}
-
 /** Zero-lag, multi-registrar DOI metadata fallback when OpenAlex has not yet indexed a work. */
 async function lookupDoiWork(doi: string): Promise<WorkCandidate | null> {
 	const work = await fetchJson(canonicalPaperUrl({ doi }), DoiWorkSchema, {
@@ -133,23 +128,29 @@ async function lookupDoiWork(doi: string): Promise<WorkCandidate | null> {
 		missing: [404],
 		headers: { Accept: 'application/vnd.citationstyles.csl+json', 'User-Agent': crawlerUserAgent() },
 	});
-	if (!work) return null;
-	const resolvedDoi = normalizeDoi(work.DOI);
-	const title = firstString(work.title);
+	const resolvedDoi = work && normalizeDoi(work.DOI);
+	const title = work && firstString(work.title);
 	if (!resolvedDoi || !title) return null;
+	const [y, m, d] = (work.published ?? work.issued)?.['date-parts'][0] ?? [];
+	const year = typeof y === 'number' && Number.isInteger(y) && y >= 1800 && y <= 2199 ? y : null;
+	const publicationDate =
+		year && typeof m === 'number' && m >= 1 && m <= 12 && typeof d === 'number' && d >= 1 && d <= 31
+			? `${String(year).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+			: null;
 	const authors = (work.author ?? [])
-		.map((author) => (author.literal || author.name || [author.given, author.family].filter(Boolean).join(' ')).trim())
+		.map((a) => (a.literal || a.name || [a.given, a.family].filter(Boolean).join(' ')).trim())
 		.filter(Boolean);
-	return { doi: resolvedDoi, title, authors, ...cslDate(work), venue: firstString(work['container-title']) };
+	return { doi: resolvedDoi, title, authors, year, publicationDate, venue: firstString(work['container-title']) };
 }
 
-function licensedPdfUrl(work: OpenAlexWork): string | null {
-	const locations = [work.best_oa_location, work.primary_location, ...(work.locations ?? [])];
-	for (const location of locations) {
-		const url = location?.is_oa === true && location.license?.trim() ? URL.parse(location.pdf_url ?? '') : null;
-		if (url?.protocol === 'https:' && !url.username && !url.password) return url.toString();
-	}
-	return null;
+function openAlexJson<Schema extends z.ZodType>(apiKey: string, path: string, schema: Schema, label: string) {
+	return fetchJson(`${OPENALEX_BASE}${path}`, schema, {
+		label,
+		timeoutMs: REQUEST_TIMEOUT_MS,
+		permanent: [400, 401, 403, 410, 422],
+		missing: [404],
+		headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
+	});
 }
 
 function extractArxivId(
@@ -157,38 +158,33 @@ function extractArxivId(
 	locations: readonly { landing_page_url?: string | null; pdf_url?: string | null }[] | null | undefined,
 ): string | null {
 	let arxivId = normalizeArxivId(doi);
-	if (!arxivId) {
-		for (const location of locations ?? []) {
-			arxivId = normalizeArxivId(location.landing_page_url) ?? normalizeArxivId(location.pdf_url);
-			if (arxivId) break;
-		}
+	for (const loc of locations ?? []) {
+		if (arxivId) break;
+		arxivId = normalizeArxivId(loc.landing_page_url) ?? normalizeArxivId(loc.pdf_url);
 	}
 	return arxivId;
 }
 
-function resolvedWorkIdentifiers(work: OpenAlexWork, inputIdentifiers: readonly PaperIdentifier[]): PaperIdentifier[] {
-	const identity = paperIdentityFromIdentifiers(inputIdentifiers);
-	const arxivId = identity?.arxivId ?? extractArxivId(work.doi, work.locations);
+function normalizeOpenAlexWork(work: OpenAlexWork, inputIdentifiers: readonly PaperIdentifier[]) {
+	const inputIdentity = paperIdentityFromIdentifiers(inputIdentifiers);
+	const arxivId = inputIdentity?.arxivId ?? extractArxivId(work.doi, work.locations);
 	const providerDoi = normalizeDoi(work.doi);
 	const arxivProxyDoi = arxivId ? arxivDoi(arxivId) : null;
-	const doi = providerDoi === arxivProxyDoi ? identity?.doi : (providerDoi ?? identity?.doi);
-	return mergePaperIdentifiers([
+	const doi = providerDoi === arxivProxyDoi ? inputIdentity?.doi : (providerDoi ?? inputIdentity?.doi);
+	const identifiers = mergePaperIdentifiers([
 		...paperIdentifiersFromIdentity({
 			doi: doi && doi !== arxivProxyDoi ? doi : undefined,
 			arxivId: arxivId ?? undefined,
 			openAlexId: normalizeOpenAlexId(work.id) ?? undefined,
 		}),
-		...inputIdentifiers
-			.filter((identifier) => identifier.scheme !== 'doi' || identifier.value !== arxivProxyDoi)
-			.map((identifier) => ({ ...identifier, preferred: false })),
+		...inputIdentifiers.filter((id) => id.scheme !== 'doi' || id.value !== arxivProxyDoi).map((id) => ({ ...id, preferred: false })),
 	]);
-}
-
-function normalizeOpenAlexWork(work: OpenAlexWork, inputIdentifiers: readonly PaperIdentifier[]) {
-	const pdfUrl = licensedPdfUrl(work);
-	const identifiers = resolvedWorkIdentifiers(work, inputIdentifiers);
-	const identity = paperIdentityFromIdentifiers(identifiers);
-	const openAlexId = identity?.openAlexId;
+	const openAlexId = paperIdentityFromIdentifiers(identifiers)?.openAlexId;
+	const pdfUrl =
+		[work.best_oa_location, work.primary_location, ...(work.locations ?? [])]
+			.map((loc) => (loc?.is_oa === true && loc.license?.trim() ? URL.parse(loc.pdf_url ?? '') : null))
+			.find((url) => url?.protocol === 'https:' && !url.username && !url.password)
+			?.toString() ?? null;
 	const contentUrl = work.has_content?.pdf === true ? URL.parse(work.content_urls?.pdf ?? '') : null;
 	// Only the exact content endpoint may receive our API key.
 	const contentPdfUrl =
@@ -251,32 +247,8 @@ async function resolveOpenAlexPaper(input: { apiKey?: string; identifiers: reado
 	const doi = identity?.doi ?? (identity?.arxivId ? arxivDoi(identity.arxivId) : null);
 	const workId = doi ? `https://doi.org/${encodeURIComponent(doi)}` : identity?.openAlexId ? encodeURIComponent(identity.openAlexId) : null;
 	if (!workId) return null;
-	const work = await fetchJson(`${OPENALEX_BASE}/works/${workId}?select=${WORK_FIELDS}`, OpenAlexWorkSchema, {
-		label: 'OpenAlex request',
-		timeoutMs: REQUEST_TIMEOUT_MS,
-		permanent: [400, 401, 403, 410, 422],
-		missing: [404],
-		headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
-	});
+	const work = await openAlexJson(apiKey, `/works/${workId}?select=${WORK_FIELDS}`, OpenAlexWorkSchema, 'OpenAlex request');
 	return work && normalizeOpenAlexWork(work, input.identifiers);
-}
-
-/** Searches OpenAlex strictly by work title (covering Crossref, DataCite, arXiv, PubMed and institutional repos). */
-async function searchOpenAlexWorks(apiKey: string | undefined, title: string): Promise<WorkCandidate[]> {
-	const key = apiKey?.trim();
-	const query = normalizeBibliographicText(title);
-	if (!key || !query) return [];
-	const response = await fetchJson(
-		`${OPENALEX_BASE}/works?filter=${encodeURIComponent(`title.search:${query}`)}&per_page=${MAX_WORK_CANDIDATES}&select=${WORK_FIELDS}`,
-		OpenAlexWorksResponseSchema,
-		{
-			label: 'OpenAlex title search',
-			timeoutMs: REQUEST_TIMEOUT_MS,
-			permanent: [400, 401, 403, 410, 422],
-			headers: { Accept: 'application/json', Authorization: `Bearer ${key}` },
-		},
-	);
-	return response.results.flatMap((work) => openAlexWorkCandidate(normalizeOpenAlexWork(work, [])) ?? []);
 }
 
 const WORD_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'word' });
@@ -301,8 +273,7 @@ function startsWithTitle(text: string, title: string) {
 	const all = [...titleTokens(title)];
 	const significant = all.filter((token) => CJK.test(token) || token.length >= 4);
 	const tokens = significant.length ? significant : all;
-	if (!tokens.length) return true;
-	return tokens.filter((token) => start.has(token)).length * 2 >= tokens.length;
+	return !tokens.length || tokens.filter((token) => start.has(token)).length * 2 >= tokens.length;
 }
 
 /** Downloads a paper's PDF, checkpoints its bytes in R2, and reads its body; failures mean this source has nothing. */
@@ -341,20 +312,6 @@ async function stageFetchedPaperPdf(
 	}
 }
 
-const OpenAlexReferencedWorksResponseSchema = z.object({
-	results: z.array(
-		z.object({
-			doi: z.string().nullish(),
-			title: z.string().nullish(),
-			publication_year: z.int().nullish(),
-			authorships: z.array(OpenAlexAuthorSchema).nullish(),
-			primary_location: z.object({ source: z.object({ display_name: z.string().nullish() }).nullish() }).nullish(),
-			locations: z.array(z.object({ landing_page_url: z.string().nullish(), pdf_url: z.string().nullish() })).nullish(),
-		}),
-	),
-});
-const REFERENCED_WORK_FIELDS = 'doi,title,publication_year,authorships,primary_location,locations';
-
 type ReferenceCandidate = Readonly<{
 	doi: string | null;
 	arxivId: string | null;
@@ -364,20 +321,6 @@ type ReferenceCandidate = Readonly<{
 	authors: string | null;
 	venue: string | null;
 }>;
-
-function significantTokens(value: string): string[] {
-	return [...new Set(value.split(' ').filter((token) => token.length >= 3))];
-}
-
-function tokenCoverage(tokens: readonly string[], actual: ReadonlySet<string>): number {
-	return tokens.length ? tokens.filter((token) => actual.has(token)).length / tokens.length : 0;
-}
-
-function formatReferenceAuthors(authorships: readonly z.infer<typeof OpenAlexAuthorSchema>[] | null | undefined): string | null {
-	const names = (authorships ?? []).map(({ author }) => author.display_name?.trim()).filter((name): name is string => !!name);
-	if (!names.length) return null;
-	return names.length <= 4 ? names.join(', ') : `${names.slice(0, 3).join(', ')} et al.`;
-}
 
 /** Batch-loads a paper's referenced works from OpenAlex with structured display fields and identifiers. */
 async function fetchOpenAlexReferencedWorks(apiKey: string, openAlexIds: readonly string[]): Promise<ReferenceCandidate[]> {
@@ -390,21 +333,17 @@ async function fetchOpenAlexReferencedWorks(apiKey: string, openAlexIds: readonl
 	const pages = await Promise.all(
 		chunks.map((chunk) =>
 			limit(() =>
-				fetchJson(
-					`${OPENALEX_BASE}/works?filter=${encodeURIComponent(`openalex:${chunk.join('|')}`)}&per_page=${chunk.length}&select=${REFERENCED_WORK_FIELDS}`,
+				openAlexJson(
+					key,
+					`/works?filter=${encodeURIComponent(`openalex:${chunk.join('|')}`)}&per_page=${chunk.length}&select=${REFERENCED_WORK_FIELDS}`,
 					OpenAlexReferencedWorksResponseSchema,
-					{
-						label: 'OpenAlex referenced works',
-						timeoutMs: REQUEST_TIMEOUT_MS,
-						permanent: [400, 401, 403, 410, 422],
-						headers: { Accept: 'application/json', Authorization: `Bearer ${key}` },
-					},
+					'OpenAlex referenced works',
 				),
 			),
 		),
 	);
-	return pages.flatMap(({ results }) =>
-		results.flatMap((work) => {
+	return pages.flatMap((page) =>
+		(page?.results ?? []).flatMap((work) => {
 			const title = work.title?.trim() ?? '';
 			const normalizedTitle = title ? normalizeBibliographicText(title) : '';
 			if (!normalizedTitle) return [];
@@ -412,44 +351,36 @@ async function fetchOpenAlexReferencedWorks(apiKey: string, openAlexIds: readonl
 			const providerDoi = normalizeDoi(work.doi);
 			const doi = providerDoi && providerDoi !== (arxivId ? arxivDoi(arxivId) : null) ? providerDoi : null;
 			if (!doi && !arxivId) return [];
+			const names = (work.authorships ?? []).map(({ author }) => author.display_name?.trim()).filter((n): n is string => !!n);
+			const authors = !names.length ? null : names.length <= 4 ? names.join(', ') : `${names.slice(0, 3).join(', ')} et al.`;
 			const venue = work.primary_location?.source?.display_name?.trim() || (arxivId && !doi ? 'arXiv' : null);
-			return [
-				{
-					doi,
-					arxivId,
-					normalizedTitle,
-					title,
-					year: work.publication_year ?? null,
-					authors: formatReferenceAuthors(work.authorships),
-					venue,
-				},
-			];
+			return [{ doi, arxivId, normalizedTitle, title, year: work.publication_year ?? null, authors, venue }];
 		}),
 	);
 }
 
 /** Pair each printed citation with its OpenAlex referenced work by identifier, exact title, or fuzzy title token coverage. */
-function matchReferenceCandidates<T extends { text: string; doi: string | null; arxivId: string | null; year: number | null }>(
-	printed: readonly T[],
+function matchReferenceCandidates(
+	printed: readonly { index: number; text: string; doi: string | null; arxivId: string | null; year: number | null }[],
 	candidates: readonly ReferenceCandidate[],
 ) {
-	const unused = new Set(candidates.map((candidate) => ({ candidate, tokens: significantTokens(candidate.normalizedTitle) })));
+	const tokensOf = (value: string) => [...new Set(value.split(' ').filter((token) => token.length >= 3))];
+	const unused = new Set(candidates.map((candidate) => ({ candidate, tokens: tokensOf(candidate.normalizedTitle) })));
 	return printed.flatMap((citation) => {
 		const text = normalizeBibliographicText(citation.text);
-		const textTokens = new Set(significantTokens(text));
+		const textTokens = new Set(tokensOf(text));
 		const matches = [...unused].filter(({ candidate, tokens }) => {
 			if ((citation.doi && candidate.doi === citation.doi) || (citation.arxivId && candidate.arxivId === citation.arxivId)) return true;
 			if (candidate.normalizedTitle.length >= 12 && tokens.length >= 3 && text.includes(candidate.normalizedTitle)) return true;
 			if (tokens.length < 4) return false;
-			const coverage = tokenCoverage(tokens, textTokens);
+			const coverage = tokens.filter((t) => textTokens.has(t)).length / tokens.length;
 			if (coverage < 0.8) return false;
-			const yearMatches = candidate.year !== null && (citation.year === candidate.year || text.includes(String(candidate.year)));
-			return yearMatches || coverage >= 0.9;
+			return coverage >= 0.9 || (candidate.year !== null && (citation.year === candidate.year || text.includes(String(candidate.year))));
 		});
 		if (new Set(matches.map(({ candidate }) => candidate.doi ?? `arxiv:${candidate.arxivId}`)).size !== 1) return [];
 		for (const match of matches) unused.delete(match);
 		const { doi, arxivId, title, authors, year, venue } = matches[0]!.candidate;
-		return [{ ...citation, doi, arxivId, title, authors, year, venue }];
+		return [{ index: citation.index, doi, arxivId, title, authors, year, venue }];
 	});
 }
 
@@ -458,16 +389,15 @@ async function stagePaperMetadata(
 	env: CoreEnv,
 	step: WorkflowStep,
 	input: { identifiers: PaperIdentifier[]; allowDoiFallback: boolean; processingId: string },
-) {
+): Promise<{ work: NormalizedOpenAlexWork | null; fallback: WorkCandidate | null }> {
 	const startedAt = Date.now();
+	const empty = { work: null, fallback: null };
 	const resolved = await stepJson(step, 'resolve-paper-metadata-v1', PAPER_METADATA_STEP, async () => {
 		const work = await resolveOpenAlexPaper({ apiKey: env.OPENALEX_API_KEY, identifiers: input.identifiers });
-		if (work) return { work, fallback: null as WorkCandidate | null };
-		if (!input.allowDoiFallback) return { work: null, fallback: null as WorkCandidate | null };
+		if (work || !input.allowDoiFallback) return { work, fallback: null };
 		const identity = paperIdentityFromIdentifiers(input.identifiers);
 		const doi = identity?.doi ?? (identity?.arxivId ? arxivDoi(identity.arxivId) : null);
-		const fallback = doi ? await lookupDoiWork(doi).catch(() => null) : null;
-		return { work: null, fallback };
+		return { work: null, fallback: doi ? await lookupDoiWork(doi).catch(() => null) : null };
 	}).catch((error: unknown) => {
 		console.error({
 			tag: 'PAPER_PROVIDER',
@@ -476,7 +406,7 @@ async function stagePaperMetadata(
 			processing_id: input.processingId,
 			error: errorMessage(error),
 		});
-		return { work: null, fallback: null as WorkCandidate | null };
+		return empty;
 	});
 	console.info({
 		tag: 'PAPER_PROVIDER',
@@ -602,9 +532,8 @@ export async function stagePaper(
 			: null;
 		// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
 		if (arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS) return { text: arxiv, source: 'arxiv_pdf' as const };
-		const { storedPdfHash } = input;
-		const stored = storedPdfHash
-			? await checked(await stageStoredPaperPdf(env, step, { pdfHash: storedPdfHash, processingId }), 'pdf')
+		const stored = input.storedPdfHash
+			? await checked(await stageStoredPaperPdf(env, step, { pdfHash: input.storedPdfHash, processingId }), 'pdf')
 			: null;
 		if (stored) return stored;
 		const contentPdfUrl = work?.contentPdfUrl;
@@ -633,17 +562,7 @@ export async function stagePaper(
 	if (unresolved.length && work?.referencedWorks.length) {
 		const enriched = await stepJson(step, 'enrich-paper-references-v2', PAPER_METADATA_STEP, async () => {
 			const candidates = await fetchOpenAlexReferencedWorks(env.OPENALEX_API_KEY, work.referencedWorks);
-			const matched = candidates.length
-				? matchReferenceCandidates(unresolved, candidates).map(({ index, doi, arxivId, title, authors, year, venue }) => ({
-						index,
-						doi,
-						arxivId,
-						title,
-						authors,
-						year,
-						venue,
-					}))
-				: [];
+			const matched = candidates.length ? matchReferenceCandidates(unresolved, candidates) : [];
 			console.info({
 				tag: 'RESOURCE_REFERENCES',
 				event: 'reference_enrichment_completed',
@@ -753,52 +672,38 @@ export async function stageWorkCandidates(
 	const dois = printedDois(printed);
 	if (!dois.length && !printed.title) return [];
 	return stepJson(step, 'find-work-candidates-v3', PAPER_METADATA_STEP, async () => {
+		const warn = (error: unknown) => {
+			console.warn({ tag: 'PAPER_PROVIDER', event: 'work_candidates_failed', processing_id: processingId, error: errorMessage(error) });
+			return null;
+		};
 		const candidates = new Map<string, WorkCandidate>();
 		if (dois.length) {
-			const lookedUp = await Promise.allSettled(
+			const lookedUp = await Promise.all(
 				dois.map(async (doi) => {
 					const work = await resolveOpenAlexPaper({
 						apiKey: env.OPENALEX_API_KEY,
 						identifiers: paperIdentifiersFromIdentity({ doi }),
-					}).catch((error: unknown) => {
-						console.warn({
-							tag: 'PAPER_PROVIDER',
-							event: 'work_candidates_failed',
-							processing_id: processingId,
-							error: errorMessage(error),
-						});
-						return null;
-					});
-					const hit = work ? openAlexWorkCandidate(work) : null;
-					return hit ?? lookupDoiWork(doi);
+					}).catch(warn);
+					return (work && openAlexWorkCandidate(work)) || lookupDoiWork(doi).catch(warn);
 				}),
 			);
-			for (const result of lookedUp) {
-				if (result.status === 'rejected') {
-					console.warn({
-						tag: 'PAPER_PROVIDER',
-						event: 'work_candidates_failed',
-						processing_id: processingId,
-						error: errorMessage(result.reason),
-					});
-					continue;
-				}
-				if (result.value && !candidates.has(result.value.doi)) candidates.set(result.value.doi, result.value);
-			}
+			for (const candidate of lookedUp) if (candidate && !candidates.has(candidate.doi)) candidates.set(candidate.doi, candidate);
 			const direct = printedWorkMatch(printed, [...candidates.values()]);
 			if (direct) return [direct];
 		}
-		if (printed.title) {
-			const searched = await searchOpenAlexWorks(env.OPENALEX_API_KEY, printed.title).catch((error: unknown) => {
-				console.warn({
-					tag: 'PAPER_PROVIDER',
-					event: 'work_candidates_failed',
-					processing_id: processingId,
-					error: errorMessage(error),
-				});
-				return [];
-			});
-			for (const candidate of searched) if (!candidates.has(candidate.doi)) candidates.set(candidate.doi, candidate);
+		const apiKey = env.OPENALEX_API_KEY?.trim();
+		const query = printed.title ? normalizeBibliographicText(printed.title) : '';
+		if (apiKey && query) {
+			const response = await openAlexJson(
+				apiKey,
+				`/works?filter=${encodeURIComponent(`title.search:${query}`)}&per_page=${MAX_WORK_CANDIDATES}&select=${WORK_FIELDS}`,
+				OpenAlexWorksResponseSchema,
+				'OpenAlex title search',
+			).catch(warn);
+			for (const work of response?.results ?? []) {
+				const candidate = openAlexWorkCandidate(normalizeOpenAlexWork(work, []));
+				if (candidate && !candidates.has(candidate.doi)) candidates.set(candidate.doi, candidate);
+			}
 		}
 		return [...candidates.values()].slice(0, MAX_WORK_CANDIDATES);
 	});
