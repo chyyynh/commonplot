@@ -458,21 +458,6 @@ async function stageFullTextCheck(
 	return passed;
 }
 
-/** The PDF a stored paper keeps, read again when no better source answers; unreadable only means this source has nothing. */
-async function stageStoredPaperPdf(env: CoreEnv, step: WorkflowStep, input: { pdfHash: string; processingId: string }) {
-	try {
-		return await stagePdfDocument(env, step, {
-			url: null,
-			fileName: null,
-			inputContentHash: input.pdfHash,
-			sourceLabel: `Stored PDF ${input.pdfHash}`,
-		});
-	} catch (error) {
-		console.error({ tag: 'PAPER_CONTENT', event: 'stored_pdf_failed', processing_id: input.processingId, error: errorMessage(error) });
-		return null;
-	}
-}
-
 /** Loads OpenAlex referenced works in a checkpointed step (run in parallel with PDF download/OCR/rendering). */
 async function stageReferenceCandidates(
 	env: CoreEnv,
@@ -562,7 +547,18 @@ export async function stagePaper(
 		// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
 		if (arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS) return { text: arxiv, source: 'arxiv_pdf' as const };
 		const stored = input.storedPdfHash
-			? await checked(await stageStoredPaperPdf(env, step, { pdfHash: input.storedPdfHash, processingId }), 'pdf')
+			? await checked(
+					await stagePdfDocument(env, step, {
+						url: null,
+						fileName: null,
+						inputContentHash: input.storedPdfHash,
+						sourceLabel: `Stored PDF ${input.storedPdfHash}`,
+					}).catch((error: unknown) => {
+						console.error({ tag: 'PAPER_CONTENT', event: 'stored_pdf_failed', processing_id: processingId, error: errorMessage(error) });
+						return null;
+					}),
+					'pdf',
+				)
 			: null;
 		if (stored) return stored;
 		const contentPdfUrl = work?.contentPdfUrl;

@@ -486,7 +486,8 @@ export async function persistResolvedResource(
 				)
 			: { deriveEntities: false, pendingTranslations: [] as ContentTranslationLang[] };
 		return {
-			...committed(stored, claim.outcome),
+			...stored,
+			outcome: claim.outcome,
 			...synced,
 			...fulfilled,
 		};
@@ -527,7 +528,8 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 			: { deriveEntities: false, pendingTranslations: [] as ContentTranslationLang[] };
 	console.info({ tag: 'PERSIST', msg: 'Replayed a committed write', resource_id: stored.id, run_id: runId, outcome });
 	return {
-		...committed(stored, outcome),
+		...stored,
+		outcome,
 		...open,
 		carriers: [
 			...settled.rows.flatMap(({ requester, parentResourceId }) => (requester === 'subject' && parentResourceId ? [parentResourceId] : [])),
@@ -644,10 +646,6 @@ async function writeOriginal(
 			await tx.execute(sql`UPDATE resources SET pdf_hash = ${resource.pdfHash} WHERE id = ${resourceId}::uuid AND pdf_hash IS NULL`);
 	}
 	return null;
-}
-
-function committed(stored: StoredResource, outcome: PersistOutcome) {
-	return { ...stored, outcome };
 }
 
 /**

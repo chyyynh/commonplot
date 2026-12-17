@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { errorMessage, fetchJson } from '../lib/response';
-import type { HtmlEnhancer } from './types';
 
 /** Every Discourse site names itself in its pages, whatever its domain. */
 const GENERATOR = /<meta\s+name="generator"\s+content="Discourse\b/i;
@@ -22,7 +21,7 @@ const TopicSchema = z.object({
  * Returns that post's HTML (with formulas as MathML carrying their TeX) and metadata; null for any other page or
  * when the topic JSON cannot be read.
  */
-export const readDiscourseTopic: HtmlEnhancer = async (html, url) => {
+export async function readDiscourseTopic(html: string, url: string) {
 	const { origin, pathname } = new URL(url);
 	const [, folder, id] = TOPIC_PATH.exec(pathname) ?? [];
 	if (!id || !GENERATOR.test(html)) return null;
@@ -41,7 +40,7 @@ export const readDiscourseTopic: HtmlEnhancer = async (html, url) => {
 		return {
 			bodyHtml,
 			read: {
-				creators: [{ role: 'author', literal: post.name?.trim() || post.username }],
+				creators: [{ role: 'author' as const, literal: post.name?.trim() || post.username }],
 				publishedDate: topic.created_at,
 			},
 		};
@@ -49,4 +48,4 @@ export const readDiscourseTopic: HtmlEnhancer = async (html, url) => {
 		console.warn({ tag: 'DISCOURSE', event: 'topic_unread', url, error: errorMessage(error) });
 		return null;
 	}
-};
+}

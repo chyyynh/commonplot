@@ -65,9 +65,6 @@ export type ExtractionResult =
 	| { outcome: 'document'; document: ReadDocument }
 	| { outcome: 'redirect'; url: string; extraKeys?: readonly ExtraResourceKey[] };
 
-/** Post-fetch HTML enhancer for CMS/forum software detected from page HTML (e.g. Discourse) rather than fixed hostnames. */
-export type HtmlEnhancer = (html: string, url: string) => Promise<{ bodyHtml: string; read?: Partial<ReadDocument> } | null>;
-
 /** Hints a source monitor or a subject carrier already resolved for a draft. */
 export type SourceHints = Readonly<{ summary?: string; publishedDate?: string }>;
 

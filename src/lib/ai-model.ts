@@ -69,8 +69,14 @@ export class AiOutputError extends Error {
 	}
 }
 
-/** One chat completion on OpenRouter, only from providers that honour the requested JSON schema. */
-async function chatCompletion(env: AiEnv, model: string, metadata: GatewayMetadata, request: ChatRequest, responseFormat: object) {
+/** A zod-validated object from `model` on OpenRouter; a capped or malformed reply throws `AiOutputError`. */
+export async function generateObject<Schema extends z.ZodType>(
+	env: AiEnv,
+	model: string,
+	metadata: GatewayMetadata,
+	{ output, ...request }: ChatRequest & { output: { name: string; description?: string; schema: Schema } },
+) {
+	const { $schema: _, ...schema } = z.toJSONSchema(output.schema, { target: 'draft-07' });
 	const response = await env.AI.gateway(TEXT_GATEWAY).run(
 		{
 			provider: 'openrouter',
@@ -93,7 +99,10 @@ async function chatCompletion(env: AiEnv, model: string, metadata: GatewayMetada
 				temperature: request.temperature,
 				...(request.maxTokens ? { max_tokens: request.maxTokens } : {}),
 				...(request.reasoning === 'none' ? { reasoning: { enabled: false } } : {}),
-				response_format: responseFormat,
+				response_format: {
+					type: 'json_schema',
+					json_schema: { name: output.name, description: output.description, schema, strict: true },
+				},
 				// The provider that writes fastest rather than the cheapest: a run waits on its slowest call.
 				provider: { require_parameters: true, sort: 'throughput' },
 			},
@@ -103,34 +112,21 @@ async function chatCompletion(env: AiEnv, model: string, metadata: GatewayMetada
 	if (!response.ok) throw new Error(`OpenRouter ${model} failed with ${response.status}: ${(await response.text()).slice(0, 300)}`);
 	const { choices, usage } = ChatCompletionSchema.parse(await response.json());
 	const [{ message, finish_reason }] = choices as [(typeof choices)[number]];
-	return { text: message.content ?? '', finishReason: finish_reason ?? 'stop', outputTokens: usage?.completion_tokens };
-}
-
-/** A zod-validated object from `model`; a capped or malformed reply throws `AiOutputError`. */
-export async function generateObject<Schema extends z.ZodType>(
-	env: AiEnv,
-	model: string,
-	metadata: GatewayMetadata,
-	{ output, ...request }: ChatRequest & { output: { name: string; description?: string; schema: Schema } },
-) {
-	const { $schema: _, ...schema } = z.toJSONSchema(output.schema, { target: 'draft-07' });
-	const result = await chatCompletion(env, model, metadata, request, {
-		type: 'json_schema',
-		json_schema: { name: output.name, description: output.description, schema, strict: true },
-	});
-	if (result.finishReason === 'length')
-		throw new AiOutputError(`${output.name} hit its output token cap`, result.finishReason, result.text);
+	const text = message.content ?? '';
+	const finishReason = finish_reason ?? 'stop';
+	const outputTokens = usage?.completion_tokens;
+	if (finishReason === 'length') throw new AiOutputError(`${output.name} hit its output token cap`, finishReason, text);
 	let value: unknown;
 	try {
-		value = JSON.parse(result.text);
+		value = JSON.parse(text);
 	} catch (error) {
-		throw new AiOutputError(`${output.name} is not JSON`, result.finishReason, result.text, { cause: error });
+		throw new AiOutputError(`${output.name} is not JSON`, finishReason, text, { cause: error });
 	}
 	const parsed = output.schema.safeParse(value);
 	if (!parsed.success) {
-		throw new AiOutputError(`${output.name} does not match its schema`, result.finishReason, result.text, { cause: parsed.error });
+		throw new AiOutputError(`${output.name} does not match its schema`, finishReason, text, { cause: parsed.error });
 	}
-	return { ...result, output: parsed.data as z.output<Schema> };
+	return { text, finishReason, outputTokens, output: parsed.data as z.output<Schema> };
 }
 
 export function aiRetryDelay({ ctx }: WorkflowDynamicDelayContext): number {
@@ -139,5 +135,4 @@ export function aiRetryDelay({ ctx }: WorkflowDynamicDelayContext): number {
 }
 
 /** Step retries for model calls. */
-const AI_STEP_RETRIES = { limit: 5, delay: aiRetryDelay, backoff: 'constant' } as const;
-export const AI_STEP = { retries: AI_STEP_RETRIES, timeout: '600 seconds' } as const;
+export const AI_STEP = { retries: { limit: 5, delay: aiRetryDelay, backoff: 'constant' }, timeout: '600 seconds' } as const;

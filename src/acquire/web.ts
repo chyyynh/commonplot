@@ -18,7 +18,7 @@ import { readDiscourseTopic } from './discourse';
 import { embedOf } from './links';
 import { withoutPageHeading } from './normalize';
 import { stagePdfDocument, storePublicPdfResponse } from './pdf';
-import type { ExtractionResult, HtmlEnhancer, ReadDocument } from './types';
+import type { ExtractionResult, ReadDocument } from './types';
 
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
@@ -282,17 +282,6 @@ function decodeHtml(bytes: Uint8Array, contentType: string): string {
 	}
 }
 
-/** Post-fetch HTML enhancers for self-hosted CMS/forum engines detected from page markup rather than fixed hostnames. */
-const HTML_ENHANCERS: readonly HtmlEnhancer[] = [readDiscourseTopic];
-
-async function enhanceHtml(html: string, url: string) {
-	for (const enhance of HTML_ENHANCERS) {
-		const match = await enhance(html, url);
-		if (match) return match;
-	}
-	return null;
-}
-
 type WebAcquisition = Redirect | ReadDocument | Awaited<ReturnType<typeof storePublicPdfResponse>>;
 
 /**
@@ -330,8 +319,8 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 	const bytes = await readBoundedBytes(response, GENERIC_HTML_MAX_BYTES, 'HTML response', true);
 	if (!bytes.byteLength) throw new NonRetryableError('Fetched page has no body');
 	const html = decodeHtml(new Uint8Array(bytes), contentType);
-	const enhanced = await enhanceHtml(html, resolved.url);
-	return { ...(await acquireHtmlArticle(html, resolved.url, enhanced?.bodyHtml)), ...enhanced?.read };
+	const discourse = await readDiscourseTopic(html, resolved.url);
+	return { ...(await acquireHtmlArticle(html, resolved.url, discourse?.bodyHtml)), ...discourse?.read };
 }
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own extractor. */

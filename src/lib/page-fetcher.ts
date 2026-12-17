@@ -9,7 +9,7 @@ import { coreExports } from '../exports.ts';
 const FETCHER_HINTS: readonly DurableObjectLocationHint[] = ['wnam', 'enam', 'weur', 'apac'];
 
 export type PageRequest = { method?: string; headers: Record<string, string>; body?: string; timeoutMs: number };
-export type FetchedPage = { status: number; url: string; headers: Record<string, string>; body: ReadableStream<Uint8Array> | null };
+type FetchedPage = { status: number; url: string; headers: Record<string, string>; body: ReadableStream<Uint8Array> | null };
 
 async function fetchPageHere(url: string, { method, headers, body, timeoutMs }: PageRequest): Promise<FetchedPage> {
 	const response = await fetch(url, {

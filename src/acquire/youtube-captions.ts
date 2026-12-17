@@ -46,9 +46,10 @@ const PlayerResponseSchema = z.object({
 });
 type PlayerResponse = z.infer<typeof PlayerResponseSchema>;
 
-type EgressFetch = (url: string, request: PageRequest, label: string) => Promise<Response>;
+const MAX_CAPTION_RESPONSE_BYTES = 8 * 1024 * 1024;
+type EgressText = (url: string, request: PageRequest, label: string) => Promise<string>;
 
-function createEgressFetch(hint?: DurableObjectLocationHint): EgressFetch {
+function createEgressText(hint?: DurableObjectLocationHint): EgressText {
 	const stub = hint ? coreExports.PageFetcher.get(coreExports.PageFetcher.newUniqueId(), { locationHint: hint }) : null;
 	return async (url, request, label) => {
 		const response = stub
@@ -59,14 +60,16 @@ function createEgressFetch(hint?: DurableObjectLocationHint): EgressFetch {
 					...(request.body !== undefined ? { body: request.body } : {}),
 					signal: AbortSignal.timeout(request.timeoutMs),
 				});
-		if (response.ok) return response;
-		await response.body?.cancel();
-		throw statusError(response.status, [], `${label} failed with HTTP ${response.status}`);
+		if (!response.ok) {
+			await response.body?.cancel();
+			throw statusError(response.status, [], `${label} failed with HTTP ${response.status}`);
+		}
+		return readBoundedResponseText(response, MAX_CAPTION_RESPONSE_BYTES, label);
 	};
 }
 
-async function innerTubePlayer(egress: EgressFetch, videoId: string): Promise<PlayerResponse> {
-	const response = await egress(
+async function innerTubePlayer(egress: EgressText, videoId: string): Promise<PlayerResponse> {
+	const text = await egress(
 		INNERTUBE_PLAYER_URL,
 		{
 			method: 'POST',
@@ -76,17 +79,16 @@ async function innerTubePlayer(egress: EgressFetch, videoId: string): Promise<Pl
 		},
 		'InnerTube',
 	);
-	return PlayerResponseSchema.parse(JSON.parse(await readBoundedResponseText(response, 8 * 1024 * 1024, 'InnerTube')));
+	return PlayerResponseSchema.parse(JSON.parse(text));
 }
 
 /** The watch page inlines the same player response as `var ytInitialPlayerResponse = {...};</script>`. */
-async function watchPagePlayer(egress: EgressFetch, videoId: string): Promise<PlayerResponse | string> {
-	const response = await egress(
+async function watchPagePlayer(egress: EgressText, videoId: string): Promise<PlayerResponse | string> {
+	const html = await egress(
 		`https://www.youtube.com/watch?v=${videoId}`,
 		{ headers: { 'User-Agent': WEB_USER_AGENT }, timeoutMs: CAPTION_FETCH_TIMEOUT_MS },
-		'watch page',
+		'YouTube watch page',
 	);
-	const html = await readBoundedResponseText(response, 8 * 1024 * 1024, 'YouTube watch page');
 	if (html.includes('class="g-recaptcha"')) return 'watch page recaptcha';
 	const json = /var ytInitialPlayerResponse = (\{.*?\});(?:var |<\/script>)/s.exec(html)?.[1];
 	if (!json) return 'watch page without player response';
@@ -132,13 +134,16 @@ const TimedTextSchema = z.object({
 });
 
 /** Timedtext JSON (`fmt=json3`): millisecond events whose segments hold plain text. */
-async function fetchCaptionCues(egress: EgressFetch, videoId: string, track: CaptionTrack): Promise<YouTubeCaptionCue[]> {
+async function fetchCaptionCues(egress: EgressText, videoId: string, track: CaptionTrack): Promise<YouTubeCaptionCue[]> {
 	const url = new URL(track.baseUrl);
 	if (!url.hostname.endsWith('.youtube.com')) throw new Error(`YouTube caption track ${videoId} points outside youtube.com`);
 	url.searchParams.set('fmt', 'json3');
-	const label = `YouTube timedtext ${videoId}`;
-	const response = await egress(url.toString(), { headers: { 'User-Agent': WEB_USER_AGENT }, timeoutMs: CAPTION_FETCH_TIMEOUT_MS }, label);
-	const timedText = TimedTextSchema.parse(JSON.parse(await readBoundedResponseText(response, 8 * 1024 * 1024, label)));
+	const text = await egress(
+		url.toString(),
+		{ headers: { 'User-Agent': WEB_USER_AGENT }, timeoutMs: CAPTION_FETCH_TIMEOUT_MS },
+		`YouTube timedtext ${videoId}`,
+	);
+	const timedText = TimedTextSchema.parse(JSON.parse(text));
 	return timedText.events.flatMap(({ tStartMs, dDurationMs, segs }) => {
 		const text = segs
 			?.map((segment) => segment.utf8)
@@ -160,7 +165,7 @@ function unplayable(status: PlayerResponse['playabilityStatus']) {
 }
 
 /** One attempt pinned to a single egress machine; a withheld or unplayable player is a result, not an error. */
-async function attemptCaptions(egress: EgressFetch, videoId: string, audioLanguage: string | null): Promise<CaptionAttempt> {
+async function attemptCaptions(egress: EgressText, videoId: string, audioLanguage: string | null): Promise<CaptionAttempt> {
 	const withheld: string[] = [];
 	for (const load of [innerTubePlayer, watchPagePlayer]) {
 		const player = await load(egress, videoId).catch((error: unknown) => errorMessage(error));
@@ -192,7 +197,7 @@ export async function fetchYouTubeCaptions(videoId: string, audioLanguage: strin
 	const run = (attempt: number) => {
 		const hint = CAPTION_FETCHER_HINTS[(attempt - 1) % CAPTION_FETCHER_HINTS.length];
 		// A failed timedtext fetch or instance is just another lost draw.
-		return attemptCaptions(createEgressFetch(hint), videoId, audioLanguage)
+		return attemptCaptions(createEgressText(hint), videoId, audioLanguage)
 			.catch((error: unknown): CaptionAttempt => ({ status: 'withheld', reason: errorMessage(error) }))
 			.then((result) => ({ attempt, where: hint ?? 'workflow', result }));
 	};

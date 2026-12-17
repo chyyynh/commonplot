@@ -6,7 +6,7 @@ import { z } from 'zod';
  */
 
 export const RESOURCE_CREATOR_ROLES = ['author', 'submitter', 'channel'] as const;
-export type ResourceCreatorRole = (typeof RESOURCE_CREATOR_ROLES)[number];
+type ResourceCreatorRole = (typeof RESOURCE_CREATOR_ROLES)[number];
 /** A stored display entry in `resources.byline`; canonical account links live in `resource_entities`. */
 export type ResourceBylineEntry = Readonly<{ role: ResourceCreatorRole; name: string }>;
 export const RESOURCE_LINK_KINDS = ['links_to', 'cites'] as const;

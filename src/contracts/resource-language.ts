@@ -17,7 +17,7 @@ export const DETECTED_LANGUAGES = {
  * Whether an original is already written in `lang`, a region (`en-US`) included: its title and text are then that
  * language's, and nothing is translated into it.
  */
-export function isWrittenInOriginal(originalLang: string, lang: ContentTranslationLang): boolean {
+function isWrittenInOriginal(originalLang: string, lang: ContentTranslationLang): boolean {
 	return originalLang === lang || originalLang.startsWith(`${lang}-`);
 }
 
