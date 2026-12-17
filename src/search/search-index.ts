@@ -251,6 +251,23 @@ function dot(a: readonly number[], b: readonly number[]): number {
 }
 
 /**
+ * The time since `from` in slices holding at most `room` of `owned`, the times of what the reader already has,
+ * with how many each holds. What they have sits nearest its own interest, and one query answers with no more than
+ * `VECTORIZE_MAX_TOP_K`: past that they would be all it finds, so each slice is asked for by itself.
+ */
+function publishedSlices(from: number, owned: readonly number[], room: number) {
+	const times = owned.filter((time) => time >= from).sort((a, b) => a - b);
+	const starts = [...new Set([from, ...times.filter((_, index) => index > 0 && index % room === 0)])];
+	return starts.map((start, index) => {
+		const end = starts[index + 1];
+		return {
+			published_at: end === undefined ? { $gte: start } : { $gte: start, $lt: end },
+			owned: times.filter((time) => time >= start && (end === undefined || time < end)).length,
+		};
+	});
+}
+
+/**
  * Publications since `publishedAfter` nearest the reader's interest clusters, nearest first with
  * their best cosine similarity; the items themselves are not listed.
  */
@@ -261,11 +278,12 @@ export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestI
 		items.map((item) => item.resourceId),
 	);
 	// Items arrive heaviest-first, so greedy cosine clustering separates distinct interests without averaging them out.
-	const clusters: Array<{ sum: number[]; centroid: number[]; size: number }> = [];
+	const clusters: Array<{ sum: number[]; centroid: number[]; publishedAt: number[] }> = [];
 	for (const { resourceId, weight } of items) {
-		const raw = vectors.get(resourceId);
-		const unit = raw && normalize(raw);
+		const vector = vectors.get(resourceId);
+		const unit = vector && normalize(vector.values);
 		if (!unit) continue;
+		const publishedAt = vector.publishedAt === null ? [] : [vector.publishedAt];
 		let best: { cluster: (typeof clusters)[number]; similarity: number } | null = null;
 		for (const cluster of clusters) {
 			const similarity = dot(unit, cluster.centroid);
@@ -276,19 +294,24 @@ export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestI
 				best.cluster.sum[index] = (best.cluster.sum[index] ?? 0) + weight * unit[index]!;
 			}
 			best.cluster.centroid = normalize(best.cluster.sum) ?? best.cluster.centroid;
-			best.cluster.size += 1;
+			best.cluster.publishedAt.push(...publishedAt);
 		} else {
-			clusters.push({ sum: unit.map((value) => weight * value), centroid: unit, size: 1 });
+			clusters.push({ sum: unit.map((value) => weight * value), centroid: unit, publishedAt });
 		}
 	}
 	if (!clusters.length) return [];
-	const filter = { role: 'doc', published_at: { $gte: Math.floor(publishedAfter.getTime() / 1000) } };
+	const from = Math.floor(publishedAfter.getTime() / 1000);
 	const wanted = Math.max(INTEREST_CLUSTER_MIN_TOP_K, Math.ceil(INTEREST_TOP_K / clusters.length));
 	// Scored as raw queries, each match's score is its cosine similarity; document vectors only.
-	// What the reader already has sits nearest its own interest and is dropped after, so it is asked for on top.
+	// What the reader already has is dropped after, so it is asked for on top.
 	const pages = await Promise.all(
-		clusters.map(({ centroid, size }) =>
-			env.CORPUS_VECTORS.query(centroid, { topK: Math.min(wanted + size, VECTORIZE_MAX_TOP_K), filter }),
+		clusters.flatMap(({ centroid, publishedAt }) =>
+			publishedSlices(from, publishedAt, VECTORIZE_MAX_TOP_K - wanted).map(({ published_at, owned }) =>
+				env.CORPUS_VECTORS.query(centroid, {
+					topK: Math.min(wanted + owned, VECTORIZE_MAX_TOP_K),
+					filter: { role: 'doc', published_at },
+				}),
+			),
 		),
 	);
 	const bestByVector = new Map<string, number>();
@@ -299,9 +322,10 @@ export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestI
 		}
 	}
 	const merged = [...bestByVector].map(([id, similarity]) => ({ id, similarity })).sort((a, b) => b.similarity - a.similarity);
-	return nearestSubjects(
+	const near = await nearestSubjects(
 		env,
 		merged,
 		items.map((item) => item.resourceId),
 	);
+	return near.slice(0, wanted * clusters.length);
 }
