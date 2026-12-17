@@ -8,7 +8,7 @@ import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url'
 import { MAX_CLIP_CHARACTERS, SPEECH_LANGUAGE, speechClipName } from './contracts/speech';
 import { matchEntities } from './derive/entities';
 import { speak } from './derive/speech';
-import { importProgressBatch, rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
+import { rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
 import { admitRequests, reconcileRequests } from './ingest/requests';
 import { deleteOwnedImages } from './lib/image-rehosting';
@@ -78,16 +78,6 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	async dispatchResourceImport(input: z.input<typeof ResourceImportDispatchSchema>): Promise<void> {
 		const { requestId, userId, payload } = ResourceImportDispatchSchema.parse(input);
 		await withCoreDb(this.env, (db) => admitRequests(db, [{ requester: 'user', id: requestId, userId, target: payload }]));
-	}
-
-	/** What Web's ready imports show for their cards and content translations, by Resource. */
-	async importTranslations(input: { resourceId: string; revision: number }[]) {
-		const items = z
-			.array(z.strictObject({ resourceId: z.uuid(), revision: z.number().int().positive() }))
-			.max(50)
-			.parse(input);
-		if (!items.length) return {};
-		return withCoreDb(this.env, (db) => importProgressBatch(db, items));
 	}
 
 	/**
