@@ -62,12 +62,12 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
  * - `medium`: what its content is, which picks how it is read.
  * - `titled`: the original has its own title; a post is only its text, and an image only what it shows.
  * - `sitePreview`: may borrow its site's preview image. A paper's and a document's image is its first page instead.
+ *
+ * Filters list the kinds in this order.
  */
 export const RESOURCE_KINDS = {
 	/** An article or a discussion thread on the web. */
 	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true },
-	/** A web page that is not read as prose: a repository, documentation, a reference entry, a product page or a listing. It is shown as its preview image and title, and opens the original. */
-	page: { metadata: z.null(), medium: 'page', titled: true, sitePreview: true },
 	post: {
 		metadata: z.strictObject({ attachments: z.array(ResourceMediaAttachmentSchema).max(16) }),
 		medium: 'text',
@@ -95,6 +95,8 @@ export const RESOURCE_KINDS = {
 		titled: true,
 		sitePreview: false,
 	},
+	/** A web page that is not read as prose: a repository, documentation, a reference entry, a product page or a listing. It is shown as its preview image and title, and opens the original. */
+	page: { metadata: z.null(), medium: 'page', titled: true, sitePreview: true },
 	/** A PDF that is not a paper: fetched from a URL, or uploaded. */
 	document: { metadata: z.null(), medium: 'text', titled: true, sitePreview: false },
 	/** A picture. Its text is what Core read in it: what it shows, then the words written in it. */
