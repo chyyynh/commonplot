@@ -361,7 +361,7 @@ async function fetchOpenAlexReferencedWorks(apiKey: string, openAlexIds: readonl
 
 /** Pair each printed citation with its OpenAlex referenced work by identifier, exact title, or fuzzy title token coverage. */
 function matchReferenceCandidates(
-	printed: readonly { index: number; text: string; doi: string | null; arxivId: string | null; year: number | null }[],
+	printed: readonly { index: number; text: string; doi: string | null; arxivId: string | null }[],
 	candidates: readonly ReferenceCandidate[],
 ) {
 	const tokensOf = (value: string) => [...new Set(value.split(' ').filter((token) => token.length >= 3))];
@@ -375,7 +375,7 @@ function matchReferenceCandidates(
 			if (tokens.length < 4) return false;
 			const coverage = tokens.filter((t) => textTokens.has(t)).length / tokens.length;
 			if (coverage < 0.8) return false;
-			return coverage >= 0.9 || (candidate.year !== null && (citation.year === candidate.year || text.includes(String(candidate.year))));
+			return coverage >= 0.9 || (candidate.year !== null && text.includes(String(candidate.year)));
 		});
 		if (new Set(matches.map(({ candidate }) => candidate.doi ?? `arxiv:${candidate.arxivId}`)).size !== 1) return [];
 		for (const match of matches) unused.delete(match);
@@ -554,11 +554,7 @@ export async function stagePaper(
 	if (!fullText) return null;
 	const { text, source: contentSource } = fullText;
 	let references = text.references ?? [];
-	const unresolved = references.flatMap((entry, index) =>
-		(!entry.doi && !entry.arxivId) || !entry.title
-			? [{ index, text: entry.text, doi: entry.doi, arxivId: entry.arxivId, year: entry.year }]
-			: [],
-	);
+	const unresolved = references.map((entry, index) => ({ index, text: entry.text, doi: entry.doi, arxivId: entry.arxivId }));
 	if (unresolved.length && work?.referencedWorks.length) {
 		const enriched = await stepJson(step, 'enrich-paper-references-v2', PAPER_METADATA_STEP, async () => {
 			const candidates = await fetchOpenAlexReferencedWorks(env.OPENALEX_API_KEY, work.referencedWorks);

@@ -9,7 +9,6 @@ import { citeOf, cleanText, parseMarkdown } from '../../contracts/markdown';
 import { paperIdentityFromText } from '../../contracts/paper-identity';
 import { fetchJson } from '../../lib/response';
 import type { AcquiredResource } from '../types';
-import { parseReferenceCitation } from './citations';
 
 /** A named version, so a PDF reads the same until this changes; `mistral-ocr-latest` moves without notice. */
 const OCR_MODEL = 'mistral-ocr-4-1';
@@ -303,7 +302,7 @@ function bibliography(markdown: string): { references: Reference[]; body: string
 		// A panel letter or a stray line is not an entry: one names its year, or at least its label and a title.
 		if (text.length < MIN_REFERENCE_CHARS || (!label && !YEAR.test(text))) continue;
 		const { doi = null, arxivId = null } = paperIdentityFromText(text) ?? {};
-		references.push({ label, text, doi, arxivId, ...parseReferenceCitation(text) });
+		references.push({ label, text, doi, arxivId, title: null, year: null, authors: null, venue: null });
 		for (const line of entry.lines) taken.add(line);
 	}
 	return { references, body: lines.filter((_, index) => !taken.has(index)).join('\n') };

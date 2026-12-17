@@ -1,8 +1,13 @@
 import type { Root } from 'mdast';
 import type { PaperIdentity } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
-import type { ResourceCreator, ResourceKind, ResourceKindMetadata, ResourcePlatform } from '../contracts/resource-kinds';
-import type { ReferenceCitation } from './pdf/citations';
+import type {
+	ResourceCreator,
+	ResourceKind,
+	ResourceKindMetadata,
+	ResourcePlatform,
+	StoredReferenceEntry,
+} from '../contracts/resource-kinds';
 
 /** One reader line: whole sentences from one speaker, timed from its first cue. */
 export type YouTubeTranscriptLine = Readonly<{ speakerTurn: boolean; startTime: number; text: string }>;
@@ -15,12 +20,7 @@ export type PaperContentSource = 'pdf' | 'arxiv_pdf' | 'openalex_pdf' | 'page';
 // Adapters share an output contract; each adapter owns its mapping and identity.
 export type AcquiredResource = {
 	/** The bibliography in order: a `cite` names an entry by its 1-based position. */
-	references?: readonly ({
-		label: string | null;
-		text: string;
-		doi: string | null;
-		arxivId: string | null;
-	} & ReferenceCitation)[];
+	references?: readonly Omit<StoredReferenceEntry, 'ordinal'>[];
 	kind: ResourceKind;
 	resourcePlatform?: ResourcePlatform | null;
 	resourceIdentifiers?: ResourceIdentifier[];
