@@ -5,7 +5,7 @@ import type { ResourceIdentifier } from '../contracts/resource';
 import type { ResourcePlatform } from '../contracts/resource-kinds';
 import { RESOURCE_PLATFORMS, type ResolvedResourceUrl, resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
-import { stageIdentify } from '../judge/identify';
+import { isPageSite, stageIdentify } from '../judge/identify';
 import { errorMessage } from '../lib/response';
 import { stageHackerNewsAcquisition } from './hackernews';
 import { stageStoredImage } from './image';
@@ -155,7 +155,7 @@ async function stageUrlAcquisition(
 			// A plain HTML page without printed paper metadata can only resolve to `blog` or `page`, so let the
 			// workflow's unified Jev pass judge its kind alongside language, boilerplate and quality in one call.
 			if (!printed && read.fileType !== PDF_MIME) {
-				resource = { ...read, kind: 'blog' };
+				resource = { ...read, kind: isPageSite(read.url) ? 'page' : 'blog' };
 				unidentified = true;
 			} else {
 				resource = await stageDocument(env, step, result.document, input.processingId);

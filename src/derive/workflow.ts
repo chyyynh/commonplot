@@ -7,8 +7,13 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
 import type { ContentTranslationLang } from '../contracts/languages';
 import { excerptOf, stringifyMarkdown } from '../contracts/markdown';
-import { RESOURCE_KIND_NAMES, RESOURCE_KINDS, type ResourceKind } from '../contracts/resource-kinds';
-import { contentTranslationState, isTranslatable, MAX_AUTOMATIC_CONTENT_CHARACTERS } from '../contracts/resource-language';
+import { RESOURCE_KIND_NAMES, type ResourceKind } from '../contracts/resource-kinds';
+import {
+	contentTranslationState,
+	isTranslatable,
+	isTranslatableKind,
+	MAX_AUTOMATIC_CONTENT_CHARACTERS,
+} from '../contracts/resource-language';
 import { coreExports, createInstances } from '../exports.ts';
 import { AI_STEP } from '../lib/ai-model';
 import { errorMessage, namedErrorMessage } from '../lib/response';
@@ -56,8 +61,8 @@ const TRANSLATION_LEASE = sql`interval '20 minutes'`;
 const MAX_DERIVATION_ATTEMPTS = 5;
 /** A translation makes many model calls at once, so at most this many automatic ones run together. */
 const MAX_RUNNING_TRANSLATIONS = 200;
-/** Kinds whose content can be translated (every non-image kind). */
-const TRANSLATABLE_KINDS = RESOURCE_KIND_NAMES.filter((kind) => RESOURCE_KINDS[kind].medium !== 'image');
+/** Kinds whose content can be translated (prose kinds and video transcripts). */
+const TRANSLATABLE_KINDS = RESOURCE_KIND_NAMES.filter(isTranslatableKind);
 
 const RUN_COLUMNS = sql`derivation.resource_id::text AS "resourceId", derivation.kind, derivation.lang,
 	derivation.revision, derivation.attempts`;
