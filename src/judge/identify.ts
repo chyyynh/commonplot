@@ -10,8 +10,6 @@ import { stepJson } from '../lib/workflow-step';
 
 /** An error or bot-check page fails its acquisition only when Jev is this sure; a wrong guess would fail a real page. */
 const ERROR_PAGE_CONFIDENCE = 0.8;
-/** Below this no answer stands out, and the document is a `page`: a wrong guess would put a site's menus up as an article. */
-const ARTICLE_CONFIDENCE = 0.5;
 /** Jev picks a candidate work from this probability; on 41 PDFs every pick it made was right. */
 const WORK_CONFIDENCE = 0.8;
 
@@ -31,6 +29,12 @@ const DOCUMENT_KINDS = {
 	blocked: 'A blocked page: a login wall, paywall, captcha or bot check instead of the content',
 } as const;
 
+/** The answers that are there to be read. Jev splits a long post between them, so it is their sum that is held against `page`. */
+const READ_THROUGH = ['article', 'thread', 'paper', 'book'] as const satisfies readonly (keyof typeof DOCUMENT_KINDS)[];
+
+/** Whether the address alone says this is a `page`: GitHub is a repository and what surrounds it, however long its README. */
+export const isPageSite = (url: string | null | undefined) => /^(?:www\.)?github\.com$/.test((url && URL.parse(url)?.hostname) || '');
+
 export const KIND_QUESTION = {
 	type: 'choice',
 	instructions: 'What kind of document is this?',
@@ -45,14 +49,16 @@ export function parseKindAnswer(
 	url: string | null | undefined,
 	fileType?: string | null,
 ): Identification['kind'] {
-	const [answer, confidence] = mostLikely(probabilities) ?? ['article', 1];
+	const [answer, confidence = 0] = mostLikely(probabilities) ?? [];
 	// An upload is its owner's file whatever it reads as.
 	if ((answer === 'error' || answer === 'blocked') && confidence >= ERROR_PAGE_CONFIDENCE && url) {
 		throw new NonRetryableError(
 			`${answer === 'error' ? 'gone' : 'blocked'}: the page reads as ${answer === 'error' ? 'an error' : 'a blocked'} page (${confidence.toFixed(2)})`,
 		);
 	}
-	return fileType === PDF_MIME ? 'document' : answer === 'page' || confidence < ARTICLE_CONFIDENCE ? 'page' : 'blog';
+	if (fileType === PDF_MIME) return 'document';
+	const readThrough = READ_THROUGH.reduce((sum, kind) => sum + (probabilities[kind] ?? 0), 0);
+	return isPageSite(url) || (probabilities.page ?? 0) > readThrough ? 'page' : 'blog';
 }
 
 /**
