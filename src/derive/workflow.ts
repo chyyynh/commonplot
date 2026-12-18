@@ -137,16 +137,6 @@ export async function pendingDerivations(tx: NodePgDatabase, resourceId: string,
 	};
 }
 
-/** What an import shows for the content translations of `revision`: running while one is open, failed once one failed. */
-export async function importProgress(db: NodePgDatabase, resourceId: string, revision: number): Promise<'running' | 'failed' | null> {
-	const { rows } = await db.execute<{ status: 'pending' | 'done' | 'failed' }>(sql`
-		SELECT status FROM resource_derivations
-		WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND revision = ${revision}
-	`);
-	const states = rows.map(({ status }) => status);
-	return states.includes('pending') ? 'running' : states.includes('failed') ? 'failed' : null;
-}
-
 /** Settles a content translation as done for `revision`; null keeps whatever text it has (skipped/empty). */
 async function completeTranslation(
 	db: NodePgDatabase,

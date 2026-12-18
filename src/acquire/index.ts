@@ -12,7 +12,7 @@ import { stageStoredImage } from './image';
 import { stageLessWrongAcquisition } from './lesswrong';
 import { normalizeAcquiredResource } from './normalize';
 import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
-import { stagePdfDocument } from './paper/pdf.ts';
+import { stagePdfDocument } from './pdf';
 import { stageTwitterAcquisition } from './twitter';
 import type { AcquiredResource, AcquisitionInput, ExtraResourceKey, ExtractionResult, PlatformResource, ReadDocument } from './types';
 import { stageWebAcquisition } from './web';
@@ -87,11 +87,11 @@ const URL_EXTRACTORS: readonly UrlExtractor[] = [
  */
 async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDocument, processingId: string): Promise<AcquiredResource> {
 	const { printed, ...read } = document;
-	const candidates = printed ? await stageWorkCandidates(step, printed, read.tree, processingId) : [];
+	const candidates = printed ? await stageWorkCandidates(env, step, printed, processingId) : [];
 	const printedWork = printed ? printedWorkMatch(printed, candidates) : null;
 	const { kind, work } = await stageIdentify(env, step, document, printedWork ? [] : candidates, printedWork, processingId);
 	if (work) {
-		const identifiers = paperIdentifiersFromIdentity({ doi: work.doi });
+		const identifiers = work.work?.identifiers ?? paperIdentifiersFromIdentity({ doi: work.doi });
 		const source = read.fileType === PDF_MIME ? { pdf: read } : { readPage: async () => read };
 		const paper = await stagePaper(env, step, { identifiers, ...source, candidate: work, processingId });
 		if (paper) return paper;

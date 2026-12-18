@@ -25,7 +25,7 @@ type Requester =
 	| Readonly<{ requester: 'user'; id: string; userId: string }>
 	| Readonly<{ requester: 'resync' }>;
 
-export type ResourceRequest = Requester & Readonly<{ target: RequestTarget }>;
+type ResourceRequest = Requester & Readonly<{ target: RequestTarget }>;
 
 /** Waiting for an acquisition another request leads is joining it; a request that leads one runs it. */
 type RequestRow = Readonly<{

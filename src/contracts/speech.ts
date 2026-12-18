@@ -24,7 +24,7 @@ export function speechLanguage(lang: string | null | undefined): string {
 }
 
 /** One clip: the block of the body it is read from, by ID, and the words said. */
-export type SpeechPassage = Readonly<{ block: string; text: string }>;
+type SpeechPassage = Readonly<{ block: string; text: string }>;
 
 /** When a clip says its words: `starts[i]` is the second the `i`th code point of `text` begins. A voice that timed nothing leaves both empty. */
 export type SpeechTiming = { text: string; starts: number[] };

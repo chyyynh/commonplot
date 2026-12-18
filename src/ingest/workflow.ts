@@ -1,13 +1,13 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
-import { stagePaperPage } from '../acquire/paper/pdf';
+import { hostPaperCover } from '../acquire/pdf';
 import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
-import type { ResourceKind } from '../contracts/resource-kinds';
+import { kindHas, type ResourceKind } from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
 import { blobKey } from '../contracts/storage-keys';
 import { admitPendingTranslations, deriveEntities } from '../derive/workflow';
@@ -17,7 +17,14 @@ import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
-import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type ResourcePersistenceTarget } from '../store/resources';
+import {
+	claimImageOwner,
+	loadPaperPdfHash,
+	loadReacquisitionSource,
+	persistResolvedResource,
+	type ResourcePersistenceTarget,
+	writePaperPage,
+} from '../store/resources';
 import { admitRequests, enqueueMonitorDrafts, failRequests, judgeMonitorRequests } from './requests';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
@@ -147,27 +154,22 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			const images = await stageResourceImages(this.env, step, instanceId, resourceImageSources(pictured, owner.resourceId));
 			return { ...owner, images };
 		};
-		const judge = () => stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId);
 		// Monitor entries judge before hosting images so rejected entries store none; non-monitor requests overlap the
 		// single Jev judge pass with image hosting, dropping any speculative fresh images if the page is rejected.
-		let judged: Awaited<ReturnType<typeof judge>>;
-		let earlyImages: Awaited<ReturnType<typeof hostImages>> | null = null;
-		if (target.requester === 'monitor') {
-			judged = await judge();
-		} else {
-			const [judgeResult, imageResult] = await Promise.allSettled([judge(), hostImages(raw)]);
-			if (judgeResult.status === 'rejected') {
-				if (imageResult.status === 'fulfilled' && imageResult.value.fresh)
-					await step.do('drop-rejected-images-v1', async () => ({
-						deleted: await deleteOwnedImages(this.env.IMAGES, imageResult.value.resourceId),
-					}));
-				throw judgeResult.reason;
-			}
-			if (imageResult.status === 'rejected') throw imageResult.reason;
-			judged = judgeResult.value;
-			earlyImages = imageResult.value;
+		const earlyImagesP = target.requester === 'monitor' ? null : hostImages(raw);
+		const [judgeResult, imageResult] = await Promise.allSettled([
+			stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId),
+			earlyImagesP,
+		]);
+		if (judgeResult.status === 'rejected') {
+			if (imageResult.status === 'fulfilled' && imageResult.value?.fresh)
+				await step.do('drop-rejected-images-v1', async () => ({
+					deleted: await deleteOwnedImages(this.env.IMAGES, imageResult.value!.resourceId),
+				}));
+			throw judgeResult.reason;
 		}
-		const { resource, quality, boilerplateAsked, boilerplateRemoved } = judged;
+		if (imageResult.status === 'rejected') throw imageResult.reason;
+		const { resource, quality, boilerplateAsked, boilerplateRemoved } = judgeResult.value;
 		Object.assign(run, {
 			resourceKind: resource.kind,
 			resourcePlatform: resource.resourcePlatform,
@@ -180,7 +182,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
 		if (quality !== null && quality < MONITOR_QUALITY_MIN && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
 			return { outcome: 'rejected', quality };
-		const owned = earlyImages ?? (await hostImages(resource));
+		const owned = imageResult.value ?? (await hostImages(resource));
 		const persistenceTarget = this.persistenceTarget(target, resource.kind, owned.resourceId);
 		console.info({
 			tag: 'WORKFLOW',
@@ -370,12 +372,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					}),
 			},
 			{
-				// The card of a paper or a document shows its first page, whatever image its site gave it.
+				// A cover acquisition did not draw: the renderer was busy, or the text came from a page while the PDF is stored.
 				name: 'paper-page',
-				when: (persistence.kind === 'paper' || persistence.kind === 'document') && written,
+				when: kindHas(persistence.kind, 'pdf') && written && !hosted.previewImageUrl,
 				run: () =>
 					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
-						await stagePaperPage(this.env, resourceId);
+						const pdfHash = await withCoreDb(this.env, (db) => loadPaperPdfHash(db, resourceId));
+						const page = pdfHash && (await hostPaperCover(this.env, pdfHash));
+						if (page) await withCoreDb(this.env, (db) => writePaperPage(db, resourceId, page));
 					}),
 			},
 		];

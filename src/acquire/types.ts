@@ -1,8 +1,13 @@
 import type { Root } from 'mdast';
 import type { PaperIdentity } from '../contracts/paper-identity';
 import type { ResourceIdentifier } from '../contracts/resource';
-import type { ResourceCreator, ResourceKind, ResourceKindMetadata, ResourcePlatform } from '../contracts/resource-kinds';
-import type { ReferenceCitation } from './paper/citations';
+import type {
+	ResourceCreator,
+	ResourceKind,
+	ResourceKindMetadata,
+	ResourcePlatform,
+	StoredReferenceEntry,
+} from '../contracts/resource-kinds';
 
 /** One reader line: whole sentences from one speaker, timed from its first cue. */
 export type YouTubeTranscriptLine = Readonly<{ speakerTurn: boolean; startTime: number; text: string }>;
@@ -15,12 +20,7 @@ export type PaperContentSource = 'pdf' | 'arxiv_pdf' | 'openalex_pdf' | 'page';
 // Adapters share an output contract; each adapter owns its mapping and identity.
 export type AcquiredResource = {
 	/** The bibliography in order: a `cite` names an entry by its 1-based position. */
-	references?: readonly ({
-		label: string | null;
-		text: string;
-		doi: string | null;
-		arxivId: string | null;
-	} & ReferenceCitation)[];
+	references?: readonly Omit<StoredReferenceEntry, 'ordinal'>[];
 	kind: ResourceKind;
 	resourcePlatform?: ResourcePlatform | null;
 	resourceIdentifiers?: ResourceIdentifier[];
@@ -40,6 +40,8 @@ export type AcquiredResource = {
 	/** The stored PDF a PDF representation was read from, by SHA-256. */
 	pdfHash?: string;
 	previewImageUrl?: string | null;
+	previewImageWidth?: number | null;
+	previewImageHeight?: number | null;
 	subjectUrl?: string | null;
 	/** Non-preferred alias keys carried across redirects (e.g. a Hacker News thread pointing at a linked article). */
 	extraKeys?: readonly ExtraResourceKey[];
@@ -62,9 +64,6 @@ export type ExtractionResult =
 	| { outcome: 'resource'; resource: AcquiredResource }
 	| { outcome: 'document'; document: ReadDocument }
 	| { outcome: 'redirect'; url: string; extraKeys?: readonly ExtraResourceKey[] };
-
-/** Post-fetch HTML enhancer for CMS/forum software detected from page HTML (e.g. Discourse) rather than fixed hostnames. */
-export type HtmlEnhancer = (html: string, url: string) => Promise<{ bodyHtml: string; read?: Partial<ReadDocument> } | null>;
 
 /** Hints a source monitor or a subject carrier already resolved for a draft. */
 export type SourceHints = Readonly<{ summary?: string; publishedDate?: string }>;

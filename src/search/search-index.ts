@@ -25,8 +25,6 @@ const ORIGINAL_CONTENT_MAX_CHARS = 30_000;
 const RESULT_LIMIT_MAX = 50;
 const ResourceKindSchema = z.enum(RESOURCE_KIND_NAMES as [ResourceKind, ...ResourceKind[]]);
 
-type SearchableResourceKind = z.infer<typeof ResourceKindSchema>;
-
 const PublicResourceSearchInputSchema = z.strictObject({
 	query: z.string().trim(),
 	limit: z.int().min(1).max(RESULT_LIMIT_MAX),
@@ -127,7 +125,7 @@ export async function syncSearchDocuments(
  * Carriers give way to the Resource they discuss when it is itself searchable and of an allowed
  * kind, so each subject appears once, at its best-ranked position.
  */
-async function collapseCarriers(env: CoreEnv, hits: CorpusHit[], kinds?: readonly SearchableResourceKind[]) {
+async function collapseCarriers(env: CoreEnv, hits: CorpusHit[], kinds?: readonly ResourceKind[]) {
 	const carrierIds = hits.filter((hit) => hit.subjectId).map((hit) => hit.id);
 	if (!carrierIds.length) return hits;
 	const { rows } = await withCoreDb(env, (db) =>

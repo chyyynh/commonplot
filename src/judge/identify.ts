@@ -1,6 +1,6 @@
 import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
-import type { WorkCandidate } from '../acquire/paper/crossref';
+import type { WorkCandidate } from '../acquire/paper';
 import type { ReadDocument } from '../acquire/types';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { PDF_MIME } from '../contracts/storage-keys';

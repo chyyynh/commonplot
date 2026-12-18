@@ -158,13 +158,20 @@ export async function ownedImage(images: ImagesBinding, owner: ImageOwner, name:
 }
 
 /** An image Core made itself, such as an area cropped from a PDF, as the hosted image `name` of `owner`, stored once. */
-export async function hostOwnedImage(images: ImagesBinding, owner: ImageOwner, name: string, bytes: Uint8Array, filename: string) {
+export async function hostOwnedImage(
+	images: ImagesBinding,
+	owner: ImageOwner,
+	name: string,
+	bytes: Uint8Array,
+	filename: string,
+	dimensions?: ImageDimensions,
+) {
 	// A copy: a Node buffer may be a view of a larger pooled one.
 	const copy = bytes.slice();
 	const image = await uploadImage(images, owner, name, {
 		bytes: copy.buffer,
 		filename,
-		metadata: await probeImageDimensions(images, new Blob([copy]).stream(), filename),
+		metadata: dimensions ?? (await probeImageDimensions(images, new Blob([copy]).stream(), filename)),
 	});
 	return hostedPicture(image);
 }

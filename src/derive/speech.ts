@@ -9,7 +9,7 @@ import { coreGatewayOptions, TEXT_GATEWAY } from '../lib/ai-model';
 type SpeechEnv = Pick<CoreEnv, 'AI' | 'AI_GATEWAY_ENVIRONMENT' | 'R2'>;
 
 /** A clip as it is stored. `made` is false for one that was there already. */
-export type SpokenClip = { audio: Uint8Array<ArrayBuffer>; made: boolean };
+type SpokenClip = { audio: Uint8Array<ArrayBuffer>; made: boolean };
 
 /** Speech is clear at this size, half the voice's default. */
 const CLIP_FORMAT = { codec: 'mp3', sample_rate: 24_000, bit_rate: 64_000 };

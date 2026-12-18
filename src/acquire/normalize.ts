@@ -1,10 +1,11 @@
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { Heading, Root, RootContent } from 'mdast';
 import { toString } from 'mdast-util-to-string';
+import { isHostedImageUrl } from '../contracts/image-mapping';
 import { resourceBody, stringifyMarkdown } from '../contracts/markdown';
 import { isPaperIdentifierScheme } from '../contracts/paper-identity';
 import { ResourceIdentifierSchema, ResourceIdentifiersSchema } from '../contracts/resource';
-import { RESOURCE_KINDS, ResourceCreatorsSchema } from '../contracts/resource-kinds';
+import { kindHas, RESOURCE_KINDS, ResourceCreatorsSchema } from '../contracts/resource-kinds';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import type { AcquiredResource, SourceHints } from './types';
 
@@ -100,8 +101,12 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 		tree,
 		source,
 		fileType: resource.fileType ?? null,
-		// A paper's or a document's image is its first page, hosted once it is stored (`stagePaperPage`).
-		previewImageUrl: resource.kind === 'paper' || resource.kind === 'document' ? null : (resource.previewImageUrl ?? null),
+		// A paper's or a document's image is only its hosted first page, never its site's OG image.
+		previewImageUrl: kindHas(resource.kind, 'pdf')
+			? resource.previewImageUrl && isHostedImageUrl(resource.previewImageUrl)
+				? resource.previewImageUrl
+				: null
+			: (resource.previewImageUrl ?? null),
 		subjectUrl,
 		creators: ResourceCreatorsSchema.parse(resource.creators ?? []),
 		kindMetadata,

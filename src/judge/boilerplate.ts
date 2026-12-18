@@ -39,8 +39,10 @@ function linkedChars(node: Nodes): number {
 	return 'children' in node ? node.children.reduce((sum, child) => sum + linkedChars(child), 0) : 0;
 }
 
+type BoilerplateCandidate = Readonly<{ index: number; text: string }>;
+
 /** The top-level blocks worth asking about: the first and last few, and short ones that are mostly a link; never a picture or the line under one. */
-export function boilerplateCandidates(tree: Root): Array<{ index: number; text: string }> {
+export function boilerplateCandidates(tree: Root): BoilerplateCandidate[] {
 	const blocks = tree.children;
 	return blocks
 		.flatMap((node, index) => {
@@ -66,8 +68,6 @@ function boilerplateQuestion(text: string): JevNoulQuestion {
 		instructions: `Is the following passage part of this article's own reporting, explanation or argument, rather than something the site adds to its pages (a subscription or newsletter prompt, a disclosure, a copyright line, an author bio, a list of related links, an event or product promotion, a navigation line)? Passage: "${text.slice(0, QUOTED_CHARS)}"`,
 	};
 }
-
-export type BoilerplateCandidate = Readonly<{ index: number; text: string }>;
 
 /** The Jev `questions` map (`b0..bN`) for a set of boilerplate candidates. */
 export function boilerplateQuestions(candidates: readonly BoilerplateCandidate[]): Record<string, JevNoulQuestion> {
