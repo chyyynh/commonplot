@@ -220,7 +220,16 @@ async function render(request, response) {
 					await writeRow(response, { id: area.id, error: `The PDF has no page ${pageIndex + 1}.`, retryable: false });
 				continue;
 			}
-			const page = await document.getPage(pageIndex + 1);
+			let page;
+			try {
+				page = await document.getPage(pageIndex + 1);
+			} catch (error) {
+				// An unreadable page fails its own areas; the pages after it are still drawn.
+				if (signal.aborted) return;
+				for (const area of pageAreas)
+					await writeRow(response, { id: area.id, error: String(error?.message ?? error).slice(0, 1000), retryable: true });
+				continue;
+			}
 			try {
 				for (const area of pageAreas) {
 					if (signal.aborted || response.destroyed) return;

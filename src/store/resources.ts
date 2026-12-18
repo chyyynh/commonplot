@@ -263,9 +263,10 @@ async function writeCanonicalResource(
 		: sql`1`;
 	// Icons and small avatars are dropped here; host-wide default cards are detected and cleared after commit.
 	const preview = previewForWrite(resource);
-	// A paper's or a document's image is its first page, hosted apart from acquisition, so acquiring it again keeps that;
-	// the picture of what was something else before is its site's, and goes.
-	const keepsImage = sql`(${kindHas(resource.kind, 'pdf')}::boolean AND ${kindWhere(sql`kind`, 'pdf')})`;
+	// A paper's or a document's image is its PDF's first page: one just drawn is written, and one drawn before is kept only
+	// while the PDF is the same. The picture of what was something else before is its site's, and goes.
+	const keepsImage = sql`(${preview.url === null && kindHas(resource.kind, 'pdf')}::boolean AND ${kindWhere(sql`kind`, 'pdf')}
+		AND pdf_hash IS NOT DISTINCT FROM COALESCE(${resource.pdfHash ?? null}, pdf_hash))`;
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = JSON.stringify(body.tree);
 	// A web page's opening words are its menus and buttons, so only its site's own description says what it is.

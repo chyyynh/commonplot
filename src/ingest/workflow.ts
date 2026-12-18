@@ -19,6 +19,7 @@ import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
 	claimImageOwner,
+	loadPaperPdfHash,
 	loadReacquisitionSource,
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
@@ -371,12 +372,13 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					}),
 			},
 			{
-				// Fallback when a PDF's cover page could not be rendered during acquisition (e.g. busy renderer).
+				// A cover acquisition did not draw: the renderer was busy, or the text came from a page while the PDF is stored.
 				name: 'paper-page',
-				when: kindHas(persistence.kind, 'pdf') && written && !hosted.previewImageUrl && !!hosted.pdfHash,
+				when: kindHas(persistence.kind, 'pdf') && written && !hosted.previewImageUrl,
 				run: () =>
 					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
-						const page = await hostPaperCover(this.env, hosted.pdfHash!);
+						const pdfHash = await withCoreDb(this.env, (db) => loadPaperPdfHash(db, resourceId));
+						const page = pdfHash && (await hostPaperCover(this.env, pdfHash));
 						if (page) await withCoreDb(this.env, (db) => writePaperPage(db, resourceId, page));
 					}),
 			},

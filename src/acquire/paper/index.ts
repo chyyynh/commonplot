@@ -359,29 +359,46 @@ async function fetchOpenAlexReferencedWorks(apiKey: string, openAlexIds: readonl
 	);
 }
 
-/** Pair each printed citation with its OpenAlex referenced work by identifier, exact title, or fuzzy title token coverage. */
+/**
+ * Pairs each printed citation with its OpenAlex referenced work. A printed DOI or arXiv id says which work it is, so
+ * nothing else is asked of that citation. Without one its text must hold the work's title and name its first author (its
+ * year, for a work without authors): a title alone is also found inside a longer one, such as a sequel's. A citation
+ * left unpaired shows as it is printed.
+ */
 function matchReferenceCandidates(
 	printed: readonly { index: number; text: string; doi: string | null; arxivId: string | null }[],
 	candidates: readonly ReferenceCandidate[],
 ) {
 	const tokensOf = (value: string) => [...new Set(value.split(' ').filter((token) => token.length >= 3))];
-	const unused = new Set(candidates.map((candidate) => ({ candidate, tokens: tokensOf(candidate.normalizedTitle) })));
-	return printed.flatMap((citation) => {
+	const hits = new Map<number, ReferenceCandidate>();
+	for (const { index, doi, arxivId } of printed) {
+		const hit = candidates.find((candidate) => (doi && candidate.doi === doi) || (arxivId && candidate.arxivId === arxivId));
+		if (hit) hits.set(index, hit);
+	}
+	const unused = new Set(candidates.filter((candidate) => ![...hits.values()].includes(candidate)));
+	for (const citation of printed) {
+		if (citation.doi || citation.arxivId) continue;
 		const text = normalizeBibliographicText(citation.text);
-		const textTokens = new Set(tokensOf(text));
-		const matches = [...unused].filter(({ candidate, tokens }) => {
-			if ((citation.doi && candidate.doi === citation.doi) || (citation.arxivId && candidate.arxivId === citation.arxivId)) return true;
+		const words = new Set(text.split(' '));
+		const matches = [...unused].filter((candidate) => {
+			const firstAuthor = normalizeBibliographicText(candidate.authors?.split(', ')[0] ?? '').split(' ');
+			const named = candidate.authors
+				? firstAuthor.some((name) => name.length >= 2 && words.has(name))
+				: candidate.year !== null && words.has(String(candidate.year));
+			if (!named) return false;
+			const tokens = tokensOf(candidate.normalizedTitle);
 			if (candidate.normalizedTitle.length >= 12 && tokens.length >= 3 && text.includes(candidate.normalizedTitle)) return true;
 			if (tokens.length < 4) return false;
-			const coverage = tokens.filter((t) => textTokens.has(t)).length / tokens.length;
-			if (coverage < 0.8) return false;
-			return coverage >= 0.9 || (candidate.year !== null && text.includes(String(candidate.year)));
+			const coverage = tokens.filter((token) => words.has(token)).length / tokens.length;
+			return coverage >= 0.9 || (coverage >= 0.8 && candidate.year !== null && words.has(String(candidate.year)));
 		});
-		if (new Set(matches.map(({ candidate }) => candidate.doi ?? `arxiv:${candidate.arxivId}`)).size !== 1) return [];
-		for (const match of matches) unused.delete(match);
-		const { doi, arxivId, title, authors, year, venue } = matches[0]!.candidate;
-		return [{ index: citation.index, doi, arxivId, title, authors, year, venue }];
-	});
+		// Of titles one inside another, the longest is the one printed.
+		const longest = matches.sort((a, b) => b.normalizedTitle.length - a.normalizedTitle.length)[0];
+		if (!longest || !matches.every(({ normalizedTitle }) => longest.normalizedTitle.includes(normalizedTitle))) continue;
+		hits.set(citation.index, longest);
+		unused.delete(longest);
+	}
+	return [...hits].map(([index, { doi, arxivId, title, authors, year, venue }]) => ({ index, doi, arxivId, title, authors, year, venue }));
 }
 
 /** OpenAlex describes every paper it has indexed; brand-new or non-indexed DOIs fall back to doi.org CSL JSON. */
