@@ -65,8 +65,11 @@ const CODE_LANGUAGE_CLASS = /(?:^|\s)(?:language-|highlight-(?:source|text)-|bru
 
 function htmlDocument(html: string, url: string) {
 	// linkedom does not imply the <head>/<body> that HTML lets pages omit, and Defuddle
-	// needs <body>. Serialize the spec parser's tree so linkedom reads the implied structure.
-	const document = new DOMParser().parseFromString(toHtml(fromHtml(html)), 'text/html');
+	// needs <body>. Only run the full HTML5 spec parser when linkedom did not find both.
+	let document = new DOMParser().parseFromString(html, 'text/html');
+	if (!document.head || !document.body) {
+		document = new DOMParser().parseFromString(toHtml(fromHtml(html)), 'text/html');
+	}
 	// Linkedom resolves baseURI from <base>; Defuddle resolves relative links and images against it.
 	const base = document.createElement('base', {});
 	base.setAttribute('href', url);

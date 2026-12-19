@@ -1,17 +1,16 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
+import { NonRetryableError } from 'cloudflare:workflows';
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
 import { hostPaperCover } from '../acquire/pdf';
 import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageOwner, resourceImageSources, withHostedImages } from '../contracts/image-mapping';
-import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { QUALITY_MIN } from '../contracts/monitors';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { kindHas, type ResourceKind } from '../contracts/resource-kinds';
-import { isTranslatable } from '../contracts/resource-language';
 import { blobKey } from '../contracts/storage-keys';
-import { admitPendingTranslations, deriveEntities } from '../derive/workflow';
+import { deriveEntities, startAutomaticTranslations } from '../derive/workflow';
 import { stageJudge } from '../judge';
 import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
@@ -90,6 +89,10 @@ async function measurePlacement(env: CoreEnv, knownRtt?: number): Promise<{ colo
 	};
 }
 
+function isNonRetryable(error: unknown): boolean {
+	return error instanceof NonRetryableError || (error instanceof Error && error.name === 'NonRetryableError');
+}
+
 export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, ResourceProcessingTarget> {
 	async run(event: WorkflowEvent<ResourceProcessingTarget>, step: WorkflowStep): Promise<ResourceProcessingOutput> {
 		const target = ResourceProcessingTargetSchema.parse(event.payload);
@@ -127,8 +130,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		} catch (error) {
 			// Every request waiting on this acquisition settles with it, so none waits for a workflow that ended.
 			const message = namedErrorMessage(error);
+			const retryable = !isNonRetryable(error);
 			await step.do('fail-resource-requests-v1', STORAGE_STEP, () =>
-				withCoreDb(this.env, (db) => failRequests(db, target.requestId, message)),
+				withCoreDb(this.env, (db) => failRequests(db, target.requestId, message, { retryable })),
 			);
 			await record('failed', message);
 			throw error;
@@ -223,7 +227,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			...withHostedImages(owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource, owned.resourceId, owned.images),
 			qualityScore: quality,
 		};
-		const persistence = await step.do('persist-resolved-resource-v13', STORAGE_STEP, () =>
+		const persistence = await step.do('persist-resolved-resource-v14', STORAGE_STEP, () =>
 			withCoreDb(this.env, async (db) => {
 				const committed = await persistResolvedResource(
 					db,
@@ -271,7 +275,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				if (upload) return { kind: 'storedPdf', objectId: target.objectId, pdf: upload };
 				// A newer attempt of the same upload, or one Web gave up on, waits behind this lead or retries on its own.
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
-					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
+					withCoreDb(this.env, (db) =>
+						failRequests(db, target.requestId, 'Superseded by a newer upload attempt', { alone: true, retryable: false }),
+					),
 				);
 				return null;
 			}
@@ -351,16 +357,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						);
 					}),
 			},
-			// Content (with its title) translates here where it does automatically, or to renew one a reader has.
+			// Translations were already leased inside the persistence transaction; launch them without another DB round trip.
 			{
 				name: 'translations',
-				when: !written || persistence.pendingTranslations.length > 0,
-				run: () => {
-					const automaticLangs = AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(hosted, lang));
-					return step.do('start-resource-translations-v1', STORAGE_STEP, () =>
-						withCoreDb(this.env, (db) => admitPendingTranslations(db, resourceId, automaticLangs)),
-					);
-				},
+				when: persistence.translations.length > 0,
+				run: () => step.do('start-resource-translations-v2', STORAGE_STEP, () => startAutomaticTranslations(persistence.translations)),
 			},
 			{
 				// A cover acquisition did not draw: the renderer was busy, or the text came from a page while the PDF is stored.

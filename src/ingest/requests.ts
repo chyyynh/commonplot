@@ -44,8 +44,12 @@ type RequestLead = Readonly<{ id: string; workflowId: string; params: ResourcePr
 const MONITOR_RETRY = sql`interval '1 day'`;
 /** A monitor's entry that failed this often is left failed. */
 const MONITOR_RETRY_ATTEMPTS = 4;
-/** A lead quiet this long is failed as timed out; a waiting request this long without a lead takes over. */
+/** Leads quiet this long are checked against Workflows before timing out; past the hard cap they fail regardless. */
 const STALE_REQUEST = sql`interval '10 minutes'`;
+const HARD_STALE_REQUEST = sql`interval '60 minutes'`;
+/** Waiting requests without a lead take over once this quiet. */
+const STALE_ORPHAN = sql`interval '1 minute'`;
+const LIVE_WORKFLOW_STATUSES = new Set<InstanceStatus['status']>(['queued', 'running', 'waiting', 'waitingForPause', 'paused']);
 const REQUEST_COLUMNS = sql`id::text, target_key AS "targetKey", requester, url, stored_object_id::text AS "storedObjectId",
 	resource_id::text AS "resourceId", hints, workflow_id AS "workflowId", status`;
 
@@ -209,10 +213,15 @@ async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): P
 
 /**
  * Fails the lead and every request waiting on its key, or only the lead when `alone`. A request whose Resource is
- * already written is fulfilled instead. A monitor request retries after a doubling wait; any other gives up. A lead that
- * already settled changes nothing: the requests pending on its key by then wait on another acquisition.
+ * already written is fulfilled instead. A retryable monitor request waits before trying again; permanent failures and
+ * other requesters give up. A lead that already settled changes nothing.
  */
-export async function failRequests(db: NodePgDatabase, requestId: string, error: string, alone = false) {
+export async function failRequests(
+	db: NodePgDatabase,
+	requestId: string,
+	error: string,
+	{ alone = false, retryable = true }: { alone?: boolean; retryable?: boolean } = {},
+) {
 	await db.transaction(async (tx) => {
 		const key = await lockLeadKey(tx, requestId);
 		if (!key) return;
@@ -220,7 +229,7 @@ export async function failRequests(db: NodePgDatabase, requestId: string, error:
 		UPDATE resource_requests SET
 			status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
 			attempts = attempts + 1, error = LEFT(${error}, 500), updated_at = NOW(),
-			retry_after = CASE WHEN requester = 'monitor' THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
+			retry_after = CASE WHEN requester = 'monitor' AND ${retryable}::boolean THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
 		WHERE status = 'pending'
 		  AND (id = ${requestId}::uuid OR (
 			${!alone}::boolean AND target_key = ${key}
@@ -257,22 +266,42 @@ export async function rejectMonitorRequests(db: NodePgDatabase, requestId: strin
 	});
 }
 
-/** Fails leads quiet past `STALE_REQUEST` along with every request waiting on their keys. */
+/** Whether a lead's Workflow is still running or queued; transient status-lookup errors leave it alive until the hard cap. */
+async function isWorkflowAlive(workflowId: string): Promise<boolean> {
+	try {
+		const instance = await coreExports.ResourceProcessingV2Workflow.get(workflowId);
+		const { status } = await instance.status();
+		return LIVE_WORKFLOW_STATUSES.has(status);
+	} catch (error) {
+		return !/not found/i.test(error instanceof Error ? error.message : String(error));
+	}
+}
+
+/** Fails leads quiet past `STALE_REQUEST` whose Workflow is no longer live (or past `HARD_STALE_REQUEST`), with their waiters. */
 async function failStaleLeads(db: NodePgDatabase, limit: number): Promise<number> {
-	const { rows: stale } = await db.execute<{ targetKey: string }>(sql`
-		SELECT target_key AS "targetKey" FROM resource_requests
+	const { rows: stale } = await db.execute<{ targetKey: string; workflowId: string; hardExpired: boolean }>(sql`
+		SELECT target_key AS "targetKey", workflow_id AS "workflowId",
+		       updated_at < NOW() - ${HARD_STALE_REQUEST} AS "hardExpired"
+		FROM resource_requests
 		WHERE status = 'pending' AND workflow_id IS NOT NULL AND updated_at < NOW() - ${STALE_REQUEST}
 		ORDER BY updated_at LIMIT ${limit}
 	`);
 	if (!stale.length) return 0;
+	const checked = await Promise.all(
+		stale.map(async (lead) => ({ ...lead, dead: lead.hardExpired || !(await isWorkflowAlive(lead.workflowId)) })),
+	);
+	const dead = checked.filter((lead) => lead.dead);
+	if (!dead.length) return 0;
 	return db.transaction(async (tx) => {
-		const keys = [...new Set(stale.map(({ targetKey }) => targetKey))];
+		const keys = [...new Set(dead.map(({ targetKey }) => targetKey))];
+		const workflowIds = [...new Set(dead.map(({ workflowId }) => workflowId))];
 		await lockKeys(tx, REQUEST_LOCK, keys);
 		const { rows } = await tx.execute<{ id: string }>(sql`
 			WITH timed_out AS (
 				SELECT target_key FROM resource_requests
 				WHERE target_key = ANY(${sql.param(keys)}::text[])
-				  AND status = 'pending' AND workflow_id IS NOT NULL AND updated_at < NOW() - ${STALE_REQUEST}
+				  AND workflow_id = ANY(${sql.param(workflowIds)}::text[])
+				  AND status = 'pending' AND updated_at < NOW() - ${STALE_REQUEST}
 			)
 			UPDATE resource_requests SET
 				status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
@@ -291,7 +320,7 @@ async function failStaleLeads(db: NodePgDatabase, limit: number): Promise<number
 async function promoteOrphanRequests(db: NodePgDatabase, limit: number): Promise<RequestLead[]> {
 	const { rows: orphans } = await db.execute<{ id: string; targetKey: string }>(sql`
 		SELECT DISTINCT ON (target_key) id::text, target_key AS "targetKey" FROM resource_requests waiting
-		WHERE status = 'pending' AND workflow_id IS NULL AND resource_id IS NULL AND updated_at < NOW() - ${STALE_REQUEST}
+		WHERE status = 'pending' AND workflow_id IS NULL AND resource_id IS NULL AND updated_at < NOW() - ${STALE_ORPHAN}
 		  AND NOT EXISTS (
 			SELECT 1 FROM resource_requests lead
 			WHERE lead.target_key = waiting.target_key AND lead.status = 'pending' AND lead.workflow_id IS NOT NULL
@@ -324,7 +353,11 @@ async function promoteOrphanRequests(db: NodePgDatabase, limit: number): Promise
 /** Starts each lead's workflow; one already started is left alone. */
 async function startLeads(db: NodePgDatabase, leads: readonly RequestLead[]) {
 	const instances = leads.flatMap(({ workflowId, params }) => (params ? [{ id: workflowId, params }] : []));
-	await Promise.all(leads.filter(({ params }) => !params).map(({ id }) => failRequests(db, id, 'The Resource to reacquire was deleted')));
+	await Promise.all(
+		leads
+			.filter(({ params }) => !params)
+			.map(({ id }) => failRequests(db, id, 'The Resource to reacquire was deleted', { retryable: false })),
+	);
 	await createInstances(coreExports.ResourceProcessingV2Workflow, instances);
 }
 
