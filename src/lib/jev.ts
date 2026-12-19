@@ -40,9 +40,7 @@ export async function askJev<Q extends Record<string, JevQuestion | undefined>>(
 	const count = Object.values(questions).filter((question) => question !== undefined).length;
 	if (count > JEV_MAX_QUESTIONS) throw new Error(`Jev accepts at most ${JEV_MAX_QUESTIONS} questions per call (got ${count})`);
 	const { gateway, signal } = coreGatewayOptions(env, metadata);
-	const { result } = JevResultSchema.parse(
-		await env.AI.run(JEV_MODEL as keyof AiModels, { state, questions } as never, { gateway, signal }),
-	);
+	const { result } = JevResultSchema.parse(await env.AI.run(JEV_MODEL, { state, questions }, { gateway, signal }));
 	return result as { answers: { [K in keyof Q]?: JevAnswer<NonNullable<Q[K]>> }; usage: { input_tokens: number }; model?: string };
 }
 

@@ -6,7 +6,7 @@ import pLimit from 'p-limit';
 import { keyImageOwner } from '../../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../../contracts/paper-identity.ts';
 import { blobKey, PDF_MIME, structuredPdfDocumentKey } from '../../contracts/storage-keys.ts';
-import { coreExports } from '../../exports.ts';
+import { coreExports, WORKFLOW_LOCATION_HINT } from '../../exports.ts';
 import { deleteOwnedImages, type HostedPicture, hostOwnedImage, ownedImage } from '../../lib/image-rehosting.ts';
 import { errorMessage, limitByteStream, readBoundedBytes, readBoundedResponseText, statusError } from '../../lib/response.ts';
 import { stepJson } from '../../lib/workflow-step.ts';
@@ -26,7 +26,7 @@ import {
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4_096;
-const PDF_RENDER_NAME = 'pdf-render-v1';
+const PDF_RENDER_NAME = 'pdf-render-v2';
 const RENDER_BATCH_SIZE = 64;
 /** Pictures held at once: a row is read only when an earlier one is stored, so memory does not grow with a PDF's figures. */
 const MAX_PENDING_PICTURES = 3;
@@ -145,7 +145,12 @@ async function renderStoredPdf(
 ) {
 	const pdf = await env.R2.get(blobKey(pdfHash));
 	if (!pdf) throw new NonRetryableError('PDF source object is missing');
-	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME).render(pdf.body, pdf.size, areas, options);
+	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME, { locationHint: WORKFLOW_LOCATION_HINT }).render(
+		pdf.body,
+		pdf.size,
+		areas,
+		options,
+	);
 	if (!response.ok) {
 		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'PDF render error');
 		throw statusError(response.status, [400, 413, 415, 422], `PDF render failed with ${response.status}: ${body}`);
@@ -514,8 +519,8 @@ export class PdfRender extends DurableObject<CoreEnv> {
 			if (!container) throw new Error('PdfRender has no attached container');
 			if (coldStart) {
 				// pdf.js holds a whole PDF and its decoded images: a large scanned one peaks near 700 MiB, past `lite`'s
-				// 256 MiB, and the Durable Object scheduling policy offers nothing between that and `standard-1`.
-				container.start({ enableInternet: false, image: container.images['pdf-render'], instance: 'standard-1' });
+				// 256 MiB, so it runs on `basic` (1 GiB).
+				container.start({ enableInternet: false, image: container.images['pdf-render'], instance: 'basic' });
 				this.ctx.waitUntil(
 					container.monitor().then(
 						() => console.info({ tag: 'PDF_PARSE', event: 'pdf_render_container_exited' }),
