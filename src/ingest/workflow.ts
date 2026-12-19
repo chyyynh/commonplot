@@ -1,5 +1,4 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
-import { NonRetryableError } from 'cloudflare:workflows';
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
 import type { NormalizedResource } from '../acquire/normalize';
@@ -63,10 +62,6 @@ function persistenceTargetOf(target: ResourceProcessingTarget, kind: ResourceKin
 	}
 }
 
-function isNonRetryable(error: unknown): boolean {
-	return error instanceof NonRetryableError || (error instanceof Error && error.name === 'NonRetryableError');
-}
-
 /** Drops images hosted under a speculative fresh Resource ID if the Resource never landed in Postgres. */
 async function rollbackFreshImages(env: CoreEnv, output: ImageOwnerClaim | undefined, processingId: string) {
 	if (!output?.fresh) return;
@@ -100,7 +95,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		} catch (error) {
 			const message = namedErrorMessage(error);
 			await step.do('fail-resource-requests-v1', STORAGE_STEP, () =>
-				withCoreDb(this.env, (db) => failRequests(db, target.requestId, message, { retryable: !isNonRetryable(error) })),
+				withCoreDb(this.env, (db) => failRequests(db, target.requestId, message)),
 			);
 			await recordIngestRun(this.env, step, { event, target, run, timings, outcome: 'failed', error: message });
 			throw error;
@@ -160,9 +155,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				});
 				if (upload) return { kind: 'storedPdf', objectId: target.objectId, pdf: upload };
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
-					withCoreDb(this.env, (db) =>
-						failRequests(db, target.requestId, 'Superseded by a newer upload attempt', { alone: true, retryable: false }),
-					),
+					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
 				);
 				return null;
 			}

@@ -213,15 +213,10 @@ async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): P
 
 /**
  * Fails the lead and every request waiting on its key, or only the lead when `alone`. A request whose Resource is
- * already written is fulfilled instead. A retryable monitor request waits before trying again; permanent failures and
- * other requesters give up. A lead that already settled changes nothing.
+ * already written is fulfilled instead. A monitor request is asked for again after a wait, whatever the error; any other
+ * gives up. A lead that already settled changes nothing.
  */
-export async function failRequests(
-	db: NodePgDatabase,
-	requestId: string,
-	error: string,
-	{ alone = false, retryable = true }: { alone?: boolean; retryable?: boolean } = {},
-) {
+export async function failRequests(db: NodePgDatabase, requestId: string, error: string, alone = false) {
 	await db.transaction(async (tx) => {
 		const key = await lockLeadKey(tx, requestId);
 		if (!key) return;
@@ -229,7 +224,7 @@ export async function failRequests(
 		UPDATE resource_requests SET
 			status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
 			attempts = attempts + 1, error = LEFT(${error}, 500), updated_at = NOW(),
-			retry_after = CASE WHEN requester = 'monitor' AND ${retryable}::boolean THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
+			retry_after = CASE WHEN requester = 'monitor' THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
 		WHERE status = 'pending'
 		  AND (id = ${requestId}::uuid OR (
 			${!alone}::boolean AND target_key = ${key}
@@ -353,11 +348,7 @@ async function promoteOrphanRequests(db: NodePgDatabase, limit: number): Promise
 /** Starts each lead's workflow; one already started is left alone. */
 async function startLeads(db: NodePgDatabase, leads: readonly RequestLead[]) {
 	const instances = leads.flatMap(({ workflowId, params }) => (params ? [{ id: workflowId, params }] : []));
-	await Promise.all(
-		leads
-			.filter(({ params }) => !params)
-			.map(({ id }) => failRequests(db, id, 'The Resource to reacquire was deleted', { retryable: false })),
-	);
+	await Promise.all(leads.filter(({ params }) => !params).map(({ id }) => failRequests(db, id, 'The Resource to reacquire was deleted')));
 	await createInstances(coreExports.ResourceProcessingV2Workflow, instances);
 }
 

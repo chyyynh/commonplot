@@ -8,7 +8,7 @@ import { DOMParser } from 'linkedom';
 import type { PhrasingContent, Root } from 'mdast';
 import { z } from 'zod';
 import { externalMediaUrl, LOOP_VIDEO_PATH, normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast } from '../contracts/markdown';
+import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, stringifyMarkdown } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -24,6 +24,8 @@ import type { ExtractionResult, ReadDocument } from './types';
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const BROWSER_RENDER_TIMEOUT_MS = 30_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
+/** A page only a browser could open that shows less text than this is a bot check or an app's controls, not an article. */
+const BROWSER_ARTICLE_MIN_CHARS = 500;
 const BrowserContentResponseSchema = z.discriminatedUnion('success', [
 	z.object({
 		success: z.literal(true),
@@ -65,11 +67,8 @@ const CODE_LANGUAGE_CLASS = /(?:^|\s)(?:language-|highlight-(?:source|text)-|bru
 
 function htmlDocument(html: string, url: string) {
 	// linkedom does not imply the <head>/<body> that HTML lets pages omit, and Defuddle
-	// needs <body>. Only run the full HTML5 spec parser when linkedom did not find both.
-	let document = new DOMParser().parseFromString(html, 'text/html');
-	if (!document.head || !document.body) {
-		document = new DOMParser().parseFromString(toHtml(fromHtml(html)), 'text/html');
-	}
+	// needs <body>. Serialize the spec parser's tree so linkedom reads the implied structure.
+	const document = new DOMParser().parseFromString(toHtml(fromHtml(html)), 'text/html');
 	// Linkedom resolves baseURI from <base>; Defuddle resolves relative links and images against it.
 	const base = document.createElement('base', {});
 	base.setAttribute('href', url);
@@ -247,11 +246,14 @@ async function acquireHtmlArticle(html: string, url: string, bodyHtml?: string):
 			},
 		},
 	});
+	const tree = withoutPageHeading(body);
+	// Markup without text, such as an app's empty shell, is no article: failing here lets a browser read the page.
+	if (!stringifyMarkdown(tree)) throw new NonRetryableError('No readable article content found');
 	return {
 		url,
 		...(printed ? { printed } : {}),
 		title,
-		tree: withoutPageHeading(body),
+		tree,
 		source: siteName,
 		publishedDate: article.published.trim() || null,
 		// Defuddle reads publisher metadata only, never a body excerpt.
@@ -334,6 +336,8 @@ async function tryBrowserFallback(
 		if (resolved.resourcePlatform || resolved.identifiers.length) return { redirect: resolved.url };
 		if (!body.result.trim()) throw new NonRetryableError('Browser rendered an empty page');
 		const document = await parseHtmlPage(body.result, resolved.url);
+		const chars = stringifyMarkdown(document.tree).length;
+		if (chars < BROWSER_ARTICLE_MIN_CHARS) throw new NonRetryableError(`Browser rendered only ${chars} characters`);
 		console.info({ tag: 'WEB', event: 'browser_fallback', reason, host: new URL(resolved.url).hostname, browser_ms: browserMs });
 		return document;
 	} catch (error) {
