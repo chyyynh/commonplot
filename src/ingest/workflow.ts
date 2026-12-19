@@ -2,6 +2,7 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import { NonRetryableError } from 'cloudflare:workflows';
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
+import type { NormalizedResource } from '../acquire/normalize';
 import { hostPaperCover } from '../acquire/pdf';
 import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageOwner, resourceImageSources, withHostedImages } from '../contracts/image-mapping';
@@ -25,6 +26,20 @@ import {
 	writePaperPage,
 } from '../store/resources';
 import { failRequests, rejectMonitorRequests } from './requests';
+import { type IngestRun, measureDbRtt, recordIngestRun } from './telemetry';
+
+/** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
+const PAPER_PAGE_STEP = { retries: { limit: 1, delay: '30 seconds', backoff: 'constant' }, timeout: '5 minutes' } as const;
+
+/** The published Resource, or a run a newer attempt replaced or quality rejected. */
+type ResourceProcessingOutput =
+	| { outcome: 'ready'; resourceId: string; revision: number }
+	| { outcome: 'superseded' }
+	| { outcome: 'rejected'; quality: number };
+
+type Persistence = Awaited<ReturnType<typeof persistResolvedResource>>;
+type PublishedSource = Parameters<typeof persistResolvedResource>[1];
+type ImageOwnerClaim = Awaited<ReturnType<typeof claimImageOwner>>;
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
 function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
@@ -32,65 +47,45 @@ function existingResource(target: ResourceProcessingTarget, kind: ResourceKind):
 	return target.kind === 'storedBlob' && kind !== 'paper' ? { existingId: target.objectId } : {};
 }
 
-/** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
-const PAPER_PAGE_STEP = { retries: { limit: 1, delay: '30 seconds', backoff: 'constant' }, timeout: '5 minutes' } as const;
-
-/** The published Resource, or a run a newer attempt replaced. */
-type ResourceProcessingOutput =
-	| { outcome: 'ready'; resourceId: string; revision: number }
-	| { outcome: 'superseded' }
-	| { outcome: 'rejected'; quality: number };
-
-/** What the persistence step commits, and the acquired Resource its follow-ups read. */
-type Persistence = Awaited<ReturnType<typeof persistResolvedResource>>;
-type PublishedSource = Parameters<typeof persistResolvedResource>[1];
-
-/** What a run's `ingest_run` log line reports beside its step timings; the weekly ingest review reads these lines. */
-type IngestRun = {
-	resourceKind?: string;
-	resourcePlatform?: string | null;
-	contentSource?: string;
-	chars?: number;
-	quality?: number | null;
-	/** An article's blocks Jev was asked about, and those removed as the site's own. */
-	boilerplateAsked?: number;
-	boilerplateRemoved?: number;
-	writtenAt?: number;
-	dbRttMs?: number;
-};
-
-/** One query's round trip on an already-open DB connection. */
-async function measureDbRtt(db: Parameters<Parameters<typeof withCoreDb>[1]>[0]): Promise<number> {
-	const startedAt = performance.now();
-	await db.execute(sql`SELECT 1`);
-	return Math.round(performance.now() - startedAt);
-}
-
-/**
- * Where this run executed and how far that is from the database: the colo Cloudflare reports for an outbound request,
- * and one query's round trip (reusing `knownRtt` from the persist connection when available).
- */
-async function measurePlacement(env: CoreEnv, knownRtt?: number): Promise<{ colo: string | null; db_rtt_ms: number | null }> {
-	const [colo, rtt] = await Promise.allSettled([
-		fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(2_000) })
-			.then((response) => response.text())
-			.then((text) => /^colo=(\w+)$/m.exec(text)?.[1] ?? null),
-		knownRtt !== undefined
-			? Promise.resolve(knownRtt)
-			: withCoreDb(env, async (db) => {
-					// The first query opens the connection; the second is one round trip.
-					await db.execute(sql`SELECT 1`);
-					return measureDbRtt(db);
-				}),
-	]);
-	return {
-		colo: colo.status === 'fulfilled' ? colo.value : null,
-		db_rtt_ms: rtt.status === 'fulfilled' ? rtt.value : null,
-	};
+function persistenceTargetOf(target: ResourceProcessingTarget, kind: ResourceKind, newId: string): ResourcePersistenceTarget {
+	switch (target.kind) {
+		case 'draft':
+			return { kind: 'draft', id: newId };
+		case 'reacquire':
+			return {
+				kind: 'existing',
+				resourceId: target.resourceId,
+				...(target.force ? { force: true } : {}),
+				...(target.rederive ? { rederive: true } : {}),
+			};
+		case 'storedBlob':
+			return kind === 'paper' ? { kind: 'draft', id: newId, uploadId: target.objectId } : { kind: 'upload', objectId: target.objectId };
+	}
 }
 
 function isNonRetryable(error: unknown): boolean {
 	return error instanceof NonRetryableError || (error instanceof Error && error.name === 'NonRetryableError');
+}
+
+/** Drops images hosted under a speculative fresh Resource ID if the Resource never landed in Postgres. */
+async function rollbackFreshImages(env: CoreEnv, output: ImageOwnerClaim | undefined, processingId: string) {
+	if (!output?.fresh) return;
+	const committed = await withCoreDb(env, async (db) => {
+		const { rows } = await db.execute<{ exists: boolean }>(
+			sql`SELECT EXISTS (SELECT 1 FROM resources WHERE id = ${output.resourceId}::uuid) AS exists`,
+		);
+		return rows[0]?.exists ?? false;
+	});
+	if (committed) return;
+	const deleted = await deleteOwnedImages(env.IMAGES, resourceImageOwner(output.resourceId).creator);
+	if (deleted)
+		console.info({
+			tag: 'RESOURCE_IMAGE',
+			event: 'rollback_images_deleted',
+			processing_id: processingId,
+			resource_id: output.resourceId,
+			deleted,
+		});
 }
 
 export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, ResourceProcessingTarget> {
@@ -98,43 +93,16 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const target = ResourceProcessingTargetSchema.parse(event.payload);
 		const timings: Record<string, number> = {};
 		const run: IngestRun = {};
-		const record = (outcome: string, error?: string) =>
-			step.do('record-ingest-run-v1', async () => {
-				const placement = await measurePlacement(this.env, run.dbRttMs);
-				console.info({
-					tag: 'INGEST',
-					event: 'ingest_run',
-					workflow_id: event.instanceId,
-					requester: target.requester,
-					target_kind: target.kind,
-					outcome,
-					resource_kind: run.resourceKind ?? null,
-					resource_platform: run.resourcePlatform ?? null,
-					content_source: run.contentSource ?? null,
-					chars: run.chars ?? null,
-					quality: run.quality ?? null,
-					boilerplate_asked: run.boilerplateAsked ?? null,
-					boilerplate_removed: run.boilerplateRemoved ?? null,
-					// From the Workflow's creation, so queueing counts: when the import could first show as ready.
-					written_ms: run.writtenAt ? run.writtenAt - event.timestamp.getTime() : null,
-					total_ms: Date.now() - event.timestamp.getTime(),
-					...(error ? { error: error.slice(0, 500) } : {}),
-					steps: timings,
-					...placement,
-				});
-			});
 		try {
 			const output = await this.process(target, event.instanceId, timedStep(step, timings), run);
-			await record(output.outcome);
+			await recordIngestRun(this.env, step, { event, target, run, timings, outcome: output.outcome });
 			return output;
 		} catch (error) {
-			// Every request waiting on this acquisition settles with it, so none waits for a workflow that ended.
 			const message = namedErrorMessage(error);
-			const retryable = !isNonRetryable(error);
 			await step.do('fail-resource-requests-v1', STORAGE_STEP, () =>
-				withCoreDb(this.env, (db) => failRequests(db, target.requestId, message, { retryable })),
+				withCoreDb(this.env, (db) => failRequests(db, target.requestId, message, { retryable: !isNonRetryable(error) })),
 			);
-			await record('failed', message);
+			await recordIngestRun(this.env, step, { event, target, run, timings, outcome: 'failed', error: message });
 			throw error;
 		}
 	}
@@ -147,117 +115,36 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	): Promise<ResourceProcessingOutput> {
 		const input = await this.loadInput(target, step);
 		if (!input) return { outcome: 'superseded' };
-		// An uploaded PDF identified as a paper publishes that paper, read from the upload.
+
 		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, instanceId);
-		const hostImages = async (source: typeof raw) => {
-			const owner = await step.do(
-				'claim-image-owner-v1',
-				STORAGE_STEP,
-				() => withCoreDb(this.env, (db) => claimImageOwner(db, existingResource(target, source.kind), source)),
-				{
-					// Unwinds speculative fresh images if any later step fails or the instance is terminated with rollback.
-					rollback: async ({ output }) => {
-						if (!output?.fresh) return;
-						// Never delete images for a Resource that already landed in Postgres.
-						const committed = await withCoreDb(this.env, async (db) => {
-							const { rows } = await db.execute<{ exists: boolean }>(
-								sql`SELECT EXISTS (SELECT 1 FROM resources WHERE id = ${output.resourceId}::uuid) AS exists`,
-							);
-							return rows[0]?.exists ?? false;
-						});
-						if (committed) return;
-						const deleted = await deleteOwnedImages(this.env.IMAGES, resourceImageOwner(output.resourceId).creator);
-						if (deleted)
-							console.info({
-								tag: 'RESOURCE_IMAGE',
-								event: 'rollback_images_deleted',
-								processing_id: instanceId,
-								resource_id: output.resourceId,
-								deleted,
-							});
-					},
-					rollbackConfig: STORAGE_STEP,
-				},
-			);
-			// A site's default card is no page's own picture: it is not hosted.
-			const pictured = owner.siteDefaultPreview ? { ...source, previewImageUrl: null } : source;
-			const images = await stageResourceImages(this.env, step, instanceId, resourceImageSources(pictured, owner.resourceId));
-			return { ...owner, images };
-		};
-		// Monitor entries judge before hosting images so rejected entries store none; non-monitor requests overlap the
-		// single Jev judge pass with image hosting, relying on `claim-image-owner-v1`'s rollback to drop speculative fresh
-		// images if judgement, image staging, or persistence fails.
-		const earlyImagesP = target.requester === 'monitor' ? null : hostImages(raw);
-		const [judgeResult, imageResult] = await Promise.allSettled([
-			stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId),
-			earlyImagesP,
-		]);
-		if (judgeResult.status === 'rejected') throw judgeResult.reason;
-		if (imageResult.status === 'rejected') throw imageResult.reason;
-		const { resource, quality, boilerplateAsked, boilerplateRemoved } = judgeResult.value;
+		const judged = await stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId);
 		Object.assign(run, {
-			resourceKind: resource.kind,
-			resourcePlatform: resource.resourcePlatform,
-			contentSource: resource.contentSource,
-			chars: stringifyMarkdown(resource.tree).length,
-			quality,
-			boilerplateAsked,
-			boilerplateRemoved,
+			resourceKind: judged.resource.kind,
+			resourcePlatform: judged.resource.resourcePlatform,
+			contentSource: judged.resource.contentSource,
+			chars: stringifyMarkdown(judged.resource.tree).length,
+			quality: judged.quality,
+			boilerplateAsked: judged.boilerplateAsked,
+			boilerplateRemoved: judged.boilerplateRemoved,
 		});
-		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
+
 		if (
-			quality !== null &&
-			quality < QUALITY_MIN &&
+			judged.quality !== null &&
+			judged.quality < QUALITY_MIN &&
 			(await step.do('reject-monitor-requests-v1', STORAGE_STEP, () =>
-				withCoreDb(this.env, (db) => rejectMonitorRequests(db, target.requestId, quality)),
+				withCoreDb(this.env, (db) => rejectMonitorRequests(db, target.requestId, judged.quality!)),
 			))
 		)
-			return { outcome: 'rejected', quality };
-		const owned = imageResult.value ?? (await hostImages(resource));
-		const persistenceTarget = this.persistenceTarget(target, resource.kind, owned.resourceId);
-		console.info({
-			tag: 'WORKFLOW',
-			msg: 'Starting',
-			resourceKind: resource.kind,
-			resourcePlatform: resource.resourcePlatform,
-			processing_id: instanceId,
-			target_kind: target.kind,
-		});
-		const hosted = {
-			...withHostedImages(owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource, owned.resourceId, owned.images),
-			qualityScore: quality,
-		};
-		const persistence = await step.do('persist-resolved-resource-v14', STORAGE_STEP, () =>
-			withCoreDb(this.env, async (db) => {
-				const committed = await persistResolvedResource(
-					db,
-					hosted,
-					persistenceTarget,
-					target.requestId,
-					instanceId,
-					async (contentHash) => (await this.env.R2.head(blobKey(contentHash))) !== null,
-				);
-				// Read in the step, so a replayed run reports when the write landed and its warm DB round trip.
-				return { ...committed, writtenAt: Date.now(), dbRttMs: await measureDbRtt(db).catch(() => undefined) };
-			}),
-		);
-		run.dbRttMs = persistence.dbRttMs;
-		// Another run wrote this Resource under its own id first, and this one's original was kept out: the images it
-		// hosted under the id it chose belong to no row.
-		if (owned.fresh && persistence.id !== owned.resourceId && persistence.outcome === 'kept')
-			await step.do('drop-unowned-images-v1', async () => ({
-				deleted: await deleteOwnedImages(this.env.IMAGES, resourceImageOwner(owned.resourceId).creator),
-			}));
-		run.writtenAt = persistence.writtenAt;
+			return { outcome: 'rejected', quality: judged.quality };
+
+		const { owned, hosted } = await this.stageImages(step, target, judged.resource, judged.quality, instanceId);
+		const persistenceTarget = persistenceTargetOf(target, judged.resource.kind, owned.resourceId);
+		const persistence = await this.persist(step, target, hosted, persistenceTarget, owned, instanceId, run);
 		await this.followUp(step, instanceId, hosted, persistence, persistenceTarget);
-		console.info({ tag: 'WORKFLOW', msg: 'Completed', resource_id: persistence.id, target_kind: target.kind });
 		return { outcome: 'ready', resourceId: persistence.id, revision: persistence.revision };
 	}
 
-	/**
-	 * What this run acquires; null when a newer attempt of the same upload replaced it. The stored side of a reacquisition
-	 * is read here, so adapters never touch the database; Web describes the upload.
-	 */
+	/** What this run acquires; null when a newer attempt of the same upload replaced it. */
 	private async loadInput(target: ResourceProcessingTarget, step: WorkflowStep): Promise<AcquisitionInput | null> {
 		switch (target.kind) {
 			case 'draft':
@@ -267,13 +154,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
 				);
 			case 'storedBlob': {
-				// Web owns the upload: it confirms this attempt and describes the bytes. Core only rechecks, when it commits, that the object is still ready.
 				const upload = await step.do('start-owned-pdf-attempt-v2', async () => {
 					const verified = await this.env.APP.verifyStoredBlobProcessing(target.objectId, target.requestId);
 					return verified && { contentHash: verified.contentHash, fileName: verified.fileName };
 				});
 				if (upload) return { kind: 'storedPdf', objectId: target.objectId, pdf: upload };
-				// A newer attempt of the same upload, or one Web gave up on, waits behind this lead or retries on its own.
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) =>
 						failRequests(db, target.requestId, 'Superseded by a newer upload attempt', { alone: true, retryable: false }),
@@ -284,31 +169,62 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		}
 	}
 
-	/**
-	 * Where this attempt writes. Reacquiring an existing Resource claims a fencing token, so it commits only if no newer
-	 * attempt has committed first. An upload runs one attempt at a time: an identified one writes its paper, and any
-	 * other writes the upload's file Resource. Web then files whichever it is, as for a link.
-	 */
-	private persistenceTarget(target: ResourceProcessingTarget, kind: ResourceKind, newId: string): ResourcePersistenceTarget {
-		switch (target.kind) {
-			case 'draft':
-				return { kind: 'draft', id: newId };
-			case 'reacquire':
-				return {
-					kind: 'existing',
-					resourceId: target.resourceId,
-					...(target.force ? { force: true } : {}),
-					...(target.rederive ? { rederive: true } : {}),
-				};
-			case 'storedBlob':
-				return kind === 'paper' ? { kind: 'draft', id: newId, uploadId: target.objectId } : { kind: 'upload', objectId: target.objectId };
-		}
+	/** Claims the image owner ID (with saga rollback for fresh IDs), hosts its images, and rewrites the Resource's image URLs. */
+	private async stageImages(
+		step: WorkflowStep,
+		target: ResourceProcessingTarget,
+		resource: NormalizedResource,
+		quality: number | null,
+		instanceId: string,
+	) {
+		const owned = await step.do(
+			'claim-image-owner-v1',
+			STORAGE_STEP,
+			() => withCoreDb(this.env, (db) => claimImageOwner(db, existingResource(target, resource.kind), resource)),
+			{
+				rollback: ({ output }) => rollbackFreshImages(this.env, output, instanceId),
+				rollbackConfig: STORAGE_STEP,
+			},
+		);
+		const pictured = owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource;
+		const images = await stageResourceImages(this.env, step, instanceId, resourceImageSources(pictured, owned.resourceId));
+		const hosted: PublishedSource = { ...withHostedImages(pictured, owned.resourceId, images), qualityScore: quality };
+		return { owned, hosted };
 	}
 
-	/**
-	 * What follows a published Resource. Every follow-up runs to completion even when another fails: the Resource is
-	 * published, so a lost follow-up is logged rather than failing the import that already landed.
-	 */
+	/** Commits the Resource and drops fresh images if a concurrent run won under a different Resource ID. */
+	private async persist(
+		step: WorkflowStep,
+		target: ResourceProcessingTarget,
+		hosted: PublishedSource,
+		persistenceTarget: ResourcePersistenceTarget,
+		owned: ImageOwnerClaim,
+		instanceId: string,
+		run: IngestRun,
+	) {
+		const persistence = await step.do('persist-resolved-resource-v14', STORAGE_STEP, () =>
+			withCoreDb(this.env, async (db) => {
+				const committed = await persistResolvedResource(
+					db,
+					hosted,
+					persistenceTarget,
+					target.requestId,
+					instanceId,
+					async (contentHash) => (await this.env.R2.head(blobKey(contentHash))) !== null,
+				);
+				return { ...committed, writtenAt: Date.now(), dbRttMs: await measureDbRtt(db).catch(() => undefined) };
+			}),
+		);
+		run.dbRttMs = persistence.dbRttMs;
+		run.writtenAt = persistence.writtenAt;
+		if (owned.fresh && persistence.id !== owned.resourceId && persistence.outcome === 'kept')
+			await step.do('drop-unowned-images-v1', async () => ({
+				deleted: await deleteOwnedImages(this.env.IMAGES, resourceImageOwner(owned.resourceId).creator),
+			}));
+		return persistence;
+	}
+
+	/** Best-effort post-publish fan-out: one failing does not fail the already-published Resource. */
 	private async followUp(
 		step: WorkflowStep,
 		instanceId: string,
@@ -328,15 +244,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						step,
 						resourceId,
 						revision,
-						{
-							title: hosted.title,
-							content: stringifyMarkdown(hosted.tree),
-						},
+						{ title: hosted.title, content: stringifyMarkdown(hosted.tree) },
 						instanceId,
 					),
 			},
 			{
-				// Web files each user import that asked for this Resource where its user asked.
 				name: 'save-imports',
 				when: imports.length > 0,
 				run: () =>
@@ -345,7 +257,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					}),
 			},
 			{
-				// The file Resource an identified upload replaced is gone, so its search document goes too.
 				name: 'search-sync',
 				when: true,
 				run: () =>
@@ -357,14 +268,13 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						);
 					}),
 			},
-			// Translations were already leased inside the persistence transaction; launch them without another DB round trip.
 			{
 				name: 'translations',
 				when: persistence.translations.length > 0,
 				run: () => step.do('start-resource-translations-v2', STORAGE_STEP, () => startAutomaticTranslations(persistence.translations)),
 			},
 			{
-				// A cover acquisition did not draw: the renderer was busy, or the text came from a page while the PDF is stored.
+				// Fallback cover render if acquisition skipped it (busy container or paper read from web page with stored PDF).
 				name: 'paper-page',
 				when: kindHas(persistence.kind, 'pdf') && written && !hosted.previewImageUrl,
 				run: () =>
