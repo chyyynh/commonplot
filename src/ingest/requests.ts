@@ -1,5 +1,5 @@
 // The admission ledger and its side effects: each request's lead starts the one workflow its key needs, and a sweep
-// settles timed-out leads, promotes orphaned waiters, and retries failed monitor entries.
+// settles timed-out leads and promotes orphaned waiters. A failed request is final: a run's own steps already retried.
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import {
@@ -40,10 +40,6 @@ type RequestRow = Readonly<{
 
 type RequestLead = Readonly<{ id: string; workflowId: string; params: ResourceProcessingTarget | null }>;
 
-/** Failed monitor requests wait this long, doubling per failure up to 30 days, before they are asked for again. */
-const MONITOR_RETRY = sql`interval '1 day'`;
-/** A monitor's entry that failed this often is left failed. */
-const MONITOR_RETRY_ATTEMPTS = 4;
 /** Leads quiet this long are checked against Workflows before timing out; past the hard cap they fail regardless. */
 const STALE_REQUEST = sql`interval '10 minutes'`;
 const HARD_STALE_REQUEST = sql`interval '60 minutes'`;
@@ -175,46 +171,9 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
 	});
 }
 
-/** Asks again for failed monitor entries whose wait is over, across every monitor kind. Returns the leads to start. */
-async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): Promise<RequestLead[]> {
-	const { rows: due } = await db.execute<{ targetKey: string }>(sql`
-		SELECT target_key AS "targetKey" FROM resource_requests
-		WHERE requester = 'monitor' AND status = 'failed' AND retry_after <= NOW() AND attempts < ${MONITOR_RETRY_ATTEMPTS}
-		ORDER BY retry_after LIMIT ${limit}
-	`);
-	if (!due.length) return [];
-	return db.transaction(async (tx) => {
-		const keys = [...new Set(due.map(({ targetKey }) => targetKey))];
-		await lockKeys(tx, REQUEST_LOCK, keys);
-		// Under the keys' locks: revive due failed rows and elect one lead per key that has no active lead.
-		const { rows } = await tx.execute<RequestRow>(sql`
-			WITH candidates AS (
-				SELECT id, target_key, attempts,
-				       row_number() OVER (PARTITION BY target_key ORDER BY created_at) AS rn,
-				       EXISTS (
-				           SELECT 1 FROM resource_requests lead
-				           WHERE lead.target_key = resource_requests.target_key AND lead.status = 'pending' AND lead.workflow_id IS NOT NULL
-				       ) AS has_lead
-				FROM resource_requests
-				WHERE requester = 'monitor' AND status = 'failed' AND retry_after <= NOW() AND attempts < ${MONITOR_RETRY_ATTEMPTS}
-				  AND target_key = ANY(${sql.param(keys)}::text[])
-			)
-			UPDATE resource_requests req SET
-				(status, error, retry_after, quality_score, updated_at) = ('pending', NULL, NULL, NULL, NOW()),
-				workflow_id = CASE WHEN candidates.rn = 1 AND NOT candidates.has_lead THEN 'rq-' || candidates.id::text || '-a' || candidates.attempts END
-			FROM candidates
-			WHERE req.id = candidates.id
-			RETURNING req.id::text, req.target_key AS "targetKey", req.requester, req.url, req.stored_object_id::text AS "storedObjectId",
-			          req.resource_id::text AS "resourceId", req.hints, req.workflow_id AS "workflowId", req.status
-		`);
-		return rows.filter((row) => row.workflowId).map(toLead);
-	});
-}
-
 /**
  * Fails the lead and every request waiting on its key, or only the lead when `alone`. A request whose Resource is
- * already written is fulfilled instead. A monitor request is asked for again after a wait, whatever the error; any other
- * gives up. A lead that already settled changes nothing.
+ * already written is fulfilled instead. A lead that already settled changes nothing.
  */
 export async function failRequests(db: NodePgDatabase, requestId: string, error: string, alone = false) {
 	await db.transaction(async (tx) => {
@@ -223,8 +182,7 @@ export async function failRequests(db: NodePgDatabase, requestId: string, error:
 		await tx.execute(sql`
 		UPDATE resource_requests SET
 			status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
-			attempts = attempts + 1, error = LEFT(${error}, 500), updated_at = NOW(),
-			retry_after = CASE WHEN requester = 'monitor' THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
+			error = LEFT(${error}, 500), updated_at = NOW()
 		WHERE status = 'pending'
 		  AND (id = ${requestId}::uuid OR (
 			${!alone}::boolean AND target_key = ${key}
@@ -246,7 +204,7 @@ export async function rejectMonitorRequests(db: NodePgDatabase, requestId: strin
 		const { rows } = await tx.execute<{ rejected: boolean }>(sql`
 			WITH rejected AS (
 				UPDATE resource_requests SET
-					status = 'rejected', quality_score = ${quality}::real, attempts = attempts + 1, updated_at = NOW()
+					status = 'rejected', quality_score = ${quality}::real, updated_at = NOW()
 				WHERE target_key = ${key} AND status = 'pending'
 				  AND NOT EXISTS (
 					SELECT 1 FROM resource_requests other
@@ -300,10 +258,8 @@ async function failStaleLeads(db: NodePgDatabase, limit: number): Promise<number
 			)
 			UPDATE resource_requests SET
 				status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
-				attempts = attempts + 1,
 				error = 'Acquisition timed out',
-				updated_at = NOW(),
-				retry_after = CASE WHEN requester = 'monitor' THEN NOW() + ${MONITOR_RETRY} * LEAST(power(2, attempts), 30) END
+				updated_at = NOW()
 			WHERE status = 'pending' AND target_key IN (SELECT target_key FROM timed_out)
 			RETURNING id::text
 		`);
@@ -331,7 +287,7 @@ async function promoteOrphanRequests(db: NodePgDatabase, limit: number): Promise
 		);
 		const { rows } = await tx.execute<RequestRow>(sql`
 			UPDATE resource_requests req SET
-				workflow_id = 'rq-' || req.id::text || '-a' || req.attempts,
+				workflow_id = 'rq-' || req.id::text || '-a0',
 				updated_at = NOW()
 			WHERE req.id = ANY(${sql.param(orphans.map(({ id }) => id))}::uuid[])
 			  AND req.status = 'pending' AND req.workflow_id IS NULL
@@ -360,8 +316,7 @@ export async function admitRequests(db: NodePgDatabase, requests: readonly Resou
 }
 
 /**
- * Crosses the discovery -> Resource boundary for every monitor. A monitor asks for each URL once; retries of failed
- * entries are handled uniformly by `reviveFailedMonitorRequests`.
+ * Crosses the discovery -> Resource boundary for every monitor. A monitor asks for each URL once, whatever came of it.
  */
 export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string, drafts: SourceResourceDraft[]) {
 	const seen = new Set<string>();
@@ -424,20 +379,17 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 }
 
 /**
- * Cron sweep: fails leads silent past the timeout (no control-plane polling), promotes waiting requests left without
- * a lead, and revives failed monitor entries whose wait is over.
+ * Cron sweep: fails leads silent past the timeout and promotes waiting requests left without a lead.
  */
 export async function reconcileRequests(db: NodePgDatabase) {
 	const timedOut = await failStaleLeads(db, SWEEP_BATCH);
 	const promoted = await promoteOrphanRequests(db, SWEEP_BATCH);
-	const revived = await reviveFailedMonitorRequests(db, SWEEP_BATCH);
-	await startLeads(db, [...promoted, ...revived]);
-	if (timedOut || promoted.length || revived.length)
+	await startLeads(db, promoted);
+	if (timedOut || promoted.length)
 		console.info({
 			tag: 'REQUEST',
 			msg: 'Request sweep',
 			timed_out: timedOut,
 			promoted: promoted.length,
-			revived: revived.length,
 		});
 }
