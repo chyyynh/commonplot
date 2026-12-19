@@ -80,7 +80,7 @@ flowchart LR
 
 - **One intake.** Monitors, user imports, resyncs and linked subjects all go
   through `admitRequests`. Requests for the same target share one acquisition;
-  a monitor's failed request is retried after a doubling wait (`retry_after`).
+  a run retries its own steps, and a request that still fails is final.
 - **The original first.** The Workflow writes the original and the
   derivations it needs in one transaction, so a written Resource always has its
   pending work recorded. A derivation that fails records `retry_at`; the cron

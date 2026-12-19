@@ -29,6 +29,8 @@ import { failureReason, translateContent, type TranslatedContent } from './trans
 type Derivation = Readonly<{ kind: 'entities'; lang: '' } | { kind: 'translation'; lang: ContentTranslationLang }>;
 /** A claimed derivation run; `(resourceId, kind, lang, revision, attempts)` uniquely names its Workflow instance. */
 type DerivationRun = Derivation & Readonly<{ resourceId: string; revision: number; attempts: number }>;
+/** A claimed background content translation ready to launch in `AutomaticTranslationWorkflow`. */
+export type TranslationRun = Extract<DerivationRun, { kind: 'translation' }>;
 /** What entity extraction reads from a stored original. */
 type DerivationSource = Readonly<{ title: string | null; content: string }>;
 
@@ -63,32 +65,22 @@ const TRANSLATABLE_KINDS = RESOURCE_KIND_NAMES.filter(isTranslatableKind);
 const RUN_COLUMNS = sql`derivation.resource_id::text AS "resourceId", derivation.kind, derivation.lang,
 	derivation.revision, derivation.attempts`;
 
-/** Shared `ON CONFLICT` clause for leasing a translation row unless an active lease for the same revision holds it. */
-const LEASE_TRANSLATION_UPSERT_SQL = sql`ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
-		(revision, status, retry_at, error, updated_at) =
-		(EXCLUDED.revision, 'pending', EXCLUDED.retry_at, NULL, NOW()),
-		attempts = CASE WHEN current.revision = EXCLUDED.revision THEN current.attempts + 1 ELSE 1 END,
-		${KEEP_TEXT_OF_SAME_REVISION_SQL}
-	WHERE current.revision <> EXCLUDED.revision
-	   OR current.status = 'failed'
-	   OR (current.status = 'pending' AND (current.retry_at IS NULL OR current.retry_at <= NOW()))`;
-
 /**
- * In the transaction that writes an original: opens `entities` and any translations it needs (automatic ones and any
- * language a reader already paid for); obsolete derivations for an existing row were already pruned by the write's
- * clear CTE. Inline `entities` gets a `DERIVATION_LEASE` grace window before the sweep retries it; translations are
- * due immediately.
+ * In the transaction that commits a Resource: opens `entities` (when written) and leases any translations it needs
+ * (automatic ones and, on a rewrite, any language a reader already paid for) so `followUp` starts their Workflows
+ * directly without a second DB round trip.
  */
 export async function syncDerivations(
 	tx: NodePgDatabase,
 	resourceId: string,
 	automaticLangs: readonly ContentTranslationLang[],
 	translatableLangs: readonly ContentTranslationLang[],
-	existing: boolean,
+	{ written, existing }: { written: boolean; existing: boolean },
 ) {
-	const { rows } = await tx.execute<{ kind: Derivation['kind']; lang: string }>(sql`
+	const { rows } = await tx.execute<DerivationRun>(sql`
 		WITH required AS (
 			SELECT 'entities'::text AS kind, ''::text AS lang
+			WHERE ${written}::boolean
 			UNION
 			SELECT 'translation', lang
 			FROM resources resource
@@ -98,38 +90,46 @@ export async function syncDerivations(
 			UNION
 			SELECT 'translation', existing.lang
 			FROM resource_derivations existing
-			WHERE ${existing}::boolean AND existing.resource_id = ${resourceId}::uuid
+			WHERE ${written && existing}::boolean AND existing.resource_id = ${resourceId}::uuid
 			  AND existing.kind = 'translation' AND existing.lang = ANY(${sql.param([...translatableLangs])}::text[])
 		)
 		INSERT INTO resource_derivations AS current (resource_id, kind, lang, revision, status, attempts, retry_at, error, updated_at)
-		SELECT resource.id, required.kind, required.lang, resource.revision, 'pending', 0,
-		       CASE WHEN required.kind = 'translation' THEN NOW() ELSE NOW() + ${DERIVATION_LEASE} END, NULL, NOW()
+		SELECT resource.id, required.kind, required.lang, resource.revision, 'pending',
+		       CASE WHEN required.kind = 'translation' THEN 1 ELSE 0 END,
+		       CASE WHEN required.kind = 'translation' THEN NOW() + ${TRANSLATION_LEASE} ELSE NOW() + ${DERIVATION_LEASE} END,
+		       NULL, NOW()
 		FROM resources resource JOIN required ON true
 		WHERE resource.id = ${resourceId}::uuid
 		ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
-			(revision, status, attempts, retry_at, error, updated_at) =
-			(EXCLUDED.revision, 'pending', 0, EXCLUDED.retry_at, NULL, NOW()),
+			(revision, status, retry_at, error, updated_at) =
+			(EXCLUDED.revision, 'pending', EXCLUDED.retry_at, NULL, NOW()),
+			attempts = CASE
+				WHEN EXCLUDED.kind = 'entities' THEN 0
+				WHEN current.revision = EXCLUDED.revision THEN current.attempts + 1
+				ELSE 1
+			END,
 			${KEEP_TEXT_OF_SAME_REVISION_SQL}
 		WHERE current.revision <> EXCLUDED.revision
 		   OR current.status = 'failed'
 		   OR (current.status = 'pending' AND (current.retry_at IS NULL OR current.retry_at <= NOW()))
-		RETURNING kind, lang
+		RETURNING resource_id::text AS "resourceId", kind, lang, revision, attempts
 	`);
 	return {
-		deriveEntities: rows.some((row) => row.kind === 'entities'),
-		pendingTranslations: rows.flatMap((row) => (row.kind === 'translation' ? [row.lang as ContentTranslationLang] : [])),
+		deriveEntities: written && rows.some((row) => row.kind === 'entities'),
+		translations: rows.filter((row): row is TranslationRun => row.kind === 'translation'),
 	};
 }
 
-/** Pending derivations for `revision` (inline entities and due translations), read on persistence replay. */
-export async function pendingDerivations(tx: NodePgDatabase, resourceId: string, revision: number) {
-	const { rows } = await tx.execute<{ kind: Derivation['kind']; lang: string }>(sql`
-		SELECT kind, lang FROM resource_derivations
+/** Pending derivations for `revision` (inline entities when written, and leased translations), read on persistence replay. */
+export async function pendingDerivations(tx: NodePgDatabase, resourceId: string, revision: number, written: boolean) {
+	const { rows } = await tx.execute<DerivationRun>(sql`
+		SELECT resource_id::text AS "resourceId", kind, lang, revision, attempts
+		FROM resource_derivations
 		WHERE resource_id = ${resourceId}::uuid AND revision = ${revision} AND status = 'pending'
 	`);
 	return {
-		deriveEntities: rows.some((row) => row.kind === 'entities'),
-		pendingTranslations: rows.flatMap((row) => (row.kind === 'translation' ? [row.lang as ContentTranslationLang] : [])),
+		deriveEntities: written && rows.some((row) => row.kind === 'entities'),
+		translations: rows.filter((row): row is TranslationRun => row.kind === 'translation'),
 	};
 }
 
@@ -283,11 +283,17 @@ function derivationInstance({ resourceId, revision, attempts, ...derivation }: D
 }
 
 /** Deterministic Workflow instance for a background content translation run under its own native concurrency limit. */
-function translationInstance({ resourceId, revision, attempts, lang }: Extract<DerivationRun, { kind: 'translation' }>) {
+function translationInstance({ resourceId, revision, attempts, lang }: TranslationRun) {
 	return {
 		id: `rd-${resourceId}-translation-${lang}-r${revision}-a${attempts}`,
 		params: { resourceId, revision, lang } satisfies AutomaticTranslationPayload,
 	};
+}
+
+/** Launches already-leased background translations in `AutomaticTranslationWorkflow`; starting one twice is a no-op. */
+export async function startAutomaticTranslations(runs: readonly TranslationRun[]) {
+	if (!runs.length) return;
+	await createInstances(coreExports.AutomaticTranslationWorkflow, runs.map(translationInstance));
 }
 
 /** Background automatic content translation, capped natively by `AutomaticTranslationWorkflow`'s concurrency limit. */
@@ -372,42 +378,13 @@ export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
 		RETURNING ${RUN_COLUMNS}
 	`);
 	if (!due.length) return;
-	const translations = due.filter((run): run is Extract<DerivationRun, { kind: 'translation' }> => run.kind === 'translation');
+	const translations = due.filter((run): run is TranslationRun => run.kind === 'translation');
 	const others = due.filter((run) => run.kind !== 'translation');
 	await Promise.all([
 		others.length ? createInstances(coreExports.ResourceDerivationWorkflow, others.map(derivationInstance)) : undefined,
-		translations.length ? createInstances(coreExports.AutomaticTranslationWorkflow, translations.map(translationInstance)) : undefined,
+		startAutomaticTranslations(translations),
 	]);
 	console.info({ tag: 'DERIVATION', msg: 'Derivation sweep', started: due.length });
-}
-
-/** Leases and starts every due content translation for `resourceId` in one query and one Workflow batch. */
-export async function admitPendingTranslations(db: NodePgDatabase, resourceId: string, automaticLangs: readonly ContentTranslationLang[]) {
-	const { rows: claimed } = await db.execute<Extract<DerivationRun, { kind: 'translation' }>>(sql`
-		WITH due AS (
-			SELECT lang FROM resource_derivations
-			WHERE resource_id = ${resourceId}::uuid
-			  AND kind = 'translation' AND status = 'pending' AND (retry_at IS NULL OR retry_at <= NOW())
-			UNION
-			SELECT lang
-			FROM resources resource
-			LEFT JOIN resource_content original ON original.resource_id = resource.id
-			CROSS JOIN unnest(${sql.param([...automaticLangs])}::text[]) AS lang
-			WHERE resource.id = ${resourceId}::uuid
-			  AND ${AUTOMATIC_CONTENT_TRANSLATION_SQL}
-		)
-		INSERT INTO resource_derivations AS current
-			(resource_id, kind, lang, revision, status, attempts, retry_at, error, updated_at)
-		SELECT resource.id, 'translation', due.lang, resource.revision, 'pending', 1,
-		       NOW() + ${TRANSLATION_LEASE}, NULL, NOW()
-		FROM resources resource JOIN due ON true
-		WHERE resource.id = ${resourceId}::uuid
-		${LEASE_TRANSLATION_UPSERT_SQL}
-		RETURNING resource_id::text AS "resourceId", kind, lang, revision, attempts
-	`);
-	if (!claimed.length) return 0;
-	await createInstances(coreExports.AutomaticTranslationWorkflow, claimed.map(translationInstance));
-	return claimed.length;
 }
 
 /** A reader's request for a stored Resource's content in `lang`; the app Worker bills it when `admitted`. */
@@ -445,7 +422,14 @@ export async function requestContentTranslation(env: CoreEnv, resourceId: string
 				  AND candidate."originalLang" <> ${lang}
 				  AND candidate."originalLang" NOT LIKE ${`${lang}-%`}
 				  AND NOT COALESCE(candidate.status = 'done' AND candidate."hasContent", false)
-				${LEASE_TRANSLATION_UPSERT_SQL}
+				ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
+					(revision, status, retry_at, error, updated_at) =
+					(EXCLUDED.revision, 'pending', EXCLUDED.retry_at, NULL, NOW()),
+					attempts = CASE WHEN current.revision = EXCLUDED.revision THEN current.attempts + 1 ELSE 1 END,
+					${KEEP_TEXT_OF_SAME_REVISION_SQL}
+				WHERE current.revision <> EXCLUDED.revision
+				   OR current.status = 'failed'
+				   OR (current.status = 'pending' AND (current.retry_at IS NULL OR current.retry_at <= NOW()))
 				RETURNING attempts
 			)
 			SELECT candidate.kind, candidate."originalLang", candidate.revision, candidate.characters,

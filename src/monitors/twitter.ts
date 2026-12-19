@@ -81,11 +81,7 @@ async function ownPosts(handle: string, since: number) {
 			else if (post.author.screen_name.trim().toLowerCase() !== handle) counts.skipped++;
 			else if (post.created_timestamp <= since) reachedSince = true;
 			else if (post.replying_to) counts.replies++;
-			else
-				drafts.push({
-					url: `https://x.com/i/status/${post.id}`,
-					sourceHints: { publishedDate: new Date(post.created_timestamp * 1000).toISOString() },
-				});
+			else drafts.push({ url: `https://x.com/i/status/${post.id}` });
 		}
 		cursor = page.cursor?.bottom?.trim() || null;
 		if (reachedSince || !cursor || !page.results.length) break;

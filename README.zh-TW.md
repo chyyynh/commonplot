@@ -77,8 +77,8 @@ flowchart LR
 ```
 
 - **只有一個收件口。** monitor、使用者匯入、resync 和連到的主題都經過
-  `admitRequests`。同一個目標的要求共用一次抓取；monitor 的要求失敗後，
-  等待時間加倍再重試（`retry_after`）。
+  `admitRequests`。同一個目標的要求共用一次抓取；每個步驟會自己重試，
+  還是失敗就不再抓。
 - **先寫原文。** Workflow 在同一個 transaction 寫入原文和它需要的衍生資料，
   所以寫好的 Resource 一定記著還有哪些待做。衍生資料失敗會記 `retry_at`，
   cron 再用 `ResourceDerivationWorkflow` 補做。

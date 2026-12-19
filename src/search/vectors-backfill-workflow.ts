@@ -1,51 +1,35 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import { sql } from 'drizzle-orm';
 import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
-import { syncSearchDocuments } from './search-index';
 
-const BACKFILL_PAGE_SIZE = 50;
-/** An optional UUID range `(after, through]`, so several instances can split the corpus. */
-type BackfillParams = { after?: string; through?: string };
-const PAGE_STEP_OPTIONS = { retries: { limit: 5, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
+/** The most messages one `sendBatch` takes. */
+const PAGE_SIZE = 100;
+/** About how long the queue's consumer takes to write a page, so a new Resource never waits behind the whole corpus. */
+const PAGE_INTERVAL = '30 seconds';
+const PAGE_STEP_OPTIONS = { retries: { limit: 5, delay: '10 seconds', backoff: 'exponential' }, timeout: '60 seconds' } as const;
 
-/**
- * Writes every searchable Resource's vectors in UUID order, a page per step. A Resource that changed
- * while its page was written goes to the sync queue, whose consumer writes its current snapshot.
- */
-export class CorpusVectorsBackfillWorkflow extends WorkflowEntrypoint<CoreEnv, BackfillParams> {
-	async run(event: WorkflowEvent<BackfillParams>, step: WorkflowStep) {
-		const through = event.payload.through ?? null;
-		let cursor: string | null = event.payload.after ?? null;
-		let written = 0;
-		let requeued = 0;
-		let pages = 0;
-		while (true) {
-			const page: { cursor: string | null; written: number; requeued: number } = await step.do(
-				`backfill-page-${pages}`,
-				PAGE_STEP_OPTIONS,
-				() =>
-					withCoreDb(this.env, async (db) => {
-						const { rows } = await db.execute<{ id: string }>(sql`
-							SELECT resource.id::text FROM resources resource
-							WHERE ${READABLE_ORIGINAL_SQL}
-							  AND (${cursor}::uuid IS NULL OR resource.id > ${cursor}::uuid)
-							  AND (${through}::uuid IS NULL OR resource.id <= ${through}::uuid)
-							ORDER BY resource.id
-							LIMIT ${BACKFILL_PAGE_SIZE}
-						`);
-						const ids = rows.map((row) => row.id);
-						const { written, changed } = await syncSearchDocuments(this.env, db, ids);
-						if (changed.length)
-							await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch(changed.map((resourceId) => ({ body: { resourceId } })));
-						return { cursor: ids.at(-1) ?? null, written, requeued: changed.length };
-					}),
-			);
-			if (!page.cursor) break;
-			cursor = page.cursor;
-			written += page.written;
-			requeued += page.requeued;
-			pages++;
+/** Queues every searchable Resource in UUID order, a page per step, for the sync queue's consumer to write its vectors. */
+export class CorpusVectorsBackfillWorkflow extends WorkflowEntrypoint<CoreEnv> {
+	async run(_event: WorkflowEvent<unknown>, step: WorkflowStep) {
+		let cursor: string | null = null;
+		let queued = 0;
+		for (let page = 0; ; page++) {
+			const sent: { cursor: string | null; queued: number } = await step.do(`queue-page-${page}`, PAGE_STEP_OPTIONS, async () => {
+				const { rows } = await withCoreDb(this.env, (db) =>
+					db.execute<{ id: string }>(sql`
+						SELECT resource.id::text FROM resources resource
+						WHERE ${READABLE_ORIGINAL_SQL} AND (${cursor}::uuid IS NULL OR resource.id > ${cursor}::uuid)
+						ORDER BY resource.id
+						LIMIT ${PAGE_SIZE}
+					`),
+				);
+				if (rows.length) await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch(rows.map(({ id }) => ({ body: { resourceId: id } })));
+				return { cursor: rows.at(-1)?.id ?? null, queued: rows.length };
+			});
+			queued += sent.queued;
+			if (sent.queued < PAGE_SIZE) return { queued };
+			cursor = sent.cursor;
+			await step.sleep(`pace-page-${page}`, PAGE_INTERVAL);
 		}
-		return { pages, written, requeued };
 	}
 }

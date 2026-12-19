@@ -50,7 +50,7 @@ function bodyWithoutTitle(tree: Root, title: string): Root {
  */
 export function normalizeAcquiredResource(resource: AcquiredResource, hints?: SourceHints) {
 	const title = resource.title?.trim() || null;
-	const summary = resource.summary?.trim() || hints?.summary?.trim() || null;
+	const summary = resource.summary?.trim() || null;
 	if (RESOURCE_KINDS[resource.kind].titled ? !title : title !== null || summary !== null) {
 		throw new NonRetryableError('An untitled kind has no title or summary; every other Resource requires a title');
 	}

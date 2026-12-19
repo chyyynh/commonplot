@@ -6,44 +6,31 @@ import { syncSearchDocuments } from './search-index';
 const ResourceSearchSyncMessageSchema = z.object({ resourceId: z.uuid().toLowerCase() });
 
 /**
- * Write or delete each queued Resource's vectors, acknowledging only a snapshot that is still current.
+ * Writes or deletes each queued Resource's vectors. This is all that writes the index, one batch at a time
+ * (`maxConcurrency`), and whatever changes a Resource queues it after its commit: the last sync reads its last state.
  */
 export async function consumeSearchSyncBatch(env: CoreEnv, batch: MessageBatch<unknown>): Promise<void> {
-	const pending = new Map<string, Message<unknown>[]>();
+	const ids = new Set<string>();
 	for (const message of batch.messages) {
 		const input = ResourceSearchSyncMessageSchema.safeParse(message.body);
-		if (!input.success) {
+		if (input.success) ids.add(input.data.resourceId);
+		else {
 			console.warn({ tag: 'CORPUS_VECTORS', msg: 'Invalid resource sync message', message_id: message.id });
 			message.ack();
-			continue;
 		}
-		const messages = pending.get(input.data.resourceId) ?? [];
-		messages.push(message);
-		pending.set(input.data.resourceId, messages);
 	}
-	if (!pending.size) return;
-	const retry = (resourceId: string, error: unknown) => {
-		const messages = pending.get(resourceId)!;
+	if (!ids.size) return;
+	try {
+		await withCoreDb(env, (db) => syncSearchDocuments(env, db, [...ids]));
+	} catch (error) {
+		// One embedding call covers the batch, so a failure retries every Resource in it.
 		console.error({
 			tag: 'CORPUS_VECTORS',
 			msg: 'Resource sync failed',
-			resource_id: resourceId,
-			attempt: Math.max(...messages.map((message) => message.attempts)),
+			resource_ids: [...ids],
+			attempt: Math.max(...batch.messages.map((message) => message.attempts)),
 			error: errorMessage(error),
 		});
-		for (const message of messages) message.retry();
-	};
-	const ids = [...pending.keys()];
-	try {
-		// One embedding call covers the batch, so a failure retries every Resource in it. Another consumer may have
-		// written a newer snapshot first: retry from Postgres instead of acknowledging a stale write or deletion.
-		const { changed } = await withCoreDb(env, (db) => syncSearchDocuments(env, db, ids));
-		for (const resourceId of ids) {
-			if (changed.includes(resourceId)) retry(resourceId, new Error('Resource changed during search sync'));
-			else for (const message of pending.get(resourceId)!) message.ack();
-		}
-	} catch (error) {
-		// A message already settled ignores a second ack or retry.
-		for (const resourceId of ids) retry(resourceId, error);
+		batch.retryAll();
 	}
 }

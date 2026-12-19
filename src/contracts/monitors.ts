@@ -6,8 +6,6 @@
 /** A feed (RSS, Atom or JSON Feed) by its URL, or a YouTube channel or an X account by its `entity_identities` account. */
 export const MONITOR_KINDS = ['feed', 'youtube', 'twitter'] as const;
 export type MonitorKind = (typeof MONITOR_KINDS)[number];
-/** Kinds whose check lists an entry once: a search window that only moves forward, where a feed lists its entries on every check. */
-export const LIST_ONCE_MONITOR_KINDS: readonly MonitorKind[] = ['twitter'];
 
 /**
  * A monitor's entry whose quality scores below this is not kept, and the public feed does not list what scored below it

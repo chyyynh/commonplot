@@ -8,7 +8,7 @@ import type { NormalizedResource } from '../acquire/normalize';
 import type { AcquisitionInput } from '../acquire/types';
 import { numberBlocks } from '../contracts/block-ids';
 import { type HostedPreview, normalizedResourceImageUrl } from '../contracts/image-mapping';
-import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
+import { AUTOMATIC_TRANSLATION_LANGS, CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
 import { clipExcerpt, excerptOf, stringifyMarkdown } from '../contracts/markdown';
 import { canonicalPaperUrl, paperIdentifiersFromIdentity } from '../contracts/paper-identity';
 import { ResourceIdentifiersSchema } from '../contracts/resource';
@@ -430,15 +430,13 @@ export async function persistResolvedResource(
 			await tx.execute(sql`DELETE FROM resources WHERE id = ${target.uploadId}::uuid AND stored_object_id = ${target.uploadId}::uuid`);
 		const stored = written ?? claim.root!;
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
-		const synced = written
-			? await syncDerivations(
-					tx,
-					claim.resourceId,
-					AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
-					CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
-					claim.root !== null,
-				)
-			: { deriveEntities: false, pendingTranslations: [] as ContentTranslationLang[] };
+		const synced = await syncDerivations(
+			tx,
+			claim.resourceId,
+			AUTOMATIC_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
+			CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(stored, lang)),
+			{ written: written !== null, existing: claim.root !== null },
+		);
 		return {
 			...stored,
 			outcome: claim.outcome,
@@ -476,10 +474,7 @@ async function committedPersistence(tx: NodePgDatabase, requestId: string, runId
 		JOIN resource_requests settled ON settled.target_key = lead.target_key AND settled.updated_at = lead.updated_at
 		WHERE lead.id = ${requestId}::uuid AND settled.status = 'fulfilled' AND settled.requester = 'user'
 	`);
-	const open =
-		outcome === 'written'
-			? await pendingDerivations(tx, stored.id, stored.revision)
-			: { deriveEntities: false, pendingTranslations: [] as ContentTranslationLang[] };
+	const open = await pendingDerivations(tx, stored.id, stored.revision, outcome === 'written');
 	console.info({ tag: 'PERSIST', msg: 'Replayed a committed write', resource_id: stored.id, run_id: runId, outcome });
 	return {
 		...stored,
