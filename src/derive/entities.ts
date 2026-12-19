@@ -130,11 +130,9 @@ async function mergeEntities(db: NodePgDatabase, loserId: string, winnerId: stri
 				INSERT INTO entity_aliases (normalized, entity_id, written)
 				SELECT normalized, ${winner}, written FROM entity_aliases WHERE entity_id = ${loser}
 				ON CONFLICT (normalized, entity_id) DO NOTHING
-			), moved_redirects AS (
-				UPDATE entity_redirects SET entity_id = ${winner} WHERE entity_id = ${loser}
 			)
-			INSERT INTO entity_redirects (short_id, entity_id)
-			SELECT short_id, ${winner} FROM entities WHERE id = ${loser}
+			UPDATE entities winner SET former_short_ids = winner.former_short_ids || loser.former_short_ids || loser.short_id::text
+			FROM entities loser WHERE winner.id = ${winner} AND loser.id = ${loser}
 		`);
 		await tx.execute(sql`DELETE FROM entities WHERE id = ${loser}`);
 		return true;
