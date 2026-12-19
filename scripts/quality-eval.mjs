@@ -14,12 +14,13 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import pg from 'pg';
 import { stringifyMarkdown } from '../src/contracts/markdown.ts';
-import { MONITOR_QUALITY_MIN, QUALITY_QUESTION, qualityState } from '../src/judge/quality-criteria.ts';
+import { QUALITY_MIN } from '../src/contracts/monitors.ts';
+import { QUALITY_QUESTION, qualityState } from '../src/judge/quality-criteria.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const gold = JSON.parse(readFileSync(join(root, 'scripts/quality-gold.json'), 'utf8'));
 const CONCURRENCY = 8;
-const THRESHOLDS = [0.2, 0.25, MONITOR_QUALITY_MIN, 0.35, 0.4, 0.5];
+const THRESHOLDS = [0.2, 0.25, QUALITY_MIN, 0.35, 0.4, 0.5];
 
 const client = new pg.Client({
 	connectionString: process.env.DATABASE_URL,
@@ -81,7 +82,7 @@ for (const threshold of THRESHOLDS) {
 	const lost = saves.filter(({ score }) => score < threshold).length;
 	const kept = skips.filter(({ score }) => score >= threshold).length;
 	console.info(
-		`below ${threshold}${threshold === MONITOR_QUALITY_MIN ? ' (current)' : ''}: ${lost}/${saves.length} saves kept out, ${kept}/${skips.length} skips let in`,
+		`below ${threshold}${threshold === QUALITY_MIN ? ' (current)' : ''}: ${lost}/${saves.length} saves kept out, ${kept}/${skips.length} skips let in`,
 	);
 }
 const byScore = (a, b) => a.score - b.score;

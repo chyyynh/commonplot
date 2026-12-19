@@ -6,13 +6,13 @@ import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
+import { QUALITY_MIN } from '../contracts/monitors';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { kindHas, type ResourceKind } from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
 import { blobKey } from '../contracts/storage-keys';
 import { admitPendingTranslations, deriveEntities } from '../derive/workflow';
 import { stageJudge } from '../judge';
-import { MONITOR_QUALITY_MIN } from '../judge/quality-criteria';
 import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
@@ -157,8 +157,10 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		// Monitor entries judge before hosting images so rejected entries store none; non-monitor requests overlap the
 		// single Jev judge pass with image hosting, dropping any speculative fresh images if the page is rejected.
 		const earlyImagesP = target.requester === 'monitor' ? null : hostImages(raw);
+		// What a post points at is scored too, since the feed lists it like any entry; what a user asked for is theirs to judge.
+		const scored = target.requester === 'monitor' || target.requester === 'subject';
 		const [judgeResult, imageResult] = await Promise.allSettled([
-			stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId),
+			stageJudge(this.env, step, raw, { identify: unidentified, quality: scored }, instanceId),
 			earlyImagesP,
 		]);
 		if (judgeResult.status === 'rejected') {
@@ -180,7 +182,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			boilerplateRemoved,
 		});
 		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
-		if (quality !== null && quality < MONITOR_QUALITY_MIN && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
+		if (quality !== null && quality < QUALITY_MIN && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
 			return { outcome: 'rejected', quality };
 		const owned = imageResult.value ?? (await hostImages(resource));
 		const persistenceTarget = this.persistenceTarget(target, resource.kind, owned.resourceId);
@@ -261,7 +263,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		quality: number,
 	) {
 		const monitors = await step.do('judge-monitor-requests-v2', STORAGE_STEP, () =>
-			withCoreDb(this.env, (db) => judgeMonitorRequests(db, target.requestId, quality, MONITOR_QUALITY_MIN)),
+			withCoreDb(this.env, (db) => judgeMonitorRequests(db, target.requestId, quality, QUALITY_MIN)),
 		);
 		if (!monitors.length) return false;
 		if (subjectUrl)
