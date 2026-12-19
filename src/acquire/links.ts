@@ -47,8 +47,8 @@ function isResourceLink(link: ResolvedResourceUrl): boolean {
 }
 
 /**
- * The distinct Resources an original links to, in reading order. Links to the Resource itself and to its
- * subject are left out: the subject is already its own relation.
+ * The distinct Resources an original links to, in reading order. Links to `excluded` are left out: the
+ * Resource itself, and the subject it is attached to, which is already its own relation.
  */
 export function resourceLinks(tree: Root, excluded: readonly (string | null)[]): ResolvedResourceUrl[] {
 	const seen = new Set(excluded.filter((url) => url !== null));

@@ -38,15 +38,13 @@ const KEEP_TEXT_OF_SAME_REVISION_SQL = sql`title = CASE WHEN current.revision = 
 			tree = CASE WHEN current.revision = EXCLUDED.revision THEN current.tree END`;
 
 /**
- * Monitor discoveries, and the subjects their carriers point at, translate in full into the automatic languages at the
- * operator's cost. Everything else translates its content only when a reader asks for it.
+ * Monitor discoveries translate in full into the automatic languages at the operator's cost. Everything else translates its content only when a reader asks for it.
  */
 const AUTOMATIC_CONTENT_TRANSLATION_SQL = sql`(
 	EXISTS (
 		SELECT 1 FROM resource_requests discovery
 		WHERE discovery.requester = 'monitor' AND discovery.status = 'fulfilled'
-		  AND (discovery.resource_id = resource.id
-		       OR discovery.resource_id IN (SELECT carrier.id FROM resources carrier WHERE carrier.subject_resource_id = resource.id))
+		  AND discovery.resource_id = resource.id
 	)
 	AND COALESCE(original.characters, 0) <= ${MAX_AUTOMATIC_CONTENT_CHARACTERS}
 )`;

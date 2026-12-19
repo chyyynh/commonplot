@@ -27,8 +27,8 @@ const RequestTargetSchema = z.discriminatedUnion('kind', [StoredBlobTargetSchema
 
 export type RequestTarget = z.infer<typeof RequestTargetSchema>;
 
-/** Who asked for a Resource: a monitor, a carrier for its subject, a user's import or upload, or a resync. */
-const REQUESTERS = ['monitor', 'subject', 'user', 'resync'] as const;
+/** Who asked for a Resource: a monitor, a user's import or upload, or a resync. */
+const REQUESTERS = ['monitor', 'user', 'resync'] as const;
 
 const lead = { requestId: z.uuid(), requester: z.enum(REQUESTERS) };
 

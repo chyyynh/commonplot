@@ -25,7 +25,7 @@ import {
 	type ResourcePersistenceTarget,
 	writePaperPage,
 } from '../store/resources';
-import { admitRequests, enqueueMonitorDrafts, failRequests, judgeMonitorRequests } from './requests';
+import { failRequests, judgeMonitorRequests } from './requests';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
 function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
@@ -157,10 +157,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		// Monitor entries judge before hosting images so rejected entries store none; non-monitor requests overlap the
 		// single Jev judge pass with image hosting, dropping any speculative fresh images if the page is rejected.
 		const earlyImagesP = target.requester === 'monitor' ? null : hostImages(raw);
-		// What a post points at is scored too, since the feed lists it like any entry; what a user asked for is theirs to judge.
-		const scored = target.requester === 'monitor' || target.requester === 'subject';
 		const [judgeResult, imageResult] = await Promise.allSettled([
-			stageJudge(this.env, step, raw, { identify: unidentified, quality: scored }, instanceId),
+			stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId),
 			earlyImagesP,
 		]);
 		if (judgeResult.status === 'rejected') {
@@ -182,7 +180,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			boilerplateRemoved,
 		});
 		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
-		if (quality !== null && quality < QUALITY_MIN && (await this.rejectForMonitors(target, step, resource.subjectUrl, quality)))
+		// A user or a resync waiting for the same page keeps it.
+		if (
+			quality !== null &&
+			quality < QUALITY_MIN &&
+			(await step.do('judge-monitor-requests-v3', STORAGE_STEP, () =>
+				withCoreDb(this.env, (db) => judgeMonitorRequests(db, target.requestId, quality, QUALITY_MIN)),
+			))
+		)
 			return { outcome: 'rejected', quality };
 		const owned = imageResult.value ?? (await hostImages(resource));
 		const persistenceTarget = this.persistenceTarget(target, resource.kind, owned.resourceId);
@@ -198,7 +203,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			...withHostedImages(owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource, owned.resourceId, owned.images),
 			qualityScore: quality,
 		};
-		const persistence = await step.do('persist-resolved-resource-v12', STORAGE_STEP, () =>
+		const persistence = await step.do('persist-resolved-resource-v13', STORAGE_STEP, () =>
 			withCoreDb(this.env, async (db) => {
 				const committed = await persistResolvedResource(
 					db,
@@ -252,30 +257,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	}
 
 	/**
-	 * Records a monitor entry's score; true when it is kept out: an entry a reader would not save, unless someone besides
-	 * monitors asked for it too. What a rejected post quotes or links may be worth reading on its own, so each monitor asks
-	 * for it as an entry it found, judged by its own text.
-	 */
-	private async rejectForMonitors(
-		target: ResourceProcessingTarget,
-		step: WorkflowStep,
-		subjectUrl: string | null | undefined,
-		quality: number,
-	) {
-		const monitors = await step.do('judge-monitor-requests-v2', STORAGE_STEP, () =>
-			withCoreDb(this.env, (db) => judgeMonitorRequests(db, target.requestId, quality, QUALITY_MIN)),
-		);
-		if (!monitors.length) return false;
-		if (subjectUrl)
-			await step.do('request-rejected-subject-v1', STORAGE_STEP, () =>
-				withCoreDb(this.env, async (db) => {
-					for (const monitorId of new Set(monitors)) await enqueueMonitorDrafts(db, monitorId, [{ url: subjectUrl }]);
-				}),
-			);
-		return true;
-	}
-
-	/**
 	 * Where this attempt writes. Reacquiring an existing Resource claims a fencing token, so it commits only if no newer
 	 * attempt has committed first. An upload runs one attempt at a time: an identified one writes its paper, and any
 	 * other writes the upload's file Resource. Web then files whichever it is, as for a link.
@@ -301,9 +282,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	 * published, so a lost follow-up is logged rather than failing the import that already landed.
 	 */
 	private async followUp(step: WorkflowStep, instanceId: string, hosted: PublishedSource, persistence: Persistence) {
-		const { id: resourceId, subjectResourceId, revision, carriers, imports } = persistence;
+		const { id: resourceId, revision, replacedId, imports } = persistence;
 		const written = persistence.outcome === 'written';
-		const subjectUrl = hosted.subjectUrl;
 		const followUps: Array<{ name: string; when: boolean; run: () => Promise<unknown> }> = [
 			{
 				name: 'entities',
@@ -331,12 +311,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					}),
 			},
 			{
-				// Attaching a subject rewrote its carrier's search document, and a replaced upload file's goes, so those sync too.
+				// The file Resource an identified upload replaced is gone, so its search document goes too.
 				name: 'search-sync',
 				when: true,
 				run: () =>
 					step.do('enqueue-resolved-ai-search-sync-v3', STORAGE_STEP, async () => {
-						await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch([resourceId, ...carriers].map((id) => ({ body: { resourceId: id } })));
+						await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch(
+							[resourceId, ...(replacedId ? [replacedId] : [])].map((id) => ({ body: { resourceId: id } })),
+						);
 					}),
 			},
 			// Content (with its title) translates here where it does automatically, or to renew one a reader has.
@@ -349,29 +331,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						withCoreDb(this.env, (db) => admitPendingTranslations(db, resourceId, automaticLangs)),
 					);
 				},
-			},
-			{
-				name: 'subject',
-				when: !!subjectUrl && written && subjectResourceId === null,
-				run: () =>
-					step.do('request-subject-v1', STORAGE_STEP, async () => {
-						const leads = await withCoreDb(this.env, (db) =>
-							admitRequests(db, [
-								{
-									requester: 'subject',
-									parentResourceId: resourceId,
-									parentRevision: revision,
-									target: {
-										kind: 'draft',
-										url: subjectUrl!,
-										// Carrier-resolved hints only; the subject page still wins when it states its own date.
-										...(hosted.publishedDate ? { sourceHints: { publishedDate: hosted.publishedDate } } : {}),
-									},
-								},
-							]),
-						);
-						return leads.map(({ workflowId }) => workflowId);
-					}),
 			},
 			{
 				// A cover acquisition did not draw: the renderer was busy, or the text came from a page while the PDF is stored.

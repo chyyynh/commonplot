@@ -55,6 +55,17 @@ export const ResourceMediaAttachmentSchema = z.strictObject({
 	height: z.int().positive().optional(),
 });
 
+/** The post another one quotes, as it read when that one was acquired: it is kept with it, not as a Resource of its own. */
+export const QuotedPostSchema = z.strictObject({
+	url: optionalHttpUrl,
+	/** Empty for a post that is only its pictures. */
+	text: z.string(),
+	creator: ResourceCreatorSchema,
+	publishedAt: z.iso.datetime().optional(),
+	attachments: z.array(ResourceMediaAttachmentSchema).max(16),
+});
+export type QuotedPost = Readonly<z.infer<typeof QuotedPostSchema>>;
+
 /**
  * Every rule that depends on what a Resource is lives here, not in `kind === …` checks. A kind is what the Resource is;
  * where it came from is its platform, and what it discusses its subject.
@@ -70,7 +81,7 @@ export const RESOURCE_KINDS = {
 	/** An article or a discussion thread on the web. */
 	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true, pdf: false },
 	post: {
-		metadata: z.strictObject({ attachments: z.array(ResourceMediaAttachmentSchema).max(16) }),
+		metadata: z.strictObject({ attachments: z.array(ResourceMediaAttachmentSchema).max(16), quote: QuotedPostSchema.optional() }),
 		medium: 'text',
 		titled: false,
 		sitePreview: false,
