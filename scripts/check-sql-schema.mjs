@@ -20,7 +20,6 @@ import { MONITOR_KINDS, MONITOR_STATUSES } from '../src/contracts/monitors.ts';
 import {
 	ENTITY_IDENTITY_SOURCES,
 	ENTITY_TYPES,
-	RESOURCE_CREATOR_ROLES,
 	RESOURCE_KEY_SCHEMES,
 	RESOURCE_KIND_NAMES,
 	RESOURCE_LINK_KINDS,
@@ -282,7 +281,6 @@ const contracts = [
 	listed('resource_keys_scheme_check', 'scheme', RESOURCE_KEY_SCHEMES),
 	listed('resource_links_kind_check', 'kind', RESOURCE_LINK_KINDS),
 	listed('entity_identities_source_check', 'source', ENTITY_IDENTITY_SOURCES),
-	listed('resource_creators_role_check', 'role', RESOURCE_CREATOR_ROLES),
 	listed('entities_type_check', 'type', ENTITY_TYPES),
 	listed('monitors_kind_check', 'kind', MONITOR_KINDS),
 	listed('monitors_status_check', 'status', MONITOR_STATUSES),

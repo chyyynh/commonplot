@@ -24,7 +24,7 @@ type JudgeOptions = Readonly<{ identify?: boolean; quality?: boolean }>;
 /**
  * Asks Jev every closed question needed for an acquired Resource in a single call and step: document kind (when
  * `identify` is set for an unidentified HTML page), primary language, boilerplate candidates (for `blog` articles),
- * and save quality (when `quality` is set for monitor entries). A Jev failure falls back safely without blocking ingest;
+ * and save quality (when `quality` is set, for a monitor's entries). A Jev failure falls back safely without blocking ingest;
  * an `error` or `blocked` page throws `NonRetryableError`.
  */
 export async function stageJudge<T extends Judgeable>(

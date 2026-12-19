@@ -24,6 +24,8 @@ type MonitorInterval = Readonly<{ min: number; max: number }>;
 
 /** A claimed monitor is not claimed again this long, so a check that died with its Worker runs again after it. */
 const MONITOR_LEASE = sql`interval '10 minutes'`;
+/** A failed check runs again this long after, doubling per failure in a row: most outages are over long before the next regular check. */
+const RETRY_SECONDS = 15 * 60;
 const MAX_BACKOFF_SECONDS = 24 * 60 * 60;
 
 /**
@@ -42,8 +44,8 @@ function cadenceSql({ min, max }: MonitorInterval) {
 
 /**
  * Records a check and schedules the next one. A success stores the adapter's new state and clears the failures; a
- * failure keeps the old state and waits the cadence doubled per failure in a row, up to a day, so a source that recovers
- * is read again within a day.
+ * failure keeps the old state and waits `RETRY_SECONDS` doubled per failure in a row, up to a day, so a source that
+ * recovers is read again within a day.
  */
 async function recordMonitorCheck(
 	db: NodePgDatabase,
@@ -62,7 +64,7 @@ async function recordMonitorCheck(
 			: sql`
 				UPDATE monitors SET failures = failures + 1, last_error = LEFT(${result.error}, 500),
 				       checked_at = NOW(), updated_at = NOW(),
-				       next_check_at = NOW() + make_interval(secs => LEAST(${cadenceSql(interval)} * power(2, failures), ${MAX_BACKOFF_SECONDS}::float8))
+				       next_check_at = NOW() + make_interval(secs => LEAST(${RETRY_SECONDS}::float8 * power(2, failures), ${MAX_BACKOFF_SECONDS}::float8))
 				WHERE id = ${monitorId}::uuid
 				RETURNING failures, next_check_at AS "nextCheckAt"
 			`,
@@ -108,8 +110,8 @@ const MONITORS: Record<MonitorKind, MonitorRunner> = {
 };
 /** More than the cron ever finds due, so a backlog clears within a run or two. */
 const CLAIM_LIMIT = 200;
-/** From this many failed checks in a row a monitor logs as failing, which the weekly ingest review lists. */
-const FAILING_FAILURES = 4;
+/** From this many failed checks in a row, about eight hours of them, a monitor logs as failing, which the weekly ingest review lists. */
+const FAILING_FAILURES = 6;
 
 type Failure = Readonly<{ kind: MonitorKind; name: string; failures: number; nextCheckAt?: string; error: string }>;
 

@@ -6,13 +6,7 @@
 /** Jev reads at most 32k tokens, and Chinese is about one token a character; past this, the opening is enough to judge. */
 export const QUALITY_TEXT_CHARS = 28_000;
 
-/**
- * A monitor's entry scoring below this is not kept. On the labeled set no entry a reader would save scored below 0.31,
- * while about half of those a reader would skip did.
- */
-export const MONITOR_QUALITY_MIN = 0.3;
-
-/** The quality question, judged on the content and not its topic (the wording the threshold was measured with). */
+/** The quality question, judged on the content and not its topic (the wording `QUALITY_MIN` was measured with). */
 export const QUALITY_QUESTION = {
 	type: 'noul',
 	instructions:

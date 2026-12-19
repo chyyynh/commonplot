@@ -3,7 +3,8 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Nodes, Paragraph, PhrasingContent, Root, RootContent } from 'mdast';
 import { visit } from 'unist-util-visit';
 import { z } from 'zod';
-import { parseMarkdown, plainTextTree } from '../contracts/markdown';
+import { decodeCharacterReferences, parseMarkdown, plainTextTree } from '../contracts/markdown';
+import type { QuotedPost } from '../contracts/resource-kinds';
 import { isXHost, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { crawlerUserAgent, fetchJson } from '../lib/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
@@ -306,7 +307,8 @@ function tweetIdOf(url: string): string | undefined {
  * quoted post, which the quote box shows instead.
  */
 function expandTweetUrls(tweet: FxTweet, expansions: Map<string, string>): string {
-	const text = tweet.raw_text.text.trim();
+	// X writes `<`, `>` and `&` in a post as HTML character references.
+	const text = decodeCharacterReferences(tweet.raw_text.text).trim();
 	const replacements = new Map<string, string>();
 	for (const [token, expanded] of expansions) {
 		const parsed = URL.parse(expanded);
@@ -330,6 +332,18 @@ function expandKnownTweetUrlsIn(tree: Nodes, expansions: Map<string, string>): v
 		if ('value' in node && typeof node.value === 'string') node.value = expand(node.value);
 		if ('url' in node && typeof node.url === 'string') node.url = expand(node.url);
 	});
+}
+
+/** The quoted post as its box shows it; an Article it publishes is its title. */
+function quotedPost(quote: FxTweet): QuotedPost {
+	const published = new Date(quote.created_at);
+	return {
+		url: quote.url,
+		text: quote.article?.title.trim() || expandTweetUrls(quote, tcoExpansions(quote)),
+		creator: twitterCreator(quote),
+		...(Number.isNaN(published.getTime()) ? {} : { publishedAt: published.toISOString() }),
+		attachments: tweetAttachments(quote),
+	};
 }
 
 /**
@@ -365,8 +379,8 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 	const content = expandTweetUrls(tweet, expansions);
 	// A photo or GIF posted without a caption is the post its media makes.
 	if (!content && !attachments.length) throw new NonRetryableError(`Tweet ${tweetId} has no text or media`);
-	// The quoted post is its own Resource, and X shows its box instead of a link's card, so the quote wins.
-	const quotedUrl = tweet.quote && tweetIdOf(tweet.quote.url) === tweet.quote.id ? tweet.quote.url : undefined;
+	// X shows a quoted post's box instead of a link's card, so the quote wins.
+	const quote = tweet.quote && tweet.quote.author.name.trim() && tweetIdOf(tweet.quote.url) === tweet.quote.id ? tweet.quote : undefined;
 	const linkedUrl = [...expansions.values()].find((url) => {
 		const hostname = URL.parse(url)?.hostname;
 		return hostname && !isXHost(hostname) && !isSocialLinkHost(hostname);
@@ -379,11 +393,11 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 		tree: plainTextTree(content),
 		publishedDate: tweet.created_at,
 		creators,
-		kindMetadata: { attachments },
-		subjectUrl: ResourceUrlSchema.safeParse(quotedUrl ?? linkedUrl).data ?? null,
+		kindMetadata: { attachments, ...(quote ? { quote: quotedPost(quote) } : {}) },
+		subjectUrl: ResourceUrlSchema.safeParse(quote?.url ?? linkedUrl).data ?? null,
 	};
 }
 
 export function stageTwitterAcquisition(step: WorkflowStep, tweetId: string) {
-	return stepJson(step, 'acquire-twitter-v8', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeTweet(tweetId));
+	return stepJson(step, 'acquire-twitter-v9', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeTweet(tweetId));
 }

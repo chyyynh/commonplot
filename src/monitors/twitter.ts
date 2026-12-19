@@ -23,10 +23,11 @@ const ListingSchema = z.object({
 });
 
 /**
- * The listing answers "not found" with no posts about one time in five, for an account that is there and that the next
- * request finds. That answer must not read as an account with nothing new, so a page is asked for this many times.
+ * The listing answers 404 or 500 with no posts in spells, for accounts that are there. That answer must not read as an
+ * account with nothing new, so a page is asked for twice and then the check fails: a spell outlasts more attempts, and
+ * the monitor's own retry comes after it.
  */
-const PAGE_ATTEMPTS = 4;
+const PAGE_ATTEMPTS = 2;
 const ATTEMPT_DELAY_MS = 1_500;
 const REQUEST_TIMEOUT_MS = 20_000;
 /** Pages of about twenty posts; an account that posts more than this between two checks loses its oldest. */

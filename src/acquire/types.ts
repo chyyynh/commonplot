@@ -42,6 +42,7 @@ export type AcquiredResource = {
 	previewImageUrl?: string | null;
 	previewImageWidth?: number | null;
 	previewImageHeight?: number | null;
+	/** What it discusses: shown with it when commonplot already has that Resource, never brought in for it. */
 	subjectUrl?: string | null;
 	/** Non-preferred alias keys carried across redirects (e.g. a Hacker News thread pointing at a linked article). */
 	extraKeys?: readonly ExtraResourceKey[];
@@ -65,7 +66,7 @@ export type ExtractionResult =
 	| { outcome: 'document'; document: ReadDocument }
 	| { outcome: 'redirect'; url: string; extraKeys?: readonly ExtraResourceKey[] };
 
-/** Hints a source monitor or a subject carrier already resolved for a draft. */
+/** Hints a source monitor already resolved for a draft. */
 export type SourceHints = Readonly<{ summary?: string; publishedDate?: string }>;
 
 /** A PDF upload as Web describes it; its bytes live under `blobKey(contentHash)`. */

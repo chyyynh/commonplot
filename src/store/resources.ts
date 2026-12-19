@@ -26,58 +26,35 @@ import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
 import { pendingDerivations, syncDerivations } from '../derive/workflow';
-import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL, REQUEST_LOCK } from './db';
+import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
 
 /**
  * In the transaction that wrote or kept the Resource: locks the lead's key so no joiner races this settle, settles
- * every request waiting on that key, attaches any unchanged subject carrier, and returns carriers + user imports.
+ * every request waiting on that key, and returns the user imports among them.
  */
-async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, qualityScore: number | null = null) {
-	const { rows: locked } = await tx.execute<{ key: string }>(sql`
-		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended(${REQUEST_LOCK}::text || target_key, 0))
-		FROM resource_requests WHERE id = ${requestId}::uuid
-	`);
-	const key = locked[0]?.key ?? null;
-	if (!key) return { carriers: [], imports: [] };
-	const { rows } = await tx.execute<{ carriers: string[]; imports: string[] }>(sql`
-		WITH waiting AS MATERIALIZED (
-			SELECT id, requester, parent_resource_id, parent_revision
-			FROM resource_requests
-			WHERE target_key = ${key} AND status = 'pending'
-			ORDER BY created_at
-			FOR UPDATE
-		), alias_key AS (
+async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, qualityScore: number | null) {
+	const key = await lockLeadKey(tx, requestId);
+	if (!key) return [];
+	const { rows } = await tx.execute<{ imports: string[] }>(sql`
+		WITH alias_key AS (
 			-- The URL asked for finds this Resource next time, even when it redirected to another one.
 			INSERT INTO resource_keys (resource_id, scheme, value, preferred)
 			SELECT ${resourceId}::uuid, 'url', substr(${key}::text, 5), false
 			WHERE ${key}::text LIKE 'url:%'
 			ON CONFLICT (scheme, value) DO NOTHING
-		), carriers AS (
-			UPDATE resources resource SET subject_resource_id = ${resourceId}::uuid, updated_at = NOW()
-			FROM waiting
-			WHERE waiting.requester = 'subject'
-			  AND resource.id = waiting.parent_resource_id
-			  AND resource.revision = waiting.parent_revision
-			  AND ${READABLE_ORIGINAL_SQL}
-			  AND resource.id <> ${resourceId}::uuid
-			RETURNING resource.id
 		), fulfilled AS (
-			UPDATE resource_requests req SET
+			UPDATE resource_requests SET
 				resource_id = ${resourceId}::uuid,
-				quality_score = COALESCE(${qualityScore}::real, req.quality_score),
+				quality_score = COALESCE(${qualityScore}::real, quality_score),
 				updated_at = NOW(),
-				status = CASE WHEN req.requester = 'subject' AND NOT EXISTS (SELECT 1 FROM carriers c WHERE c.id = req.parent_resource_id)
-				              THEN 'failed' ELSE 'fulfilled' END,
-				error = CASE WHEN req.requester = 'subject' AND NOT EXISTS (SELECT 1 FROM carriers c WHERE c.id = req.parent_resource_id)
-				             THEN 'Subject carrier was reacquired or is no longer eligible' END
-			WHERE req.id IN (SELECT id FROM waiting)
-			RETURNING req.id::text, req.requester
+				status = 'fulfilled',
+				error = NULL
+			WHERE target_key = ${key} AND status = 'pending'
+			RETURNING id::text, requester
 		)
-		SELECT
-			COALESCE((SELECT jsonb_agg(id::text) FROM carriers), '[]'::jsonb) AS carriers,
-			COALESCE((SELECT jsonb_agg(id) FROM fulfilled WHERE requester = 'user'), '[]'::jsonb) AS imports
+		SELECT COALESCE(jsonb_agg(id) FILTER (WHERE requester = 'user'), '[]'::jsonb) AS imports FROM fulfilled
 	`);
-	return rows[0] ?? { carriers: [], imports: [] };
+	return rows[0]?.imports ?? [];
 }
 
 /** What persistence writes: the normalized Resource, its hosted images, and its quality score (null when not judged). */
@@ -99,7 +76,6 @@ type StoredResource = Readonly<{
 	id: string;
 	hasOriginal: boolean;
 	originalChars: number;
-	subjectResourceId: string | null;
 	revision: number;
 	kind: ResourceKind;
 	fileType: string | null;
@@ -165,7 +141,6 @@ async function lockResourceIfAny(db: NodePgDatabase, resourceId: string, include
 	const result = await db.execute<LockedRoot>(sql`
 		SELECT resource.id::text, resource.kind, resource.url,
 		       resource.original_lang AS "originalLang", resource.file_type AS "fileType", resource.resource_platform AS "resourcePlatform",
-		       resource.subject_resource_id::text AS "subjectResourceId",
 		       COALESCE((${kindWhere(sql`resource.kind`, 'titled', false)} OR BTRIM(resource.title) <> '') AND body.resource_id IS NOT NULL, false)
 		         AS "hasOriginal",
 		       COALESCE(body.characters, 0) AS "originalChars",
@@ -190,15 +165,14 @@ const ACCOUNT_LOCK = 'entity-account:';
 const CURATOR_USERNAME = 'curator';
 
 /**
- * Who a new Resource is credited to, from the request that leads its write: the curator for a monitor's entry, the
- * user who imported a link or uploaded the file a paper was read from, or the carrier's adder for its subject.
+ * Who a new Resource is credited to, from the request that leads its write: the curator for a monitor's entry, or the
+ * user who imported a link or uploaded the file a paper was read from.
  */
 function addedBySql(requestId: string) {
 	return sql`(
 		SELECT CASE
 			WHEN request.requester = 'monitor' THEN (SELECT curator.id FROM "user" curator WHERE curator.username = ${CURATOR_USERNAME})
 			WHEN request.requester = 'user' THEN request.user_id
-			WHEN request.requester = 'subject' THEN (SELECT carrier.added_by_user_id FROM resources carrier WHERE carrier.id = request.parent_resource_id)
 		END
 		FROM resource_requests request WHERE request.id = ${requestId}::uuid
 	)`;
@@ -240,17 +214,11 @@ async function writeCanonicalResource(
 				WHERE resource_id = ${resourceId}::uuid AND scheme = 'url' AND preferred AND value IS DISTINCT FROM ${resource.normalizedUrl}
 			), cleared_links AS (
 				DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid
-			), cleared_derivations AS (
-				DELETE FROM resource_derivations
-				WHERE resource_id = ${resourceId}::uuid
-				  AND NOT (kind = 'entities' AND lang = '')
-				  AND NOT (kind = 'translation' AND lang = ANY(${sql.param(translatableLangs)}::text[]))
-			), cleared_authored_only AS (
-				DELETE FROM resource_entities
-				WHERE resource_id = ${resourceId}::uuid AND authored AND NOT subject
 			)
-			UPDATE resource_entities SET authored = false, author_position = NULL
-			WHERE resource_id = ${resourceId}::uuid AND authored AND subject
+			DELETE FROM resource_derivations
+			WHERE resource_id = ${resourceId}::uuid
+			  AND NOT (kind = 'entities' AND lang = '')
+			  AND NOT (kind = 'translation' AND lang = ANY(${sql.param(translatableLangs)}::text[]))
 		`);
 	}
 	// A new revision of the original when its language, title or text changed, or a rederive asks for one: what was
@@ -275,7 +243,7 @@ async function writeCanonicalResource(
 		: resource.kind === 'page'
 			? clipExcerpt(resource.summary)
 			: (resource.kind === 'paper' && clipExcerpt(resource.summary)) || excerptOf(body.tree);
-	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal }) => ({ role, name: literal }));
+	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal, account }) => ({ role, name: literal, account }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},
 		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
@@ -315,7 +283,7 @@ async function writeCanonicalResource(
 			: [],
 	);
 	const outboundLinks = [
-		...resourceLinks(resource.tree, [resource.normalizedUrl, resource.subject?.normalizedUrl ?? null]).map(
+		...resourceLinks(resource.tree, [resource.normalizedUrl, subjectResourceId ? (resource.subject?.normalizedUrl ?? null) : null]).map(
 			({ normalizedUrl, identifiers }, index) => ({ kind: 'links_to' as const, ordinal: index + 1, normalizedUrl, identifiers }),
 		),
 		...(bibliography ?? []).flatMap(({ ordinal, doi, arxivId }) => {
@@ -334,7 +302,7 @@ async function writeCanonicalResource(
 	];
 	const backfillUrls = backfillLinks ? linkedResourceUrls(resource.normalizedUrl, resource.resourceIdentifiers) : [];
 
-	// One data-modifying CTE writes the Resource, its content (and bibliography), keys, authored entities/identities
+	// One data-modifying CTE writes the Resource, its content (and bibliography), keys, its accounts and their entities
 	// (under the locks already taken in `claimRow`), and outbound links + citations in a single round trip.
 	const { rows } = await db.execute<StoredResource & { heldKeys: { scheme: string; value: string; holder: string }[] }>(sql`
 		WITH incoming AS (
@@ -347,7 +315,7 @@ async function writeCanonicalResource(
 					: sql`UPDATE resources SET (${columns}) = (${values})
 					      WHERE id = ${resourceId}::uuid`
 			}
-			RETURNING id, kind, url, original_lang, file_type, resource_platform, subject_resource_id, revision
+			RETURNING id, kind, url, original_lang, file_type, resource_platform, revision
 		), written_content AS (
 			INSERT INTO resource_content (resource_id, tree, characters, next_block_id, bibliography)
 			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content), ${body.next}::integer,
@@ -389,17 +357,6 @@ async function writeCanonicalResource(
 			LEFT JOIN entity_identities known ON known.source = account.scheme AND known.external_id = account.value
 			LEFT JOIN created_entities created ON created.id = account.fresh
 			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
-			RETURNING source AS scheme, external_id AS value, entity_id
-		), written_authors AS (
-			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned, authored, author_position)
-			SELECT DISTINCT ON (stored.entity_id) written_resource.id, stored.entity_id, false, false, true, c.position
-			FROM written_resource
-			CROSS JOIN incoming_creators c
-			JOIN stored_identities stored ON stored.scheme = c.scheme AND stored.value = c.value
-			ORDER BY stored.entity_id, c.position
-			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
-				authored = true,
-				author_position = EXCLUDED.author_position
 		), written_links AS (
 			INSERT INTO resource_links (source_resource_id, kind, ordinal, normalized_url, target_resource_id)
 			SELECT written_resource.id, resolved.kind, resolved.ordinal, resolved.normalized_url,
@@ -419,7 +376,7 @@ async function writeCanonicalResource(
 			  AND target_resource_id IS NULL AND source_resource_id <> ${resourceId}::uuid
 		)
 		SELECT r.id::text, r.kind, r.url, r.original_lang AS "originalLang", r.file_type AS "fileType",
-		       r.resource_platform AS "resourcePlatform", r.subject_resource_id::text AS "subjectResourceId",
+		       r.resource_platform AS "resourcePlatform",
 		       true AS "hasOriginal", char_length(${content}::text)::integer AS "originalChars",
 		       r.revision,
 		       COALESCE((
@@ -454,7 +411,7 @@ export async function persistResolvedResource(
 	const content = stringifyMarkdown(resource.tree);
 	const result = await db.transaction(async (tx) => {
 		// A retried step whose commit already landed answers what that commit did, instead of writing again.
-		const replayed = await committedPersistence(tx, target, requestId, runId);
+		const replayed = await committedPersistence(tx, requestId, runId);
 		if (replayed) return replayed;
 		const claim = await claimRow(tx, resource, content.length, target, blobExists);
 		const written = await writeOriginal(tx, resource, content, target, claim, requestId);
@@ -466,15 +423,11 @@ export async function persistResolvedResource(
 				-- A redirect's origin key belongs to the target Resource, no longer as its own preferred id.
 				ON CONFLICT (scheme, value) DO UPDATE SET preferred = false WHERE stored.resource_id = EXCLUDED.resource_id
 			`);
-		const fulfilled = await fulfillRequests(tx, requestId, claim.resourceId, resource.qualityScore);
-		// An upload read as a paper is that paper: a file Resource an earlier, unidentified attempt wrote for it goes, and
-		// its search document with it.
-		if (target.kind === 'draft' && target.uploadId) {
-			const { rows } = await tx.execute<{ id: string }>(
-				sql`DELETE FROM resources WHERE id = ${target.uploadId}::uuid AND stored_object_id = ${target.uploadId}::uuid RETURNING id::text`,
-			);
-			fulfilled.carriers.push(...rows.map(({ id }) => id));
-		}
+		const imports = await fulfillRequests(tx, requestId, claim.resourceId, resource.qualityScore);
+		// An upload read as a paper is that paper: a file Resource an earlier, unidentified attempt wrote for it goes;
+		// the run syncs its search document.
+		if (target.kind === 'draft' && target.uploadId)
+			await tx.execute(sql`DELETE FROM resources WHERE id = ${target.uploadId}::uuid AND stored_object_id = ${target.uploadId}::uuid`);
 		const stored = written ?? claim.root!;
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
 		const synced = written
@@ -490,7 +443,7 @@ export async function persistResolvedResource(
 			...stored,
 			outcome: claim.outcome,
 			...synced,
-			...fulfilled,
+			imports,
 		};
 	});
 	// Detecting a host's default OG image updates unrelated rows of the same host, so it runs after the write commits.
@@ -507,7 +460,7 @@ export async function persistResolvedResource(
  * committed. The run's lead request is settled only by that commit, and every row the commit wrote carries its
  * transaction's time, which is how the Resource it wrote and the requests it settled are told from older ones.
  */
-async function committedPersistence(tx: NodePgDatabase, target: ResourcePersistenceTarget, requestId: string, runId: string) {
+async function committedPersistence(tx: NodePgDatabase, requestId: string, runId: string) {
 	const { rows } = await tx.execute<{ resourceId: string; written: boolean }>(sql`
 		SELECT lead.resource_id::text AS "resourceId", resource.updated_at = lead.updated_at AS written
 		FROM resource_requests lead JOIN resources resource ON resource.id = lead.resource_id
@@ -517,11 +470,11 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 	if (!lead) return null;
 	const stored = await lockResource(tx, lead.resourceId);
 	const outcome: PersistOutcome = lead.written ? 'written' : 'kept';
-	const settled = await tx.execute<{ id: string; requester: string; status: string; parentResourceId: string | null }>(sql`
-		SELECT settled.id::text, settled.requester, settled.status, settled.parent_resource_id::text AS "parentResourceId"
+	const settled = await tx.execute<{ id: string }>(sql`
+		SELECT settled.id::text
 		FROM resource_requests lead
 		JOIN resource_requests settled ON settled.target_key = lead.target_key AND settled.updated_at = lead.updated_at
-		WHERE lead.id = ${requestId}::uuid AND settled.status = 'fulfilled'
+		WHERE lead.id = ${requestId}::uuid AND settled.status = 'fulfilled' AND settled.requester = 'user'
 	`);
 	const open =
 		outcome === 'written'
@@ -532,12 +485,7 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 		...stored,
 		outcome,
 		...open,
-		carriers: [
-			...settled.rows.flatMap(({ requester, parentResourceId }) => (requester === 'subject' && parentResourceId ? [parentResourceId] : [])),
-			// The file Resource an identified upload replaced is gone; its search document goes with this sync.
-			...(target.kind === 'draft' && target.uploadId ? [target.uploadId] : []),
-		],
-		imports: settled.rows.flatMap(({ id, requester }) => (requester === 'user' ? [id] : [])),
+		imports: settled.rows.map(({ id }) => id),
 	};
 }
 
@@ -545,7 +493,8 @@ type RowClaim = Readonly<{
 	resourceId: string;
 	root: LockedRoot | null;
 	outcome: PersistOutcome;
-	subjectCandidates: Awaited<ReturnType<typeof findResourceCandidates>>[number];
+	/** What the Resource discusses, when it is already here to read. */
+	subjectResourceId: string | null;
 }>;
 
 /** Locks every identity the Resource, its subject, and its account creators are known by, then decides which row it is and whether its original is replaced. */
@@ -581,7 +530,7 @@ async function claimRow(
 	}
 	const candidates = await findResourceCandidates(tx, target.kind === 'draft' ? identities : identities.slice(1));
 	const rootCandidates = target.kind === 'draft' ? candidates.shift()! : [];
-	const subjectCandidates = candidates[0] ?? [];
+	const subject = soleOwner(candidates[0] ?? []);
 	// Each candidate is already committed; another attempt finds the same ones.
 	if (target.kind === 'draft' && rootCandidates.length > 1) throw new NonRetryableError('Resolved identity is ambiguous');
 	// An unidentified upload's file Resource has its object's id, written by its first attempt.
@@ -598,7 +547,7 @@ async function claimRow(
 		(target.kind === 'draft' && target.uploadId !== undefined && contentLength * MIN_REACQUIRED_CONTENT_RATIO > root.originalChars)
 			? 'written'
 			: 'kept';
-	return { resourceId, root, outcome, subjectCandidates };
+	return { resourceId, root, outcome, subjectResourceId: subject?.hasOriginal && subject.id !== resourceId ? subject.id : null };
 }
 
 /**
@@ -612,10 +561,8 @@ async function writeOriginal(
 	claim: RowClaim,
 	requestId: string,
 ): Promise<StoredResource | null> {
-	const { resourceId, root, outcome, subjectCandidates } = claim;
-	if (outcome === 'written') {
-		const subject = soleOwner(subjectCandidates);
-		const subjectResourceId = subject && subject.id !== resourceId && (await lockResource(tx, subject.id)).hasOriginal ? subject.id : null;
+	const { resourceId, root, outcome, subjectResourceId } = claim;
+	if (outcome === 'written')
 		return writeCanonicalResource(
 			tx,
 			resourceId,
@@ -628,7 +575,6 @@ async function writeOriginal(
 			target.kind === 'upload' ? target.objectId : null,
 			target.kind !== 'upload',
 		);
-	}
 	if (target.kind === 'existing')
 		console.warn({ tag: 'PERSIST', msg: 'Reacquired original is much shorter; kept the stored one', resource_id: resourceId });
 	if (root?.kind === 'paper' && resource.kind === 'paper') {
@@ -808,19 +754,8 @@ async function trackSiteDefaultPreview(db: NodePgDatabase, resourceId: string, r
 	`);
 }
 
-/**
- * Deletes the Resource, whose rows in every table that names it go with it, and says what it leaves outside the
- * database: the carriers that discussed it, whose vectors name it.
- */
-export async function deleteResource(db: NodePgDatabase, resourceId: string): Promise<{ deleted: boolean; carriers: string[] }> {
-	const { rows } = await db.execute<{ deleted: boolean; carriers: string[] }>(sql`
-		WITH carriers AS (
-			SELECT id::text FROM resources WHERE subject_resource_id = ${resourceId}::uuid
-		), deleted AS (
-			DELETE FROM resources WHERE id = ${resourceId}::uuid RETURNING id
-		)
-		SELECT EXISTS (SELECT 1 FROM deleted) AS deleted,
-		       COALESCE((SELECT array_agg(id) FROM carriers), ARRAY[]::text[]) AS carriers
-	`);
-	return rows[0] ?? { deleted: false, carriers: [] };
+/** Deletes the Resource, whose rows in every table that names it go with it; false when it was already gone. */
+export async function deleteResource(db: NodePgDatabase, resourceId: string): Promise<boolean> {
+	const { rowCount } = await db.execute(sql`DELETE FROM resources WHERE id = ${resourceId}::uuid`);
+	return Boolean(rowCount);
 }

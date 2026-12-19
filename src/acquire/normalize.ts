@@ -76,9 +76,8 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	const url = resource.url ?? null;
 	const resolvedUrl = resolveResourceUrl(url);
 	if (url !== null && !resolvedUrl) throw new NonRetryableError('Resource URL must be HTTP(S) without credentials');
-	const subjectUrl = resource.subjectUrl ?? null;
-	const subject = resolveResourceUrl(subjectUrl);
-	if (subjectUrl !== null && !subject) throw new NonRetryableError('Subject URL must be HTTP(S) without credentials');
+	const subject = resolveResourceUrl(resource.subjectUrl);
+	if (resource.subjectUrl && !subject) throw new NonRetryableError('Subject URL must be HTTP(S) without credentials');
 	const parsedDate = Date.parse(resource.publishedDate ?? '');
 	const publishedDate = Number.isNaN(parsedDate) ? (hints?.publishedDate ?? null) : new Date(parsedDate).toISOString();
 	// A date in the future is a provider error; the Resource was published by today at the latest.
@@ -107,7 +106,6 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 				? resource.previewImageUrl
 				: null
 			: (resource.previewImageUrl ?? null),
-		subjectUrl,
 		creators: ResourceCreatorsSchema.parse(resource.creators ?? []),
 		kindMetadata,
 		publishedDate: publishedDate && publishedDate.slice(0, 10) > today ? new Date(today).toISOString() : publishedDate,

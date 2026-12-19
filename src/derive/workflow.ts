@@ -38,15 +38,13 @@ const KEEP_TEXT_OF_SAME_REVISION_SQL = sql`title = CASE WHEN current.revision = 
 			tree = CASE WHEN current.revision = EXCLUDED.revision THEN current.tree END`;
 
 /**
- * Monitor discoveries, and the subjects their carriers point at, translate in full into the automatic languages at the
- * operator's cost. Everything else translates its content only when a reader asks for it.
+ * Monitor discoveries translate in full into the automatic languages at the operator's cost. Everything else translates its content only when a reader asks for it.
  */
 const AUTOMATIC_CONTENT_TRANSLATION_SQL = sql`(
 	EXISTS (
 		SELECT 1 FROM resource_requests discovery
 		WHERE discovery.requester = 'monitor' AND discovery.status = 'fulfilled'
-		  AND (discovery.resource_id = resource.id
-		       OR discovery.resource_id IN (SELECT carrier.id FROM resources carrier WHERE carrier.subject_resource_id = resource.id))
+		  AND discovery.resource_id = resource.id
 	)
 	AND COALESCE(original.characters, 0) <= ${MAX_AUTOMATIC_CONTENT_CHARACTERS}
 )`;
@@ -176,12 +174,8 @@ async function completeEntities(db: NodePgDatabase, resourceId: string, revision
 				  AND revision = ${revision} AND status <> 'done'
 				  AND EXISTS (SELECT 1 FROM locked)
 				RETURNING kind
-			), cleared_mentions_only AS (
-				DELETE FROM resource_entities
-				WHERE resource_id = ${resourceId}::uuid AND NOT authored AND EXISTS (SELECT 1 FROM settled)
-			), cleared_mentions_flags AS (
-				UPDATE resource_entities SET subject = false, mentioned = false
-				WHERE resource_id = ${resourceId}::uuid AND authored AND EXISTS (SELECT 1 FROM settled)
+			), cleared AS (
+				DELETE FROM resource_entities WHERE resource_id = ${resourceId}::uuid AND EXISTS (SELECT 1 FROM settled)
 			)
 			SELECT kind FROM settled
 		`);

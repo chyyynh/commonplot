@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { type SQL, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
 import { z } from 'zod';
@@ -48,7 +48,7 @@ type EntityCandidate = Readonly<{
 	score: number;
 	/** How many Resources are mainly about it. */
 	uses: number;
-	/** The Resource most about it, so a reader can tell same-named entities apart. */
+	/** A Resource about it, or else one it published, so a reader can tell same-named entities apart. */
 	example: string | null;
 }>;
 
@@ -68,6 +68,11 @@ const UNTITLED_EXCERPT_SQL = sql`(
 	SELECT NULLIF(BTRIM(left(array_to_string(ARRAY(SELECT jsonb_path_query(body.tree, 'strict $.**.value') #>> '{}'), ' '), 120)), '')
 	FROM resource_content body WHERE body.resource_id = r.id
 )`;
+
+/** The byline, for `@>`, of what the `entity_identities` row `account` published. */
+function accountBylineSql(account: SQL) {
+	return sql`jsonb_build_array(jsonb_build_object('account', jsonb_build_object('platform', ${account}.source, 'id', ${account}.external_id)))`;
+}
 
 /** Takes the most used entities due to be matched, leased so overlapping sweeps take each once. */
 async function claimUnmatchedEntities(db: NodePgDatabase, limit: number): Promise<UnmatchedEntity[]> {
@@ -91,9 +96,8 @@ async function claimUnmatchedEntities(db: NodePgDatabase, limit: number): Promis
 		       ) ELSE array_remove(ARRAY(
 		         -- An untitled Resource, such as a post, shows the opening of its text instead.
 		         SELECT COALESCE(r.title, ${UNTITLED_EXCERPT_SQL})
-		         FROM resource_entities used
-		         JOIN resources r ON r.id = used.resource_id
-		         WHERE used.entity_id = claimed.id AND used.authored
+		         FROM resources r
+		         WHERE r.byline @> ${accountBylineSql(sql`account`)}
 		         ORDER BY r.published_date DESC NULLS LAST LIMIT 3
 		       ), NULL) END AS titles
 		FROM claimed
@@ -103,7 +107,7 @@ async function claimUnmatchedEntities(db: NodePgDatabase, limit: number): Promis
 }
 
 /**
- * Merges `loserId` into `winnerId`: its links (a subject of either stays one), accounts and names move to the
+ * Merges `loserId` into `winnerId`: the Resources about it, its accounts and its names move to the
  * winner, its URL and those that led to it now lead to the winner, and it is deleted with what stayed on it. False
  * when either is gone, merged by another sweep meanwhile.
  */
@@ -117,24 +121,18 @@ async function mergeEntities(db: NodePgDatabase, loserId: string, winnerId: stri
 		// only the remaining unmoved duplicates on `loser`.
 		await tx.execute(sql`
 			WITH moved_links AS (
-				INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned, authored, author_position)
-				SELECT resource_id, ${winner}, subject, mentioned, authored, author_position FROM resource_entities WHERE entity_id = ${loser}
-				ON CONFLICT (resource_id, entity_id) DO UPDATE SET
-					subject = link.subject OR EXCLUDED.subject,
-					mentioned = link.mentioned OR EXCLUDED.mentioned,
-					authored = link.authored OR EXCLUDED.authored,
-					author_position = COALESCE(link.author_position, EXCLUDED.author_position)
+				INSERT INTO resource_entities (resource_id, entity_id, subject)
+				SELECT resource_id, ${winner}, true FROM resource_entities WHERE entity_id = ${loser} AND subject
+				ON CONFLICT (resource_id, entity_id) DO UPDATE SET subject = true
 			), moved_identities AS (
 				UPDATE entity_identities SET entity_id = ${winner} WHERE entity_id = ${loser}
 			), moved_aliases AS (
 				INSERT INTO entity_aliases (normalized, entity_id, written)
 				SELECT normalized, ${winner}, written FROM entity_aliases WHERE entity_id = ${loser}
 				ON CONFLICT (normalized, entity_id) DO NOTHING
-			), moved_redirects AS (
-				UPDATE entity_redirects SET entity_id = ${winner} WHERE entity_id = ${loser}
 			)
-			INSERT INTO entity_redirects (short_id, entity_id)
-			SELECT short_id, ${winner} FROM entities WHERE id = ${loser}
+			UPDATE entities winner SET former_short_ids = winner.former_short_ids || loser.former_short_ids || loser.short_id::text
+			FROM entities loser WHERE winner.id = ${winner} AND loser.id = ${loser}
 		`);
 		await tx.execute(sql`DELETE FROM entities WHERE id = ${loser}`);
 		return true;
@@ -180,13 +178,11 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 			INSERT INTO entities (id, name, type)
 			SELECT entity_id, name, type FROM resolved WHERE entity_id = fresh
 		), linked AS (
-			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned)
-			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, true, true
+			INSERT INTO resource_entities (resource_id, entity_id, subject)
+			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, true
 			FROM resolved
 			ORDER BY entity_id
-			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
-				subject = true,
-				mentioned = true
+			ON CONFLICT (resource_id, entity_id) DO UPDATE SET subject = true
 		)
 		INSERT INTO entity_aliases (normalized, entity_id, written)
 		SELECT DISTINCT ON (written.key, resolved.entity_id) written.key, resolved.entity_id, written.name
@@ -224,7 +220,12 @@ async function listEntityCandidates(db: NodePgDatabase, keys: readonly string[],
 			       (SELECT left(COALESCE(r.title, ${UNTITLED_EXCERPT_SQL}), 120)
 			        FROM resources r
 			        -- One link is picked before its Resource is read: ordering by the Resources read every one an entity has.
-			        WHERE r.id = (SELECT top.resource_id FROM resource_entities top WHERE top.entity_id = e.id ORDER BY top.subject DESC, top.authored DESC LIMIT 1)) AS example
+			        -- The published ones are aggregated, not LIMIT 1, which would read every Resource instead of the byline index.
+			        WHERE r.id = COALESCE(
+			          (SELECT about.resource_id FROM resource_entities about WHERE about.entity_id = e.id AND about.subject LIMIT 1),
+			          (SELECT (array_agg(published.id))[1] FROM entity_identities account JOIN resources published ON published.byline @> ${accountBylineSql(sql`account`)}
+			           WHERE account.entity_id = e.id)
+			        )) AS example
 			FROM (SELECT DISTINCT entity_id FROM best) distinct_entity
 			JOIN entities e ON e.id = distinct_entity.entity_id
 		)
@@ -885,7 +886,7 @@ export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
 		DELETE FROM entities WHERE id IN (
 			SELECT e.id FROM entities e
 			WHERE e.created_at < NOW() - interval '1 day'
-				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id AND (used.subject OR used.authored))
+				AND NOT EXISTS (SELECT 1 FROM resource_entities used WHERE used.entity_id = e.id AND used.subject)
 				AND NOT EXISTS (SELECT 1 FROM entity_identities account WHERE account.entity_id = e.id)
 			LIMIT ${ORPHAN_BATCH} FOR UPDATE SKIP LOCKED
 		)

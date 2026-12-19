@@ -1,7 +1,7 @@
 // Pure Resource image selection and Hosted Images URL mapping; Cloudflare I/O lives in image-rehosting.ts.
 import type { Image, Nodes, Root } from 'mdast';
 import { visit } from 'unist-util-visit';
-import type { ResourceCreator, ResourceKindMetadata } from './resource-kinds.ts';
+import type { QuotedPost, ResourceCreator, ResourceKindMetadata } from './resource-kinds.ts';
 
 const PREVIEW_IMAGE_TARGET_WIDTH = 1200;
 const WORDPRESS_UPLOAD_PATH = /\/wp-content\/uploads\//i;
@@ -105,7 +105,7 @@ export type ResourceImageSource = Readonly<{ url: string; owner: ImageOwner; opt
 
 /**
  * Every image the Resource `resourceId` references, in a stable order, each for its owner: the Resource's own, its
- * body's pictures among them, and an avatar for its creator's account. A creator without an account has nowhere to keep one. A preview or avatar that
+ * body's pictures among them, and an avatar for its creator's account. A creator without an account has nowhere to keep one. A preview, an avatar or a quoted post's picture that
  * nothing else uses is optional: it is decoration, so a dead one is dropped instead of failing the Resource.
  */
 export function resourceImageSources(resource: ResourceImageFields, resourceId: string): ResourceImageSource[] {
@@ -123,6 +123,10 @@ export function resourceImageSources(resource: ResourceImageFields, resourceId: 
 	if (resource.previewImageUrl && !isHostedImageUrl(resource.previewImageUrl)) add(resource.previewImageUrl, own, true);
 	for (const url of attachments.slice(1)) add(url, own);
 	for (const { avatarUrl, account } of resource.creators) if (account) add(avatarUrl, keyImageOwner(account.platform, account.id), true);
+	// What a quoted post shows is this Resource's copy, its author's avatar too: the post it quotes is no Resource.
+	const quote = quotedPost(resource.kindMetadata);
+	add(quote?.creator.avatarUrl, own, true);
+	for (const { url } of quote?.attachments ?? []) add(url, own, true);
 	// A body's pictures stay readable where their page keeps them, so each is optional, and only the first ones are hosted.
 	const pictures = new Set(bodyImages(resource.tree).flatMap((image) => bodyImageSource(image) ?? []));
 	for (const url of [...pictures].slice(0, MAX_BODY_IMAGES)) add(url, own, true);
@@ -135,6 +139,10 @@ function sourceKey(creator: string, url: string) {
 
 function attachmentUrls(metadata: ResourceKindMetadata | null): string[] {
 	return metadata && 'attachments' in metadata ? metadata.attachments.map((item) => item.url) : [];
+}
+
+function quotedPost(metadata: ResourceKindMetadata | null): QuotedPost | undefined {
+	return metadata && 'quote' in metadata ? metadata.quote : undefined;
 }
 
 export type HostedPreview = Readonly<{ previewImageWidth: number | null; previewImageHeight: number | null }>;
@@ -157,6 +165,17 @@ export function withHostedImages<T extends ResourceImageFields>(
 		return image.deliveryUrl;
 	};
 	const metadata = resource.kindMetadata;
+	const hostedQuote = ({ creator: { avatarUrl, ...creator }, ...quote }: QuotedPost): QuotedPost => {
+		const avatar = avatarUrl && hosted(avatarUrl)?.deliveryUrl;
+		return {
+			...quote,
+			creator: { ...creator, ...(avatar ? { avatarUrl: avatar } : {}) },
+			attachments: quote.attachments.flatMap((attachment) => {
+				const image = hosted(attachment.url);
+				return image ? [{ ...attachment, url: image.deliveryUrl }] : [];
+			}),
+		};
+	};
 	const alreadyHostedPreview = resource.previewImageUrl !== null && isHostedImageUrl(resource.previewImageUrl);
 	const preview = resource.previewImageUrl === null || alreadyHostedPreview ? undefined : hosted(resource.previewImageUrl);
 	const pictures = new Map<string, ImagePresentation>();
@@ -177,7 +196,11 @@ export function withHostedImages<T extends ResourceImageFields>(
 		}),
 		kindMetadata:
 			metadata && 'attachments' in metadata
-				? { ...metadata, attachments: metadata.attachments.map((attachment) => ({ ...attachment, url: required(attachment.url) })) }
+				? {
+						...metadata,
+						attachments: metadata.attachments.map((attachment) => ({ ...attachment, url: required(attachment.url) })),
+						...(metadata.quote ? { quote: hostedQuote(metadata.quote) } : {}),
+					}
 				: metadata,
 		previewImageUrl: alreadyHostedPreview ? resource.previewImageUrl : (preview?.deliveryUrl ?? null),
 		previewImageWidth: alreadyHostedPreview ? (resource.previewImageWidth ?? null) : (preview?.width ?? null),

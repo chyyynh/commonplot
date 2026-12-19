@@ -11,17 +11,16 @@ import {
 } from '../contracts/processing-target';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { coreExports, createInstances } from '../exports.ts';
-import { lockKeys, REQUEST_LOCK } from '../store/db';
+import { lockKeys, lockLeadKey, REQUEST_LOCK } from '../store/db';
 import { findResourcesByUrls } from '../store/resources';
 
 /**
- * Who asked for a Resource. A monitor and a subject carrier ask once per URL; a user's import names its own request
+ * Who asked for a Resource. A monitor asks once per URL; a user's import names its own request
  * id and records who asked. Where it is filed and what the inbox shows are Web's own record of the import, which reads
  * its progress from this row.
  */
 type Requester =
 	| Readonly<{ requester: 'monitor'; monitorId: string }>
-	| Readonly<{ requester: 'subject'; parentResourceId: string; parentRevision: number }>
 	| Readonly<{ requester: 'user'; id: string; userId: string }>
 	| Readonly<{ requester: 'resync' }>;
 
@@ -86,8 +85,6 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 		url: target.kind === 'draft' ? target.url : null,
 		hints: hints === null ? null : JSON.stringify(hints),
 		monitorId: request.requester === 'monitor' ? request.monitorId : null,
-		parentResourceId: request.requester === 'subject' ? request.parentResourceId : null,
-		parentRevision: request.requester === 'subject' ? request.parentRevision : null,
 		resourceId: target.kind === 'reacquire' ? target.resourceId : null,
 		userId: request.requester === 'user' ? request.userId : null,
 	};
@@ -97,11 +94,10 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 			WHERE target_key = ${request.key} AND status = 'pending' AND workflow_id IS NOT NULL
 		)
 		INSERT INTO resource_requests
-			(id, target_key, url, stored_object_id, hints, requester, monitor_id, parent_resource_id, parent_revision, resource_id,
-			 user_id, workflow_id)
+			(id, target_key, url, stored_object_id, hints, requester, monitor_id, resource_id, user_id, workflow_id)
 		VALUES (
 			${id}::uuid, ${request.key}, ${columns.url}, ${objectId}::uuid, ${columns.hints}::jsonb,
-			${request.requester}, ${columns.monitorId}::uuid, ${columns.parentResourceId}::uuid, ${columns.parentRevision}::integer,
+			${request.requester}, ${columns.monitorId}::uuid,
 			${columns.resourceId}::uuid, ${columns.userId},
 			CASE WHEN NOT EXISTS (SELECT 1 FROM active_lead) THEN 'rq-' || ${id} || '-a0' END
 		)
@@ -111,13 +107,7 @@ async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { ke
 					(status, url, hints, error, retry_after, quality_score, updated_at) = ('pending', EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW()),
 					workflow_id = CASE WHEN NOT EXISTS (SELECT 1 FROM active_lead) THEN 'rq-' || resource_requests.id::text || '-a' || resource_requests.attempts END
 					WHERE resource_requests.status = 'failed'`
-				: request.requester === 'subject'
-					? sql`ON CONFLICT (parent_resource_id, target_key) WHERE requester = 'subject' DO UPDATE SET
-						(status, parent_revision, url, hints, resource_id, error, retry_after, updated_at) =
-						('pending', EXCLUDED.parent_revision, EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW()),
-						workflow_id = CASE WHEN NOT EXISTS (SELECT 1 FROM active_lead) THEN 'rq-' || resource_requests.id::text || '-a' || resource_requests.attempts END
-						WHERE resource_requests.status <> 'pending'`
-					: sql`ON CONFLICT (id) DO UPDATE SET
+				: sql`ON CONFLICT (id) DO UPDATE SET
 						workflow_id = COALESCE(resource_requests.workflow_id, EXCLUDED.workflow_id)
 						WHERE resource_requests.status = 'pending'`
 		}
@@ -214,15 +204,6 @@ async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): P
 	});
 }
 
-/** Takes the lead's key lock so settling never races a joiner; returns the locked key. */
-async function lockLeadKey(tx: NodePgDatabase, requestId: string): Promise<string | null> {
-	const { rows } = await tx.execute<{ key: string }>(sql`
-		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended(${REQUEST_LOCK}::text || target_key, 0))
-		FROM resource_requests WHERE id = ${requestId}::uuid
-	`);
-	return rows[0]?.key ?? null;
-}
-
 /**
  * Fails the lead and every request waiting on its key, or only the lead when `alone`. A request whose Resource is
  * already written is fulfilled instead. A monitor request retries after a doubling wait; any other gives up. A lead that
@@ -247,33 +228,29 @@ export async function failRequests(db: NodePgDatabase, requestId: string, error:
 }
 
 /**
- * Records a monitor's judged entry on every request waiting on its key, under the key's lock so none joins meanwhile, and
- * rejects them when the score is below `min` and only monitors wait: a monitor never asks for a rejected URL again. A
- * user, a carrier or a resync waiting too keeps it. Returns the monitors whose entry was rejected, none when it was kept.
+ * Rejects the entry the lead asked for, under its key's lock so none joins meanwhile, when only monitors wait for it: a
+ * monitor never asks for a rejected URL again. A user or a resync waiting too keeps it. Returns whether it is rejected,
+ * also when an earlier try of the same step already did.
  */
-export async function judgeMonitorRequests(db: NodePgDatabase, requestId: string, quality: number, min: number) {
+export async function rejectMonitorRequests(db: NodePgDatabase, requestId: string, quality: number): Promise<boolean> {
 	return db.transaction(async (tx) => {
 		const key = await lockLeadKey(tx, requestId);
-		if (!key) return [];
-		const { rows } = await tx.execute<{ monitorId: string }>(sql`
-			WITH waiting AS MATERIALIZED (
-				SELECT id, requester, monitor_id FROM resource_requests
+		if (!key) return false;
+		const { rows } = await tx.execute<{ rejected: boolean }>(sql`
+			WITH rejected AS (
+				UPDATE resource_requests SET
+					status = 'rejected', quality_score = ${quality}::real, attempts = attempts + 1, updated_at = NOW()
 				WHERE target_key = ${key} AND status = 'pending'
-				FOR UPDATE
-			), verdict AS (
-				SELECT ${quality}::real < ${min}::real AND count(*) > 0 AND bool_and(requester = 'monitor') AS rejected FROM waiting
-			), updated AS (
-				UPDATE resource_requests req SET
-					quality_score = ${quality}::real, updated_at = NOW(),
-					status = CASE WHEN verdict.rejected THEN 'rejected' ELSE req.status END,
-					attempts = req.attempts + CASE WHEN verdict.rejected THEN 1 ELSE 0 END
-				FROM verdict
-				WHERE req.id IN (SELECT id FROM waiting)
-				RETURNING req.monitor_id::text AS "monitorId", verdict.rejected
+				  AND NOT EXISTS (
+					SELECT 1 FROM resource_requests other
+					WHERE other.target_key = ${key} AND other.status = 'pending' AND other.requester <> 'monitor'
+				  )
+				RETURNING 1
 			)
-			SELECT "monitorId" FROM updated WHERE rejected AND "monitorId" IS NOT NULL
+			SELECT EXISTS (SELECT 1 FROM rejected)
+			    OR EXISTS (SELECT 1 FROM resource_requests WHERE id = ${requestId}::uuid AND status = 'rejected') AS rejected
 		`);
-		return rows.map(({ monitorId }) => monitorId);
+		return rows[0]!.rejected;
 	});
 }
 

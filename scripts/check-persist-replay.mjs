@@ -61,13 +61,12 @@ const hosted = (text) => ({
 	previewImageHeight: null,
 	qualityScore: null,
 });
-const view = ({ id, outcome, deriveEntities, imports, carriers, revision }) => ({
+const view = ({ id, outcome, deriveEntities, imports, revision }) => ({
 	id,
 	outcome,
 	revision,
 	deriveEntities,
 	imports,
-	carriers,
 });
 const same = (a, b) => JSON.stringify(view(a)) === JSON.stringify(view(b));
 const blob = async () => true;

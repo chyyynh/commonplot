@@ -91,7 +91,7 @@ interface Bibliography extends Node {
 	type: 'bibliography';
 }
 
-/** A citation of the body's `resource_references` row whose ordinal is `identifier`. */
+/** A citation of the body's `bibliography` entry whose ordinal is `identifier`. */
 export interface Cite extends Node {
 	type: 'cite';
 	kind?: 'parenthetical';
@@ -728,7 +728,7 @@ export function paragraphsTree(texts: readonly string[]): Root {
 	};
 }
 
-/** A citation of the `resource_references` row whose ordinal is `ordinal`. */
+/** A citation of the `bibliography` entry whose ordinal is `ordinal`. */
 export function citeOf(ordinal: number): Cite {
 	return { type: 'cite', kind: 'parenthetical', identifier: String(ordinal), label: String(ordinal) };
 }
