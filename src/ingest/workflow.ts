@@ -25,7 +25,7 @@ import {
 	type ResourcePersistenceTarget,
 	writePaperPage,
 } from '../store/resources';
-import { failRequests, judgeMonitorRequests } from './requests';
+import { failRequests, rejectMonitorRequests } from './requests';
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
 function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
@@ -180,12 +180,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			boilerplateRemoved,
 		});
 		// Only entries below the threshold can be rejected; accepted ones record their score when fulfilled.
-		// A user or a resync waiting for the same page keeps it.
 		if (
 			quality !== null &&
 			quality < QUALITY_MIN &&
-			(await step.do('judge-monitor-requests-v3', STORAGE_STEP, () =>
-				withCoreDb(this.env, (db) => judgeMonitorRequests(db, target.requestId, quality, QUALITY_MIN)),
+			(await step.do('reject-monitor-requests-v1', STORAGE_STEP, () =>
+				withCoreDb(this.env, (db) => rejectMonitorRequests(db, target.requestId, quality)),
 			))
 		)
 			return { outcome: 'rejected', quality };
@@ -223,7 +222,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		if (owned.fresh && persistence.id !== owned.resourceId && persistence.outcome === 'kept')
 			await step.do('drop-unowned-images-v1', async () => ({ deleted: await deleteOwnedImages(this.env.IMAGES, owned.resourceId) }));
 		run.writtenAt = persistence.writtenAt;
-		await this.followUp(step, instanceId, hosted, persistence);
+		await this.followUp(step, instanceId, hosted, persistence, persistenceTarget);
 		console.info({ tag: 'WORKFLOW', msg: 'Completed', resource_id: persistence.id, target_kind: target.kind });
 		return { outcome: 'ready', resourceId: persistence.id, revision: persistence.revision };
 	}
@@ -281,8 +280,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	 * What follows a published Resource. Every follow-up runs to completion even when another fails: the Resource is
 	 * published, so a lost follow-up is logged rather than failing the import that already landed.
 	 */
-	private async followUp(step: WorkflowStep, instanceId: string, hosted: PublishedSource, persistence: Persistence) {
-		const { id: resourceId, revision, replacedId, imports } = persistence;
+	private async followUp(
+		step: WorkflowStep,
+		instanceId: string,
+		hosted: PublishedSource,
+		persistence: Persistence,
+		target: ResourcePersistenceTarget,
+	) {
+		const { id: resourceId, revision, imports } = persistence;
 		const written = persistence.outcome === 'written';
 		const followUps: Array<{ name: string; when: boolean; run: () => Promise<unknown> }> = [
 			{
@@ -317,7 +322,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				run: () =>
 					step.do('enqueue-resolved-ai-search-sync-v3', STORAGE_STEP, async () => {
 						await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch(
-							[resourceId, ...(replacedId ? [replacedId] : [])].map((id) => ({ body: { resourceId: id } })),
+							[resourceId, ...(target.kind === 'draft' && target.uploadId ? [target.uploadId] : [])].map((id) => ({
+								body: { resourceId: id },
+							})),
 						);
 					}),
 			},

@@ -46,7 +46,6 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 		       resource.original_lang,
 		       resource.published_date AS published_at,
 		       COALESCE(resource.source_name, 'File') AS source,
-		       resource.subject_resource_id::text AS subject_id,
 		       COALESCE((
 		         SELECT jsonb_agg(
 		           jsonb_build_object(
@@ -88,7 +87,7 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 
 /** Compact fingerprint of everything indexed for `resource`, so post-sync checks never reload full bodies. */
 const SEARCH_FINGERPRINT_SQL = sql`MD5(jsonb_build_array(
-	resource.kind, resource.revision, resource.updated_at, resource.published_date, resource.source_name, resource.subject_resource_id,
+	resource.kind, resource.revision, resource.updated_at, resource.published_date, resource.source_name,
 	(SELECT jsonb_agg(jsonb_build_array(tr.lang, tr.updated_at) ORDER BY tr.lang)
 	 FROM resource_derivations tr
 	 WHERE tr.resource_id = resource.id AND tr.kind = 'translation' AND tr.status = 'done' AND ${inArray(sql`tr.lang`, CONTENT_TRANSLATION_LANGS)})
@@ -121,25 +120,30 @@ export async function syncSearchDocuments(
 	return { written: loaded.size, changed };
 }
 
-/**
- * Carriers give way to the Resource they discuss when it is itself searchable and of an allowed
- * kind, so each subject appears once, at its best-ranked position.
- */
-async function collapseCarriers(env: CoreEnv, hits: CorpusHit[], kinds?: readonly ResourceKind[]) {
-	const carrierIds = hits.filter((hit) => hit.subjectId).map((hit) => hit.id);
-	if (!carrierIds.length) return hits;
+/** What each of these Resources discusses, by its id: a subject that is readable and of an allowed kind. */
+async function subjectsOf(env: CoreEnv, ids: readonly string[], kinds?: readonly ResourceKind[]): Promise<Map<string, string>> {
+	if (!ids.length) return new Map();
 	const { rows } = await withCoreDb(env, (db) =>
 		db.execute<{ id: string; subject_id: string }>(sql`
 		SELECT carrier.id::text, resource.id::text AS subject_id
 		FROM resources carrier
 		JOIN resources resource ON resource.id = carrier.subject_resource_id
-		WHERE ${inArray(sql`carrier.id`, carrierIds)}
+		WHERE ${inArray(sql`carrier.id`, ids)}
 		  AND ${READABLE_ORIGINAL_SQL}
 		  ${kinds ? sql`AND ${inArray(sql`resource.kind`, kinds)}` : sql``}
 	`),
 	);
-	const subjects = new Map(rows.map((row) => [row.id, row.subject_id]));
-	const collapsed = new Map<string, Omit<CorpusHit, 'subjectId'>>();
+	return new Map(rows.map((row) => [row.id, row.subject_id]));
+}
+
+/** Carriers give way to the Resource they discuss, so each subject appears once, at its best-ranked position. */
+async function collapseCarriers(env: CoreEnv, hits: readonly CorpusHit[], kinds?: readonly ResourceKind[]): Promise<CorpusHit[]> {
+	const subjects = await subjectsOf(
+		env,
+		hits.map((hit) => hit.id),
+		kinds,
+	);
+	const collapsed = new Map<string, CorpusHit>();
 	for (const hit of hits) {
 		const id = subjects.get(hit.id) ?? hit.id;
 		// A carrier's passages quote the carrier, not its subject, so only the subject's own text counts.
@@ -197,15 +201,7 @@ async function nearestSubjects(
 	excluded: readonly string[],
 ): Promise<Array<{ id: string; similarity: number }>> {
 	const ids = matches.map((match) => vectorResourceId(match.id));
-	const looked = [...new Set([...ids, ...excluded])];
-	if (!looked.length) return [];
-	const { rows } = await withCoreDb(env, (db) =>
-		db.execute<{ id: string; subject_id: string }>(sql`
-		SELECT id::text, subject_resource_id::text AS subject_id FROM resources
-		WHERE ${inArray(sql`id`, looked)} AND subject_resource_id IS NOT NULL
-	`),
-	);
-	const subjects = new Map(rows.map((row) => [row.id, row.subject_id]));
+	const subjects = await subjectsOf(env, [...new Set([...ids, ...excluded])]);
 	const subjectOf = (id: string) => subjects.get(id) ?? id;
 	const skip = new Set(excluded.flatMap((id) => [id, subjectOf(id)]));
 	const near = new Map<string, number>();

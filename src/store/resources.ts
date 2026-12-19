@@ -26,18 +26,14 @@ import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
 import { pendingDerivations, syncDerivations } from '../derive/workflow';
-import { kindWhere, lockKeys, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL, REQUEST_LOCK } from './db';
+import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
 
 /**
  * In the transaction that wrote or kept the Resource: locks the lead's key so no joiner races this settle, settles
  * every request waiting on that key, and returns the user imports among them.
  */
-async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, qualityScore: number | null = null) {
-	const { rows: locked } = await tx.execute<{ key: string }>(sql`
-		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended(${REQUEST_LOCK}::text || target_key, 0))
-		FROM resource_requests WHERE id = ${requestId}::uuid
-	`);
-	const key = locked[0]?.key ?? null;
+async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, qualityScore: number | null) {
+	const key = await lockLeadKey(tx, requestId);
 	if (!key) return [];
 	const { rows } = await tx.execute<{ imports: string[] }>(sql`
 		WITH alias_key AS (
@@ -80,7 +76,6 @@ type StoredResource = Readonly<{
 	id: string;
 	hasOriginal: boolean;
 	originalChars: number;
-	subjectResourceId: string | null;
 	revision: number;
 	kind: ResourceKind;
 	fileType: string | null;
@@ -146,7 +141,6 @@ async function lockResourceIfAny(db: NodePgDatabase, resourceId: string, include
 	const result = await db.execute<LockedRoot>(sql`
 		SELECT resource.id::text, resource.kind, resource.url,
 		       resource.original_lang AS "originalLang", resource.file_type AS "fileType", resource.resource_platform AS "resourcePlatform",
-		       resource.subject_resource_id::text AS "subjectResourceId",
 		       COALESCE((${kindWhere(sql`resource.kind`, 'titled', false)} OR BTRIM(resource.title) <> '') AND body.resource_id IS NOT NULL, false)
 		         AS "hasOriginal",
 		       COALESCE(body.characters, 0) AS "originalChars",
@@ -327,7 +321,7 @@ async function writeCanonicalResource(
 					: sql`UPDATE resources SET (${columns}) = (${values})
 					      WHERE id = ${resourceId}::uuid`
 			}
-			RETURNING id, kind, url, original_lang, file_type, resource_platform, subject_resource_id, revision
+			RETURNING id, kind, url, original_lang, file_type, resource_platform, revision
 		), written_content AS (
 			INSERT INTO resource_content (resource_id, tree, characters, next_block_id, bibliography)
 			SELECT written_resource.id, ${tree}::jsonb, char_length(incoming.content), ${body.next}::integer,
@@ -399,7 +393,7 @@ async function writeCanonicalResource(
 			  AND target_resource_id IS NULL AND source_resource_id <> ${resourceId}::uuid
 		)
 		SELECT r.id::text, r.kind, r.url, r.original_lang AS "originalLang", r.file_type AS "fileType",
-		       r.resource_platform AS "resourcePlatform", r.subject_resource_id::text AS "subjectResourceId",
+		       r.resource_platform AS "resourcePlatform",
 		       true AS "hasOriginal", char_length(${content}::text)::integer AS "originalChars",
 		       r.revision,
 		       COALESCE((
@@ -434,7 +428,7 @@ export async function persistResolvedResource(
 	const content = stringifyMarkdown(resource.tree);
 	const result = await db.transaction(async (tx) => {
 		// A retried step whose commit already landed answers what that commit did, instead of writing again.
-		const replayed = await committedPersistence(tx, target, requestId, runId);
+		const replayed = await committedPersistence(tx, requestId, runId);
 		if (replayed) return replayed;
 		const claim = await claimRow(tx, resource, content.length, target, blobExists);
 		const written = await writeOriginal(tx, resource, content, target, claim, requestId);
@@ -447,10 +441,10 @@ export async function persistResolvedResource(
 				ON CONFLICT (scheme, value) DO UPDATE SET preferred = false WHERE stored.resource_id = EXCLUDED.resource_id
 			`);
 		const imports = await fulfillRequests(tx, requestId, claim.resourceId, resource.qualityScore);
-		// An upload read as a paper is that paper: a file Resource an earlier, unidentified attempt wrote for it goes, and
-		// its search document with it.
-		const replacedId = target.kind === 'draft' ? (target.uploadId ?? null) : null;
-		if (replacedId) await tx.execute(sql`DELETE FROM resources WHERE id = ${replacedId}::uuid AND stored_object_id = ${replacedId}::uuid`);
+		// An upload read as a paper is that paper: a file Resource an earlier, unidentified attempt wrote for it goes;
+		// the run syncs its search document.
+		if (target.kind === 'draft' && target.uploadId)
+			await tx.execute(sql`DELETE FROM resources WHERE id = ${target.uploadId}::uuid AND stored_object_id = ${target.uploadId}::uuid`);
 		const stored = written ?? claim.root!;
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
 		const synced = written
@@ -466,7 +460,6 @@ export async function persistResolvedResource(
 			...stored,
 			outcome: claim.outcome,
 			...synced,
-			replacedId,
 			imports,
 		};
 	});
@@ -484,7 +477,7 @@ export async function persistResolvedResource(
  * committed. The run's lead request is settled only by that commit, and every row the commit wrote carries its
  * transaction's time, which is how the Resource it wrote and the requests it settled are told from older ones.
  */
-async function committedPersistence(tx: NodePgDatabase, target: ResourcePersistenceTarget, requestId: string, runId: string) {
+async function committedPersistence(tx: NodePgDatabase, requestId: string, runId: string) {
 	const { rows } = await tx.execute<{ resourceId: string; written: boolean }>(sql`
 		SELECT lead.resource_id::text AS "resourceId", resource.updated_at = lead.updated_at AS written
 		FROM resource_requests lead JOIN resources resource ON resource.id = lead.resource_id
@@ -509,7 +502,6 @@ async function committedPersistence(tx: NodePgDatabase, target: ResourcePersiste
 		...stored,
 		outcome,
 		...open,
-		replacedId: target.kind === 'draft' ? (target.uploadId ?? null) : null,
 		imports: settled.rows.map(({ id }) => id),
 	};
 }
@@ -518,7 +510,8 @@ type RowClaim = Readonly<{
 	resourceId: string;
 	root: LockedRoot | null;
 	outcome: PersistOutcome;
-	subjectCandidates: Awaited<ReturnType<typeof findResourceCandidates>>[number];
+	/** What the Resource discusses, when it is already here to read. */
+	subjectResourceId: string | null;
 }>;
 
 /** Locks every identity the Resource, its subject, and its account creators are known by, then decides which row it is and whether its original is replaced. */
@@ -554,7 +547,7 @@ async function claimRow(
 	}
 	const candidates = await findResourceCandidates(tx, target.kind === 'draft' ? identities : identities.slice(1));
 	const rootCandidates = target.kind === 'draft' ? candidates.shift()! : [];
-	const subjectCandidates = candidates[0] ?? [];
+	const subject = soleOwner(candidates[0] ?? []);
 	// Each candidate is already committed; another attempt finds the same ones.
 	if (target.kind === 'draft' && rootCandidates.length > 1) throw new NonRetryableError('Resolved identity is ambiguous');
 	// An unidentified upload's file Resource has its object's id, written by its first attempt.
@@ -571,7 +564,7 @@ async function claimRow(
 		(target.kind === 'draft' && target.uploadId !== undefined && contentLength * MIN_REACQUIRED_CONTENT_RATIO > root.originalChars)
 			? 'written'
 			: 'kept';
-	return { resourceId, root, outcome, subjectCandidates };
+	return { resourceId, root, outcome, subjectResourceId: subject?.hasOriginal && subject.id !== resourceId ? subject.id : null };
 }
 
 /**
@@ -585,10 +578,8 @@ async function writeOriginal(
 	claim: RowClaim,
 	requestId: string,
 ): Promise<StoredResource | null> {
-	const { resourceId, root, outcome, subjectCandidates } = claim;
-	if (outcome === 'written') {
-		const subject = soleOwner(subjectCandidates);
-		const subjectResourceId = subject && subject.id !== resourceId && (await lockResource(tx, subject.id)).hasOriginal ? subject.id : null;
+	const { resourceId, root, outcome, subjectResourceId } = claim;
+	if (outcome === 'written')
 		return writeCanonicalResource(
 			tx,
 			resourceId,
@@ -601,7 +592,6 @@ async function writeOriginal(
 			target.kind === 'upload' ? target.objectId : null,
 			target.kind !== 'upload',
 		);
-	}
 	if (target.kind === 'existing')
 		console.warn({ tag: 'PERSIST', msg: 'Reacquired original is much shorter; kept the stored one', resource_id: resourceId });
 	if (root?.kind === 'paper' && resource.kind === 'paper') {
@@ -781,19 +771,8 @@ async function trackSiteDefaultPreview(db: NodePgDatabase, resourceId: string, r
 	`);
 }
 
-/**
- * Deletes the Resource, whose rows in every table that names it go with it, and says what it leaves outside the
- * database: the carriers that discussed it, whose vectors name it.
- */
-export async function deleteResource(db: NodePgDatabase, resourceId: string): Promise<{ deleted: boolean; carriers: string[] }> {
-	const { rows } = await db.execute<{ deleted: boolean; carriers: string[] }>(sql`
-		WITH carriers AS (
-			SELECT id::text FROM resources WHERE subject_resource_id = ${resourceId}::uuid
-		), deleted AS (
-			DELETE FROM resources WHERE id = ${resourceId}::uuid RETURNING id
-		)
-		SELECT EXISTS (SELECT 1 FROM deleted) AS deleted,
-		       COALESCE((SELECT array_agg(id) FROM carriers), ARRAY[]::text[]) AS carriers
-	`);
-	return rows[0] ?? { deleted: false, carriers: [] };
+/** Deletes the Resource, whose rows in every table that names it go with it; false when it was already gone. */
+export async function deleteResource(db: NodePgDatabase, resourceId: string): Promise<boolean> {
+	const { rowCount } = await db.execute(sql`DELETE FROM resources WHERE id = ${resourceId}::uuid`);
+	return Boolean(rowCount);
 }

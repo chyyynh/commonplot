@@ -11,7 +11,7 @@ import {
 } from '../contracts/processing-target';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { coreExports, createInstances } from '../exports.ts';
-import { lockKeys, REQUEST_LOCK } from '../store/db';
+import { lockKeys, lockLeadKey, REQUEST_LOCK } from '../store/db';
 import { findResourcesByUrls } from '../store/resources';
 
 /**
@@ -204,15 +204,6 @@ async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): P
 	});
 }
 
-/** Takes the lead's key lock so settling never races a joiner; returns the locked key. */
-async function lockLeadKey(tx: NodePgDatabase, requestId: string): Promise<string | null> {
-	const { rows } = await tx.execute<{ key: string }>(sql`
-		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended(${REQUEST_LOCK}::text || target_key, 0))
-		FROM resource_requests WHERE id = ${requestId}::uuid
-	`);
-	return rows[0]?.key ?? null;
-}
-
 /**
  * Fails the lead and every request waiting on its key, or only the lead when `alone`. A request whose Resource is
  * already written is fulfilled instead. A monitor request retries after a doubling wait; any other gives up. A lead that
@@ -237,33 +228,29 @@ export async function failRequests(db: NodePgDatabase, requestId: string, error:
 }
 
 /**
- * Records a monitor's judged entry on every request waiting on its key, under the key's lock so none joins meanwhile, and
- * rejects them when the score is below `min` and only monitors wait: a monitor never asks for a rejected URL again. A
- * user or a resync waiting too keeps it. Returns whether it was rejected.
+ * Rejects the entry the lead asked for, under its key's lock so none joins meanwhile, when only monitors wait for it: a
+ * monitor never asks for a rejected URL again. A user or a resync waiting too keeps it. Returns whether it is rejected,
+ * also when an earlier try of the same step already did.
  */
-export async function judgeMonitorRequests(db: NodePgDatabase, requestId: string, quality: number, min: number) {
+export async function rejectMonitorRequests(db: NodePgDatabase, requestId: string, quality: number): Promise<boolean> {
 	return db.transaction(async (tx) => {
 		const key = await lockLeadKey(tx, requestId);
 		if (!key) return false;
 		const { rows } = await tx.execute<{ rejected: boolean }>(sql`
-			WITH waiting AS MATERIALIZED (
-				SELECT id, requester, monitor_id FROM resource_requests
+			WITH rejected AS (
+				UPDATE resource_requests SET
+					status = 'rejected', quality_score = ${quality}::real, attempts = attempts + 1, updated_at = NOW()
 				WHERE target_key = ${key} AND status = 'pending'
-				FOR UPDATE
-			), verdict AS (
-				SELECT ${quality}::real < ${min}::real AND count(*) > 0 AND bool_and(requester = 'monitor') AS rejected FROM waiting
-			), updated AS (
-				UPDATE resource_requests req SET
-					quality_score = ${quality}::real, updated_at = NOW(),
-					status = CASE WHEN verdict.rejected THEN 'rejected' ELSE req.status END,
-					attempts = req.attempts + CASE WHEN verdict.rejected THEN 1 ELSE 0 END
-				FROM verdict
-				WHERE req.id IN (SELECT id FROM waiting)
-				RETURNING verdict.rejected
+				  AND NOT EXISTS (
+					SELECT 1 FROM resource_requests other
+					WHERE other.target_key = ${key} AND other.status = 'pending' AND other.requester <> 'monitor'
+				  )
+				RETURNING 1
 			)
-			SELECT COALESCE(bool_or(rejected), false) AS rejected FROM updated
+			SELECT EXISTS (SELECT 1 FROM rejected)
+			    OR EXISTS (SELECT 1 FROM resource_requests WHERE id = ${requestId}::uuid AND status = 'rejected') AS rejected
 		`);
-		return rows[0]?.rejected ?? false;
+		return rows[0]!.rejected;
 	});
 }
 

@@ -113,12 +113,12 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	 */
 	async removeResource(resourceId: string) {
 		const id = z.uuid().parse(resourceId);
-		const { deleted, carriers } = await withCoreDb(this.env, (db) => deleteResource(db, id));
+		const deleted = await withCoreDb(this.env, (db) => deleteResource(db, id));
 		const images = await deleteOwnedImages(this.env.IMAGES, resourceImageOwner(id).creator);
-		// The Resource's vectors are deleted, and its carriers' written again without it as their subject.
-		await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch([id, ...carriers].map((each) => ({ body: { resourceId: each } })));
-		console.info({ tag: 'CORE', msg: 'Resource removed', resource_id: id, deleted, images, carriers: carriers.length });
-		return { deleted, images, carriers: carriers.length };
+		// The sync finds no Resource and deletes its vectors.
+		await this.env.RESOURCE_SEARCH_SYNC_QUEUE.send({ resourceId: id });
+		console.info({ tag: 'CORE', msg: 'Resource removed', resource_id: id, deleted, images });
+		return { deleted, images };
 	}
 
 	/** Draws the first page of a paper or a document as its image, for those that arrived before it was drawn this way. */

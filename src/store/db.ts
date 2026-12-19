@@ -38,6 +38,15 @@ export async function lockKeys(tx: NodePgDatabase, prefix: string, keys: readonl
 	`);
 }
 
+/** Takes the lock on the key the request `requestId` leads, so settling never races a joiner; returns the key. */
+export async function lockLeadKey(tx: NodePgDatabase, requestId: string): Promise<string | null> {
+	const { rows } = await tx.execute<{ key: string }>(sql`
+		SELECT target_key AS key, pg_advisory_xact_lock(hashtextextended(${REQUEST_LOCK}::text || target_key, 0))
+		FROM resource_requests WHERE id = ${requestId}::uuid
+	`);
+	return rows[0]?.key ?? null;
+}
+
 /** A `RESOURCE_KINDS` rule as SQL: `column IN (…)` over the kinds it selects, written as literals. */
 export function kindWhere(column: SQL, rule: ResourceKindRule, value = true): SQL {
 	const kinds = resourceKindsWhere(rule, value);

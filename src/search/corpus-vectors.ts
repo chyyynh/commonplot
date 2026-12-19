@@ -7,7 +7,6 @@ export type SearchDocument = {
 	original_lang: string;
 	published_at: string | null;
 	source: string | null;
-	subject_id: string | null;
 	translations: Array<{ lang: string; title: string | null; summary: string | null; content: string | null }>;
 };
 
@@ -129,8 +128,6 @@ function corpusVectors(document: SearchDocument): CorpusVector[] {
 		kind: document.kind,
 		// Unix seconds: Vectorize filters ranges on numbers only.
 		...(document.published_at === null ? {} : { published_at: Math.floor(new Date(document.published_at).getTime() / 1000) }),
-		// Carriers such as link posts and reposts name the Resource they discuss.
-		...(document.subject_id ? { subject_id: document.subject_id } : {}),
 		// Search ranks one-line posts below articles that match as well.
 		chars: content.length,
 	};
@@ -225,7 +222,7 @@ export async function readDocumentVectors(env: CoreEnv, resourceIds: readonly st
 
 /** A matched passage of a Resource's indexed text, trimmed for a model to judge relevance. */
 export type SearchPassage = { text: string; score: number };
-export type CorpusHit = { id: string; subjectId: string | null; score: number; passages: SearchPassage[] };
+export type CorpusHit = { id: string; score: number; passages: SearchPassage[] };
 
 /** Vectorize returns at most 50 matches with metadata; one long Resource can fill several. */
 const QUERY_TOP_K = 50;
@@ -259,12 +256,7 @@ export async function queryCorpusVectors(
 		const id = vectorResourceId(match.id);
 		const metadata = match.metadata ?? {};
 		const score = match.score * lengthWeight(Number(metadata.chars ?? 0));
-		const hit = hits.get(id) ?? {
-			id,
-			subjectId: typeof metadata.subject_id === 'string' ? metadata.subject_id : null,
-			score,
-			passages: [],
-		};
+		const hit = hits.get(id) ?? { id, score, passages: [] };
 		hit.score = Math.max(hit.score, score);
 		hits.set(id, hit);
 		// Matches come best first, so the first passages kept are the best.
