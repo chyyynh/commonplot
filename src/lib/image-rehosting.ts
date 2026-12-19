@@ -11,6 +11,8 @@ const REHOST_TIMEOUT_MS = 8_000;
 const MAX_SOURCE_IMAGE_BYTES = 10 * 1024 * 1024;
 const SOURCE_USER_AGENT = crawlerUserAgent('commonplot-media-rehost');
 const IMAGE_LIST_PAGE = 100;
+/** Pictures of one Resource hosted at once: as many connections as one Worker invocation may have waiting for an answer. */
+const REHOST_CONCURRENCY = 6;
 const NULL_IMAGE_DIMENSIONS = { height: null, width: null } as const;
 
 type ImageDimensions = Readonly<Pick<HostedResourceImage, 'height' | 'width'>>;
@@ -133,14 +135,23 @@ async function storedImage(
 	return uploadImage(images, owner, name, await load());
 }
 
-/** One stored copy per owner and source URL (already normalized by `resourceImageSources`), so acquiring a Resource again reuses its images. */
-async function rehostResourceImage(images: ImagesBinding, { url: sourceUrl, owner }: ResourceImageSource): Promise<HostedResourceImage> {
-	const image = await storedImage(images, owner, hash('sha256', sourceUrl, 'hex'), async () => {
+/**
+ * One stored copy per owner and source URL (already normalized by `resourceImageSources`), so acquiring a Resource again
+ * reuses its images. A new owner has none, so its image is uploaded without looking for it first.
+ */
+async function rehostResourceImage(
+	images: ImagesBinding,
+	{ url: sourceUrl, owner }: ResourceImageSource,
+	newOwner: boolean,
+): Promise<HostedResourceImage> {
+	const name = hash('sha256', sourceUrl, 'hex');
+	const load = async () => {
 		const bytes = await fetchImageSource(sourceUrl);
 		const dimensions = await probeImageDimensions(images, new Blob([bytes]).stream(), sourceUrl);
 		const filename = new URL(sourceUrl).pathname.split('/').filter(Boolean).at(-1)?.slice(0, 180) || 'resource-image';
 		return { bytes, filename, metadata: { sourceUrl, ...dimensions } };
-	});
+	};
+	const image = newOwner ? await uploadImage(images, owner, name, await load()) : await storedImage(images, owner, name, load);
 	return { owner: owner.creator, deliveryUrl: deliveryUrl(image), sourceUrl, ...(await hostedDimensions(images, image, sourceUrl)) };
 }
 
@@ -187,21 +198,23 @@ export async function deleteOwnedImages(images: ImagesBinding, creator: string):
 	}
 }
 
+/** Hosts every source. `newResourceId` is the Resource this run makes, if it does: nothing is stored under it yet. */
 export async function stageResourceImages(
 	env: CoreEnv,
 	step: WorkflowStep,
 	processingId: string,
 	sources: readonly ResourceImageSource[],
+	newResourceId: string | null,
 ): Promise<HostedResourceImage[]> {
 	if (sources.length === 0) return [];
 	// Step names follow source order, so replay stays deterministic however the pool interleaves.
-	const images = await pLimit(3).map(sources, (source, index) =>
+	const images = await pLimit(REHOST_CONCURRENCY).map(sources, (source, index) =>
 		step
 			.do(
 				`rehost-resource-image-v5-${index}`,
 				// An optional image (a preview or avatar) is tried once; nothing waits on it.
 				{ retries: { limit: source.optional ? 0 : 3, delay: '5 seconds', backoff: 'exponential' }, timeout: '10 minutes' },
-				() => rehostResourceImage(env.IMAGES, source),
+				() => rehostResourceImage(env.IMAGES, source, source.owner.creator === newResourceId),
 			)
 			.catch((error: unknown) => {
 				if (!source.optional) throw error;

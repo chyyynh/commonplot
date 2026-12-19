@@ -39,6 +39,8 @@ type ResourceProcessingOutput =
 type Persistence = Awaited<ReturnType<typeof persistResolvedResource>>;
 type PublishedSource = Parameters<typeof persistResolvedResource>[1];
 type ImageOwnerClaim = Awaited<ReturnType<typeof claimImageOwner>>;
+/** What acquisition found, before the judgement says its language. */
+type AcquiredOriginal = Omit<NormalizedResource, 'originalLang'>;
 
 /** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
 function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
@@ -60,6 +62,11 @@ function persistenceTargetOf(target: ResourceProcessingTarget, kind: ResourceKin
 		case 'storedBlob':
 			return kind === 'paper' ? { kind: 'draft', id: newId, uploadId: target.objectId } : { kind: 'upload', objectId: target.objectId };
 	}
+}
+
+/** The Resource with the pictures that are its own: a site's default card is none, and is not hosted. */
+function picturedBy<T extends AcquiredOriginal>(resource: T, owned: ImageOwnerClaim): T {
+	return owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource;
 }
 
 /** Drops images hosted under a speculative fresh Resource ID if the Resource never landed in Postgres. */
@@ -112,7 +119,17 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		if (!input) return { outcome: 'superseded' };
 
 		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, instanceId);
-		const judged = await stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId);
+		// A monitor's entry is judged before its pictures are hosted, so a rejected one stores none. Whoever else asked chose
+		// it already, and waits for it: its pictures are hosted beside the judgement, which takes none out of the tree.
+		const monitored = target.requester === 'monitor';
+		// Both settle before either failure is raised, so the rollback finds every picture hosted.
+		const [judgement, early] = await Promise.allSettled([
+			stageJudge(this.env, step, raw, { identify: unidentified, quality: monitored }, instanceId),
+			monitored ? null : this.stageImages(step, target, raw, instanceId),
+		]);
+		if (judgement.status === 'rejected') throw judgement.reason;
+		if (early.status === 'rejected') throw early.reason;
+		const judged = judgement.value;
 		Object.assign(run, {
 			resourceKind: judged.resource.kind,
 			resourcePlatform: judged.resource.resourcePlatform,
@@ -132,7 +149,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		)
 			return { outcome: 'rejected', quality: judged.quality };
 
-		const { owned, hosted } = await this.stageImages(step, target, judged.resource, judged.quality, instanceId);
+		const { owned, images } = early.value ?? (await this.stageImages(step, target, judged.resource, instanceId));
+		const hosted: PublishedSource = {
+			...withHostedImages(picturedBy(judged.resource, owned), owned.resourceId, images),
+			qualityScore: judged.quality,
+		};
 		const persistenceTarget = persistenceTargetOf(target, judged.resource.kind, owned.resourceId);
 		const persistence = await this.persist(step, target, hosted, persistenceTarget, owned, instanceId, run);
 		await this.followUp(step, instanceId, hosted, persistence, persistenceTarget);
@@ -162,14 +183,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		}
 	}
 
-	/** Claims the image owner ID (with saga rollback for fresh IDs), hosts its images, and rewrites the Resource's image URLs. */
-	private async stageImages(
-		step: WorkflowStep,
-		target: ResourceProcessingTarget,
-		resource: NormalizedResource,
-		quality: number | null,
-		instanceId: string,
-	) {
+	/** Claims the image owner ID (with saga rollback for fresh IDs) and hosts the Resource's images under it. */
+	private async stageImages(step: WorkflowStep, target: ResourceProcessingTarget, resource: AcquiredOriginal, instanceId: string) {
 		const owned = await step.do(
 			'claim-image-owner-v1',
 			STORAGE_STEP,
@@ -179,10 +194,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				rollbackConfig: STORAGE_STEP,
 			},
 		);
-		const pictured = owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource;
-		const images = await stageResourceImages(this.env, step, instanceId, resourceImageSources(pictured, owned.resourceId));
-		const hosted: PublishedSource = { ...withHostedImages(pictured, owned.resourceId, images), qualityScore: quality };
-		return { owned, hosted };
+		const sources = resourceImageSources(picturedBy(resource, owned), owned.resourceId);
+		return { owned, images: await stageResourceImages(this.env, step, instanceId, sources, owned.fresh ? owned.resourceId : null) };
 	}
 
 	/** Commits the Resource and drops fresh images if a concurrent run won under a different Resource ID. */
