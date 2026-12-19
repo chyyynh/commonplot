@@ -117,11 +117,10 @@ async function mergeEntities(db: NodePgDatabase, loserId: string, winnerId: stri
 		// only the remaining unmoved duplicates on `loser`.
 		await tx.execute(sql`
 			WITH moved_links AS (
-				INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned, authored, author_position)
-				SELECT resource_id, ${winner}, subject, mentioned, authored, author_position FROM resource_entities WHERE entity_id = ${loser}
+				INSERT INTO resource_entities AS link (resource_id, entity_id, subject, authored, author_position)
+				SELECT resource_id, ${winner}, subject, authored, author_position FROM resource_entities WHERE entity_id = ${loser}
 				ON CONFLICT (resource_id, entity_id) DO UPDATE SET
 					subject = link.subject OR EXCLUDED.subject,
-					mentioned = link.mentioned OR EXCLUDED.mentioned,
 					authored = link.authored OR EXCLUDED.authored,
 					author_position = COALESCE(link.author_position, EXCLUDED.author_position)
 			), moved_identities AS (
@@ -180,13 +179,12 @@ export async function replaceResourceEntities(db: NodePgDatabase, resourceId: st
 			INSERT INTO entities (id, name, type)
 			SELECT entity_id, name, type FROM resolved WHERE entity_id = fresh
 		), linked AS (
-			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned)
-			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, true, true
+			INSERT INTO resource_entities AS link (resource_id, entity_id, subject)
+			SELECT DISTINCT ON (entity_id) ${resourceId}::uuid, entity_id, true
 			FROM resolved
 			ORDER BY entity_id
 			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
-				subject = true,
-				mentioned = true
+				subject = true
 		)
 		INSERT INTO entity_aliases (normalized, entity_id, written)
 		SELECT DISTINCT ON (written.key, resolved.entity_id) written.key, resolved.entity_id, written.name

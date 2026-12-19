@@ -365,8 +365,8 @@ async function writeCanonicalResource(
 			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
 			RETURNING source AS scheme, external_id AS value, entity_id
 		), written_authors AS (
-			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, mentioned, authored, author_position)
-			SELECT DISTINCT ON (stored.entity_id) written_resource.id, stored.entity_id, false, false, true, c.position
+			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, authored, author_position)
+			SELECT DISTINCT ON (stored.entity_id) written_resource.id, stored.entity_id, false, true, c.position
 			FROM written_resource
 			CROSS JOIN incoming_creators c
 			JOIN stored_identities stored ON stored.scheme = c.scheme AND stored.value = c.value
