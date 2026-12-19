@@ -214,17 +214,11 @@ async function writeCanonicalResource(
 				WHERE resource_id = ${resourceId}::uuid AND scheme = 'url' AND preferred AND value IS DISTINCT FROM ${resource.normalizedUrl}
 			), cleared_links AS (
 				DELETE FROM resource_links WHERE source_resource_id = ${resourceId}::uuid
-			), cleared_derivations AS (
-				DELETE FROM resource_derivations
-				WHERE resource_id = ${resourceId}::uuid
-				  AND NOT (kind = 'entities' AND lang = '')
-				  AND NOT (kind = 'translation' AND lang = ANY(${sql.param(translatableLangs)}::text[]))
-			), cleared_authored_only AS (
-				DELETE FROM resource_entities
-				WHERE resource_id = ${resourceId}::uuid AND authored AND NOT subject
 			)
-			UPDATE resource_entities SET authored = false, author_position = NULL
-			WHERE resource_id = ${resourceId}::uuid AND authored AND subject
+			DELETE FROM resource_derivations
+			WHERE resource_id = ${resourceId}::uuid
+			  AND NOT (kind = 'entities' AND lang = '')
+			  AND NOT (kind = 'translation' AND lang = ANY(${sql.param(translatableLangs)}::text[]))
 		`);
 	}
 	// A new revision of the original when its language, title or text changed, or a rederive asks for one: what was
@@ -308,7 +302,7 @@ async function writeCanonicalResource(
 	];
 	const backfillUrls = backfillLinks ? linkedResourceUrls(resource.normalizedUrl, resource.resourceIdentifiers) : [];
 
-	// One data-modifying CTE writes the Resource, its content (and bibliography), keys, authored entities/identities
+	// One data-modifying CTE writes the Resource, its content (and bibliography), keys, its accounts and their entities
 	// (under the locks already taken in `claimRow`), and outbound links + citations in a single round trip.
 	const { rows } = await db.execute<StoredResource & { heldKeys: { scheme: string; value: string; holder: string }[] }>(sql`
 		WITH incoming AS (
@@ -363,17 +357,6 @@ async function writeCanonicalResource(
 			LEFT JOIN entity_identities known ON known.source = account.scheme AND known.external_id = account.value
 			LEFT JOIN created_entities created ON created.id = account.fresh
 			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
-			RETURNING source AS scheme, external_id AS value, entity_id
-		), written_authors AS (
-			INSERT INTO resource_entities AS link (resource_id, entity_id, subject, authored, author_position)
-			SELECT DISTINCT ON (stored.entity_id) written_resource.id, stored.entity_id, false, true, c.position
-			FROM written_resource
-			CROSS JOIN incoming_creators c
-			JOIN stored_identities stored ON stored.scheme = c.scheme AND stored.value = c.value
-			ORDER BY stored.entity_id, c.position
-			ON CONFLICT (resource_id, entity_id) DO UPDATE SET
-				authored = true,
-				author_position = EXCLUDED.author_position
 		), written_links AS (
 			INSERT INTO resource_links (source_resource_id, kind, ordinal, normalized_url, target_resource_id)
 			SELECT written_resource.id, resolved.kind, resolved.ordinal, resolved.normalized_url,
