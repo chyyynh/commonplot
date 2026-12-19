@@ -7,8 +7,8 @@ import { z } from 'zod';
 
 export const RESOURCE_CREATOR_ROLES = ['author', 'submitter', 'channel'] as const;
 type ResourceCreatorRole = (typeof RESOURCE_CREATOR_ROLES)[number];
-/** A stored display entry in `resources.byline`; canonical account links live in `resource_entities`. */
-export type ResourceBylineEntry = Readonly<{ role: ResourceCreatorRole; name: string }>;
+/** One credited name in `resources.byline`, and the platform account it was published from when there is one. */
+export type ResourceBylineEntry = Readonly<{ role: ResourceCreatorRole; name: string; account?: ResourceCreator['account'] }>;
 export const RESOURCE_LINK_KINDS = ['links_to', 'cites'] as const;
 export type ResourceLinkKind = (typeof RESOURCE_LINK_KINDS)[number];
 /** One printed bibliography entry stored in `resource_content.bibliography`. */
