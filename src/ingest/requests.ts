@@ -1,8 +1,7 @@
 // The admission ledger and its side effects: each request's lead starts the one workflow its key needs, and a sweep
-// settles timed-out leads, promotes orphaned waiters, and revives failed list-once monitor entries.
+// settles timed-out leads, promotes orphaned waiters, and retries failed monitor entries.
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { LIST_ONCE_MONITOR_KINDS } from '../contracts/monitors';
 import {
 	type RequestTarget,
 	type ResourceProcessingTarget,
@@ -43,7 +42,7 @@ type RequestLead = Readonly<{ id: string; workflowId: string; params: ResourcePr
 
 /** Failed monitor requests wait this long, doubling per failure up to 30 days, before they are asked for again. */
 const MONITOR_RETRY = sql`interval '1 day'`;
-/** A monitor's entry that failed this often is left failed; a monitor listing it again still revives it. */
+/** A monitor's entry that failed this often is left failed. */
 const MONITOR_RETRY_ATTEMPTS = 4;
 /** A lead quiet this long is failed as timed out; a waiting request this long without a lead takes over. */
 const STALE_REQUEST = sql`interval '10 minutes'`;
@@ -67,53 +66,66 @@ function requestKey(target: RequestTarget): string | null {
 }
 
 /**
- * Records the request and claims lead in one statement when no acquisition is already in flight for its key.
- * Run under the key's lock; returns the row only when it leads a pending acquisition.
+ * Records a batch of requests in one statement under their keys' locks, electing one lead per key that has no active
+ * lead. Returns the rows that lead a pending acquisition.
  */
-async function recordRequest(tx: NodePgDatabase, request: ResourceRequest & { key: string }) {
-	const { target } = request;
-	const id = request.requester === 'user' ? request.id : crypto.randomUUID();
-	const objectId = target.kind === 'storedBlob' ? target.objectId : null;
-	const hints =
-		target.kind === 'draft'
-			? (target.sourceHints ?? null)
-			: target.kind === 'reacquire' && (target.force || target.rederive)
-				? { ...(target.force ? { force: true } : {}), ...(target.rederive ? { rederive: true } : {}) }
-				: null;
-	const columns = {
-		url: target.kind === 'draft' ? target.url : null,
-		hints: hints === null ? null : JSON.stringify(hints),
-		monitorId: request.requester === 'monitor' ? request.monitorId : null,
-		resourceId: target.kind === 'reacquire' ? target.resourceId : null,
-		userId: request.requester === 'user' ? request.userId : null,
-	};
-	const { rows } = await tx.execute<RequestRow>(sql`
-		WITH active_lead AS (
-			SELECT 1 FROM resource_requests
-			WHERE target_key = ${request.key} AND status = 'pending' AND workflow_id IS NOT NULL
+async function insertRequests(
+	tx: NodePgDatabase,
+	requests: readonly (ResourceRequest & { key: string })[],
+	monitor: boolean,
+): Promise<RequestRow[]> {
+	if (!requests.length) return [];
+	const rows = requests.map((request, ord) => {
+		const { target } = request;
+		const hints =
+			target.kind === 'draft'
+				? (target.sourceHints ?? null)
+				: target.kind === 'reacquire' && (target.force || target.rederive)
+					? { ...(target.force ? { force: true } : {}), ...(target.rederive ? { rederive: true } : {}) }
+					: null;
+		return {
+			ord,
+			id: request.requester === 'user' ? request.id : crypto.randomUUID(),
+			target_key: request.key,
+			url: target.kind === 'draft' ? target.url : null,
+			stored_object_id: target.kind === 'storedBlob' ? target.objectId : null,
+			hints,
+			requester: request.requester,
+			monitor_id: request.requester === 'monitor' ? request.monitorId : null,
+			resource_id: target.kind === 'reacquire' ? target.resourceId : null,
+			user_id: request.requester === 'user' ? request.userId : null,
+		};
+	});
+	const keys = [...new Set(rows.map(({ target_key }) => target_key))];
+	const { rows: written } = await tx.execute<RequestRow>(sql`
+		WITH incoming AS (
+			SELECT row.*, row_number() OVER (PARTITION BY row.target_key ORDER BY row.ord) AS rn
+			FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS row(
+				ord int, id uuid, target_key text, url text, stored_object_id uuid, hints jsonb,
+				requester text, monitor_id uuid, resource_id uuid, user_id text
+			)
+		), active AS (
+			SELECT DISTINCT target_key FROM resource_requests
+			WHERE target_key = ANY(${sql.param(keys)}::text[]) AND status = 'pending' AND workflow_id IS NOT NULL
 		)
 		INSERT INTO resource_requests
 			(id, target_key, url, stored_object_id, hints, requester, monitor_id, resource_id, user_id, workflow_id)
-		VALUES (
-			${id}::uuid, ${request.key}, ${columns.url}, ${objectId}::uuid, ${columns.hints}::jsonb,
-			${request.requester}, ${columns.monitorId}::uuid,
-			${columns.resourceId}::uuid, ${columns.userId},
-			CASE WHEN NOT EXISTS (SELECT 1 FROM active_lead) THEN 'rq-' || ${id} || '-a0' END
-		)
+		SELECT
+			incoming.id, incoming.target_key, incoming.url, incoming.stored_object_id, incoming.hints,
+			incoming.requester, incoming.monitor_id, incoming.resource_id, incoming.user_id,
+			CASE WHEN incoming.rn = 1 AND incoming.target_key NOT IN (SELECT target_key FROM active)
+				THEN 'rq-' || incoming.id::text || '-a0' END
+		FROM incoming
 		${
-			request.requester === 'monitor'
-				? sql`ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO UPDATE SET
-					(status, url, hints, error, retry_after, quality_score, updated_at) = ('pending', EXCLUDED.url, EXCLUDED.hints, NULL, NULL, NULL, NOW()),
-					workflow_id = CASE WHEN NOT EXISTS (SELECT 1 FROM active_lead) THEN 'rq-' || resource_requests.id::text || '-a' || resource_requests.attempts END
-					WHERE resource_requests.status = 'failed'`
+			monitor
+				? sql`ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO NOTHING`
 				: sql`ON CONFLICT (id) DO UPDATE SET
 						workflow_id = COALESCE(resource_requests.workflow_id, EXCLUDED.workflow_id)
 						WHERE resource_requests.status = 'pending'`
 		}
 		RETURNING ${REQUEST_COLUMNS}
 	`);
-	const row = rows[0];
-	return row?.status === 'pending' && row.workflowId ? row : null;
+	return written.filter((row) => row.status === 'pending' && row.workflowId);
 }
 
 /** A lead and what its workflow acquires; no params when a resync's Resource was deleted meanwhile. */
@@ -152,25 +164,18 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
 			REQUEST_LOCK,
 			keyed.map(({ key }) => key),
 		);
-		const leads: RequestLead[] = [];
-		for (const request of keyed) {
-			const lead = await recordRequest(tx, request);
-			if (lead) leads.push(toLead(lead));
-		}
-		return leads;
+		const monitor = keyed.filter(({ requester }) => requester === 'monitor');
+		const direct = keyed.filter(({ requester }) => requester !== 'monitor');
+		const leads = [...(await insertRequests(tx, direct, false)), ...(await insertRequests(tx, monitor, true))];
+		return leads.map(toLead);
 	});
 }
 
-/**
- * Asks again for the entries of list-once monitors whose wait after a failure is over. A feed lists an entry on every
- * check, which revives it; an X window only moves forward, so a tweet whose acquisition failed is never listed again and
- * waits for this sweep. Returns the leads to start.
- */
+/** Asks again for failed monitor entries whose wait is over, across every monitor kind. Returns the leads to start. */
 async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): Promise<RequestLead[]> {
 	const { rows: due } = await db.execute<{ targetKey: string }>(sql`
 		SELECT target_key AS "targetKey" FROM resource_requests
 		WHERE requester = 'monitor' AND status = 'failed' AND retry_after <= NOW() AND attempts < ${MONITOR_RETRY_ATTEMPTS}
-		  AND monitor_id IN (SELECT id FROM monitors WHERE kind = ANY(${sql.param([...LIST_ONCE_MONITOR_KINDS])}::text[]))
 		ORDER BY retry_after LIMIT ${limit}
 	`);
 	if (!due.length) return [];
@@ -188,7 +193,6 @@ async function reviveFailedMonitorRequests(db: NodePgDatabase, limit: number): P
 				       ) AS has_lead
 				FROM resource_requests
 				WHERE requester = 'monitor' AND status = 'failed' AND retry_after <= NOW() AND attempts < ${MONITOR_RETRY_ATTEMPTS}
-				  AND monitor_id IN (SELECT id FROM monitors WHERE kind = ANY(${sql.param([...LIST_ONCE_MONITOR_KINDS])}::text[]))
 				  AND target_key = ANY(${sql.param(keys)}::text[])
 			)
 			UPDATE resource_requests req SET
@@ -332,9 +336,8 @@ export async function admitRequests(db: NodePgDatabase, requests: readonly Resou
 }
 
 /**
- * Crosses the discovery -> Resource boundary for every monitor. A monitor asks for each URL once: a URL it already asked
- * for is skipped, even one that redirects to a stored Resource under another URL, and a failed one is asked again only
- * after its wait.
+ * Crosses the discovery -> Resource boundary for every monitor. A monitor asks for each URL once; retries of failed
+ * entries are handled uniformly by `reviveFailedMonitorRequests`.
  */
 export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string, drafts: SourceResourceDraft[]) {
 	const seen = new Set<string>();
@@ -366,7 +369,6 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 					await db.execute<{ key: string }>(sql`
 						SELECT target_key AS key FROM resource_requests
 						WHERE requester = 'monitor' AND monitor_id = ${monitorId}::uuid AND target_key = ANY(${sql.param(keys)}::text[])
-						  AND (status <> 'failed' OR retry_after IS NULL OR retry_after > NOW())
 					`)
 				).rows.map(({ key }) => key),
 			)
@@ -383,13 +385,11 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 	});
 	if (fulfilled.length)
 		await db.execute(sql`
-			INSERT INTO resource_requests AS current (target_key, url, requester, monitor_id, resource_id, status)
+			INSERT INTO resource_requests (target_key, url, requester, monitor_id, resource_id, status)
 			SELECT incoming.key, incoming.url, 'monitor', ${monitorId}::uuid, incoming.resource_id, 'fulfilled'
 			FROM jsonb_to_recordset(${JSON.stringify(fulfilled)}::jsonb)
 				AS incoming(key text, url text, resource_id uuid)
-			ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO UPDATE SET
-				(status, resource_id, error, retry_after, updated_at) = ('fulfilled', EXCLUDED.resource_id, NULL, NULL, NOW())
-			WHERE current.status = 'failed'
+			ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO NOTHING
 		`);
 	const leads = await admitRequests(
 		db,
@@ -401,7 +401,7 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 
 /**
  * Cron sweep: fails leads silent past the timeout (no control-plane polling), promotes waiting requests left without
- * a lead, and revives failed list-once monitor entries whose wait is over.
+ * a lead, and revives failed monitor entries whose wait is over.
  */
 export async function reconcileRequests(db: NodePgDatabase) {
 	const timedOut = await failStaleLeads(db, SWEEP_BATCH);

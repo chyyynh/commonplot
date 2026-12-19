@@ -1,22 +1,18 @@
 import { parseFeed } from 'feedsmith';
-import { fromHtml } from 'hast-util-from-html';
-import { toText } from 'hast-util-to-text';
 import { z } from 'zod';
 import type { MonitorAdapter } from '.';
-import { cleanText } from '../contracts/markdown';
 import type { SourceResourceDraft } from '../contracts/processing-target';
 import { isTrackingParameter, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { BROWSER_USER_AGENT, fetchOk, readBoundedResponseText } from '../lib/response';
 
 const MAX_FEED_BYTES = 8 * 1024 * 1024;
 const MAX_FEED_ITEMS = 30;
-const FEED_SUMMARY_MAX_CHARS = 500;
 
 /** What a feed last answered with, sent back so an unchanged feed answers 304. */
 const FeedStateSchema = z.object({ etag: z.string().optional(), lastModified: z.string().optional() });
 type FeedState = z.infer<typeof FeedStateSchema>;
-/** One entry of any feed format, in the four things a monitor reads of it; what it says of itself is still HTML. */
-type FeedEntry = Readonly<{ id?: string; link?: string; html?: string; published?: string }>;
+/** One entry of any feed format, in the fields a monitor reads of it. */
+type FeedEntry = Readonly<{ id?: string; link?: string; published?: string }>;
 type ParsedFeed = ReturnType<typeof parseFeed>;
 
 /**
@@ -38,18 +34,6 @@ function entryDate(value: unknown): string | undefined {
 	return date && !Number.isNaN(date.getTime()) ? date.toISOString() : undefined;
 }
 
-/** The first of these an entry has: a feed says what an entry holds under several names. */
-const firstHtml = (...candidates: (string | undefined)[]) => candidates.find((value) => value?.trim());
-
-/** An entry's own words as a summary's text, by innerText-style extraction, which separates blocks and skips scripts. */
-function entryDescription(html: string): string {
-	const text = cleanText(toText(fromHtml(html, { fragment: true })));
-	if (text.length <= FEED_SUMMARY_MAX_CHARS) return text;
-	const cut = text.slice(0, FEED_SUMMARY_MAX_CHARS);
-	const wordEnd = cut.lastIndexOf(' ');
-	return `${(wordEnd > FEED_SUMMARY_MAX_CHARS * 0.8 ? cut.slice(0, wordEnd) : cut).trimEnd()}…`;
-}
-
 /**
  * A feed's entries, whatever its format. Feedsmith keeps each format's own shape, so each names its own fields here:
  * an RSS item's link is its `guid` when that says it is one, an Atom entry's is its alternate link, and so on.
@@ -62,7 +46,6 @@ function feedEntries({ format, feed }: ParsedFeed, feedUrl: string): FeedEntry[]
 			return latest(feed.items).map((item) => ({
 				id: item.guid?.value,
 				link: entryLink((item.guid?.isPermaLink && item.guid.value) || item.link || item.guid?.value, feedUrl),
-				html: firstHtml(item.description, item.content?.encoded),
 				published: entryDate(item.pubDate),
 			}));
 		case 'atom':
@@ -73,7 +56,6 @@ function feedEntries({ format, feed }: ParsedFeed, feedUrl: string): FeedEntry[]
 				return {
 					id: entry.id,
 					link: entryLink(own?.href ?? entry.id, feedUrl),
-					html: firstHtml(entry.summary?.value, entry.content?.value),
 					published: entryDate(entry.published ?? entry.updated),
 				};
 			});
@@ -81,13 +63,11 @@ function feedEntries({ format, feed }: ParsedFeed, feedUrl: string): FeedEntry[]
 			return latest(feed.items).map((item) => ({
 				id: item.id,
 				link: entryLink(item.url ?? item.id, feedUrl),
-				html: firstHtml(item.summary, item.content_text, item.content_html),
 				published: entryDate(item.date_published),
 			}));
 		case 'rdf':
 			return latest(feed.items).map((item) => ({
 				link: entryLink(item.link, feedUrl),
-				html: firstHtml(item.description, item.content?.encoded),
 				published: entryDate(item.dc?.dates?.[0]),
 			}));
 	}
@@ -116,20 +96,14 @@ async function readFeed(url: string, state: FeedState): Promise<{ entries: FeedE
 	};
 }
 
-/**
- * An entry's draft, by the platform identity in its id when it has one. A feed's description only fills in for a
- * generic page, so only such a page's is read: a platform's own data says more of a video or a paper.
- */
+/** An entry's draft, carrying its feed date only for generic web pages whose HTML may omit one. */
 function feedEntryDraft(entry: FeedEntry): SourceResourceDraft | null {
 	const id = resolveResourceUrl(entry.id);
 	const url = id?.resourcePlatform ? id : resolveResourceUrl(entry.link);
 	if (!url) return null;
 	return {
 		url: url.url,
-		sourceHints: {
-			summary: (!url.resourcePlatform && entry.html && entryDescription(entry.html)) || undefined,
-			publishedDate: entry.published || undefined,
-		},
+		...(!url.resourcePlatform && entry.published ? { sourceHints: { publishedDate: entry.published } } : {}),
 	};
 }
 

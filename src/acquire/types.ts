@@ -67,7 +67,7 @@ export type ExtractionResult =
 	| { outcome: 'redirect'; url: string; extraKeys?: readonly ExtraResourceKey[] };
 
 /** Hints a source monitor already resolved for a draft. */
-export type SourceHints = Readonly<{ summary?: string; publishedDate?: string }>;
+export type SourceHints = Readonly<{ publishedDate?: string }>;
 
 /** A PDF upload as Web describes it; its bytes live under `blobKey(contentHash)`. */
 export type StoredPdf = Readonly<{ contentHash: string; fileName: string | null }>;

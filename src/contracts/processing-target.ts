@@ -4,8 +4,8 @@ import { ResourceUrlSchema } from './resource-url';
 const ResourceDraftTargetSchema = z.strictObject({
 	kind: z.literal('draft'),
 	url: ResourceUrlSchema.max(2_048),
-	// Not strict: a request queued before hints lost `originalLang` still carries it.
-	sourceHints: z.object({ summary: z.string().max(20_000).optional(), publishedDate: z.iso.datetime().optional() }).optional(),
+	// Not strict: requests queued before hints dropped `originalLang` or `summary` may still carry them.
+	sourceHints: z.object({ publishedDate: z.iso.datetime().optional() }).optional(),
 });
 
 const StoredBlobTargetSchema = z.strictObject({
