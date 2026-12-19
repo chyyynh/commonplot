@@ -27,6 +27,7 @@ export function coreGatewayOptions(env: Pick<CoreEnv, 'AI_GATEWAY_ENVIRONMENT'>,
 		gateway: {
 			id,
 			collectLog: true,
+			requestTimeoutMs: AI_REQUEST_TIMEOUT_MS,
 			retries: { maxAttempts: 1 },
 			metadata: { ...metadata, environment: env.AI_GATEWAY_ENVIRONMENT },
 		} satisfies GatewayOptions,

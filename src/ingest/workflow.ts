@@ -3,7 +3,7 @@ import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
 import { hostPaperCover } from '../acquire/pdf';
 import type { AcquisitionInput } from '../acquire/types';
-import { resourceImageSources, withHostedImages } from '../contracts/image-mapping';
+import { resourceImageOwner, resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { AUTOMATIC_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { QUALITY_MIN } from '../contracts/monitors';
@@ -146,8 +146,34 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		// An uploaded PDF identified as a paper publishes that paper, read from the upload.
 		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, instanceId);
 		const hostImages = async (source: typeof raw) => {
-			const owner = await step.do('claim-image-owner-v1', STORAGE_STEP, () =>
-				withCoreDb(this.env, (db) => claimImageOwner(db, existingResource(target, source.kind), source)),
+			const owner = await step.do(
+				'claim-image-owner-v1',
+				STORAGE_STEP,
+				() => withCoreDb(this.env, (db) => claimImageOwner(db, existingResource(target, source.kind), source)),
+				{
+					// Unwinds speculative fresh images if any later step fails or the instance is terminated with rollback.
+					rollback: async ({ output }) => {
+						if (!output?.fresh) return;
+						// Never delete images for a Resource that already landed in Postgres.
+						const committed = await withCoreDb(this.env, async (db) => {
+							const { rows } = await db.execute<{ exists: boolean }>(
+								sql`SELECT EXISTS (SELECT 1 FROM resources WHERE id = ${output.resourceId}::uuid) AS exists`,
+							);
+							return rows[0]?.exists ?? false;
+						});
+						if (committed) return;
+						const deleted = await deleteOwnedImages(this.env.IMAGES, resourceImageOwner(output.resourceId).creator);
+						if (deleted)
+							console.info({
+								tag: 'RESOURCE_IMAGE',
+								event: 'rollback_images_deleted',
+								processing_id: instanceId,
+								resource_id: output.resourceId,
+								deleted,
+							});
+					},
+					rollbackConfig: STORAGE_STEP,
+				},
 			);
 			// A site's default card is no page's own picture: it is not hosted.
 			const pictured = owner.siteDefaultPreview ? { ...source, previewImageUrl: null } : source;
@@ -155,19 +181,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			return { ...owner, images };
 		};
 		// Monitor entries judge before hosting images so rejected entries store none; non-monitor requests overlap the
-		// single Jev judge pass with image hosting, dropping any speculative fresh images if the page is rejected.
+		// single Jev judge pass with image hosting, relying on `claim-image-owner-v1`'s rollback to drop speculative fresh
+		// images if judgement, image staging, or persistence fails.
 		const earlyImagesP = target.requester === 'monitor' ? null : hostImages(raw);
 		const [judgeResult, imageResult] = await Promise.allSettled([
 			stageJudge(this.env, step, raw, { identify: unidentified, quality: target.requester === 'monitor' }, instanceId),
 			earlyImagesP,
 		]);
-		if (judgeResult.status === 'rejected') {
-			if (imageResult.status === 'fulfilled' && imageResult.value?.fresh)
-				await step.do('drop-rejected-images-v1', async () => ({
-					deleted: await deleteOwnedImages(this.env.IMAGES, imageResult.value!.resourceId),
-				}));
-			throw judgeResult.reason;
-		}
+		if (judgeResult.status === 'rejected') throw judgeResult.reason;
 		if (imageResult.status === 'rejected') throw imageResult.reason;
 		const { resource, quality, boilerplateAsked, boilerplateRemoved } = judgeResult.value;
 		Object.assign(run, {
@@ -220,7 +241,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		// Another run wrote this Resource under its own id first, and this one's original was kept out: the images it
 		// hosted under the id it chose belong to no row.
 		if (owned.fresh && persistence.id !== owned.resourceId && persistence.outcome === 'kept')
-			await step.do('drop-unowned-images-v1', async () => ({ deleted: await deleteOwnedImages(this.env.IMAGES, owned.resourceId) }));
+			await step.do('drop-unowned-images-v1', async () => ({
+				deleted: await deleteOwnedImages(this.env.IMAGES, resourceImageOwner(owned.resourceId).creator),
+			}));
 		run.writtenAt = persistence.writtenAt;
 		await this.followUp(step, instanceId, hosted, persistence, persistenceTarget);
 		console.info({ tag: 'WORKFLOW', msg: 'Completed', resource_id: persistence.id, target_kind: target.kind });

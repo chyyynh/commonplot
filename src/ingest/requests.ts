@@ -50,7 +50,6 @@ const STALE_REQUEST = sql`interval '10 minutes'`;
 const REQUEST_COLUMNS = sql`id::text, target_key AS "targetKey", requester, url, stored_object_id::text AS "storedObjectId",
 	resource_id::text AS "resourceId", hints, workflow_id AS "workflowId", status`;
 
-const WORKFLOW_RETENTION = { successRetention: '1 day', errorRetention: '7 days' } as const;
 const SWEEP_BATCH = 20;
 
 /** What every request for the same thing shares: a draft's normalized URL, an upload's object, a resync's Resource. */
@@ -320,7 +319,7 @@ async function promoteOrphanRequests(db: NodePgDatabase, limit: number): Promise
 
 /** Starts each lead's workflow; one already started is left alone. */
 async function startLeads(db: NodePgDatabase, leads: readonly RequestLead[]) {
-	const instances = leads.flatMap(({ workflowId, params }) => (params ? [{ id: workflowId, params, retention: WORKFLOW_RETENTION }] : []));
+	const instances = leads.flatMap(({ workflowId, params }) => (params ? [{ id: workflowId, params }] : []));
 	await Promise.all(leads.filter(({ params }) => !params).map(({ id }) => failRequests(db, id, 'The Resource to reacquire was deleted')));
 	await createInstances(coreExports.ResourceProcessingV2Workflow, instances);
 }

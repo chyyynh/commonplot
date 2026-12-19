@@ -27,18 +27,17 @@ text: every legible piece of text written in the picture, transcribed exactly, i
 async function readableImage(env: CoreEnv, contentHash: string) {
 	const stored = await env.R2.get(blobKey(contentHash));
 	if (!stored) throw new NonRetryableError('Uploaded image is no longer stored');
-	const bytes = await stored.arrayBuffer();
-	const stream = () => new Blob([bytes]).stream();
+	const [infoStream, resizeStream] = stored.body.tee();
 	const [info, resized] = await Promise.all([
-		env.IMAGES.info(stream()),
-		env.IMAGES.input(stream())
+		env.IMAGES.info(infoStream),
+		env.IMAGES.input(resizeStream)
 			.transform({ width: READ_IMAGE_SIDE, height: READ_IMAGE_SIDE, fit: 'scale-down' })
 			.output({ format: 'image/jpeg', quality: 85 }),
 	]);
-	const jpeg = await resized.response().arrayBuffer();
+	const base64 = await new Response(resized.image({ encoding: 'base64' })).text();
 	return {
 		size: 'width' in info ? { width: info.width, height: info.height } : null,
-		url: `data:image/jpeg;base64,${Buffer.from(jpeg).toString('base64')}`,
+		url: `data:image/jpeg;base64,${base64}`,
 	};
 }
 

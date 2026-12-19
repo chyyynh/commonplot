@@ -6,13 +6,14 @@ import { toHtml } from 'hast-util-to-html';
 import { defaultHandlers } from 'hast-util-to-mdast';
 import { DOMParser } from 'linkedom';
 import type { PhrasingContent, Root } from 'mdast';
+import { z } from 'zod';
 import { externalMediaUrl, LOOP_VIDEO_PATH, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { fetchPage } from '../lib/page-fetcher';
-import { BROWSER_USER_AGENT, readBoundedBytes, responseError } from '../lib/response';
+import { BROWSER_USER_AGENT, errorMessage, readBoundedBytes, readBoundedResponseText, responseError, statusError } from '../lib/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
 import { readDiscourseTopic } from './discourse';
 import { embedOf } from './links';
@@ -21,7 +22,19 @@ import { stagePdfDocument, storePublicPdfResponse } from './pdf';
 import type { ExtractionResult, ReadDocument } from './types';
 
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
+const BROWSER_RENDER_TIMEOUT_MS = 30_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
+const BrowserContentResponseSchema = z.discriminatedUnion('success', [
+	z.object({
+		success: z.literal(true),
+		result: z.string(),
+		meta: z.object({ status: z.number(), finalUrl: z.string().optional() }),
+	}),
+	z.object({
+		success: z.literal(false),
+		errors: z.array(z.object({ message: z.string() })).default([]),
+	}),
+]);
 const FOOTNOTE_TARGET = /^#fn:(.+)$/;
 const FOOTNOTE_ID = /^fn:(.+)$/;
 // Defuddle strips a site name it knows; pages without one keep it on the <title>
@@ -284,9 +297,58 @@ function decodeHtml(bytes: Uint8Array, contentType: string): string {
 
 type WebAcquisition = Redirect | ReadDocument | Awaited<ReturnType<typeof storePublicPdfResponse>>;
 
+async function parseHtmlPage(html: string, url: string): Promise<ReadDocument> {
+	const discourse = await readDiscourseTopic(html, url);
+	return { ...(await acquireHtmlArticle(html, url, discourse?.bodyHtml)), ...discourse?.read };
+}
+
+/**
+ * Fallback headless-browser render for JS-only SPAs or WAF/challenge-gated pages (`403` / empty article shell).
+ * Reuses the exact same `parseHtmlPage` pipeline on the rendered DOM; returns null if the browser itself fails so
+ * the caller surfaces the original static error without turning a browser outage into retry storms.
+ */
+async function tryBrowserFallback(
+	env: CoreEnv,
+	url: string,
+	reason: 'http_403' | 'empty_article',
+): Promise<Redirect | ReadDocument | null> {
+	try {
+		const response = await env.BROWSER.quickAction('content', {
+			url,
+			gotoOptions: { waitUntil: 'networkidle2', timeout: BROWSER_RENDER_TIMEOUT_MS },
+			rejectResourceTypes: ['image', 'media', 'font'],
+		});
+		const browserMs = Number(response.headers.get('x-browser-ms-used')) || null;
+		const body = BrowserContentResponseSchema.parse(
+			JSON.parse(await readBoundedResponseText(response, GENERIC_HTML_MAX_BYTES + 65_536, 'Browser response', true)),
+		);
+		if (!body.success) throw new Error(body.errors.map((error) => error.message).join('; ') || 'Browser render failed');
+		if (body.meta.status >= 400) {
+			throw statusError(body.meta.status, [400, 401, 403, 404, 410, 422], `Browser fetch failed with HTTP ${body.meta.status}`);
+		}
+		const resolved = resolveResourceUrl(body.meta.finalUrl ?? url);
+		if (!resolved) throw new Error('Browser response has no valid final URL');
+		if (resolved.resourcePlatform || resolved.identifiers.length) return { redirect: resolved.url };
+		if (!body.result.trim()) throw new NonRetryableError('Browser rendered an empty page');
+		const document = await parseHtmlPage(body.result, resolved.url);
+		console.info({ tag: 'WEB', event: 'browser_fallback', reason, host: new URL(resolved.url).hostname, browser_ms: browserMs });
+		return document;
+	} catch (error) {
+		console.warn({
+			tag: 'WEB',
+			event: 'browser_fallback_failed',
+			reason,
+			host: URL.parse(url)?.hostname ?? url,
+			error: errorMessage(error),
+		});
+		return null;
+	}
+}
+
 /**
  * Fetches a page and sorts what came back. A redirect to a platform or a paper hands back its resolved URL;
- * a PDF is stored; an HTML or XML page is read as an article.
+ * a PDF is stored; an HTML or XML page is read as an article. Falls back to Browser Run on 403 challenges or
+ * empty SPA shells.
  */
 async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisition> {
 	const { response, url: fetchedUrl } = await fetchPage(url, {
@@ -297,8 +359,14 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 			'Accept-Language': 'en-US,en;q=0.9,zh-TW;q=0.8,zh;q=0.7',
 		},
 	});
-	if (!response.ok)
-		throw await responseError(response, [400, 401, 403, 404, 410, 422], `Fetched resource failed with HTTP ${response.status}`);
+	if (!response.ok) {
+		const error = await responseError(response, [400, 401, 403, 404, 410, 422], `Fetched resource failed with HTTP ${response.status}`);
+		if (response.status === 403) {
+			const rendered = await tryBrowserFallback(env, fetchedUrl || url, 'http_403');
+			if (rendered) return rendered;
+		}
+		throw error;
+	}
 	const resolved = resolveResourceUrl(fetchedUrl);
 	if (!resolved) {
 		await response.body?.cancel();
@@ -319,8 +387,15 @@ async function acquireWebResource(env: CoreEnv, url: string): Promise<WebAcquisi
 	const bytes = await readBoundedBytes(response, GENERIC_HTML_MAX_BYTES, 'HTML response', true);
 	if (!bytes.byteLength) throw new NonRetryableError('Fetched page has no body');
 	const html = decodeHtml(new Uint8Array(bytes), contentType);
-	const discourse = await readDiscourseTopic(html, resolved.url);
-	return { ...(await acquireHtmlArticle(html, resolved.url, discourse?.bodyHtml)), ...discourse?.read };
+	try {
+		return await parseHtmlPage(html, resolved.url);
+	} catch (error) {
+		if (error instanceof NonRetryableError) {
+			const rendered = await tryBrowserFallback(env, resolved.url, 'empty_article');
+			if (rendered) return rendered;
+		}
+		throw error;
+	}
 }
 
 /** A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own extractor. */
