@@ -57,8 +57,6 @@ const DERIVATION_LEASE = sql`interval '10 minutes'`;
 const TRANSLATION_LEASE = sql`interval '20 minutes'`;
 /** The sweep gives up starting runs for a derivation after this many; a reader's request or a new acquisition still may. */
 const MAX_DERIVATION_ATTEMPTS = 5;
-/** A translation makes many model calls at once, so at most this many automatic ones run together. */
-const MAX_RUNNING_TRANSLATIONS = 200;
 /** Kinds whose content can be translated (prose kinds and video transcripts). */
 const TRANSLATABLE_KINDS = RESOURCE_KIND_NAMES.filter(isTranslatableKind);
 
@@ -214,7 +212,7 @@ async function loadDerivationSource(db: NodePgDatabase, resourceId: string, revi
 	return { ...source, content: tree ? stringifyMarkdown(tree).slice(0, ENTITY_TEXT_MAX_LENGTH) : '' };
 }
 
-/** What a translation of `revision` reads; null once replaced or no longer translatable. */
+/** What a translation of `revision` reads; null once replaced or no longer translatable. Refreshes its lease on start. */
 async function loadResourceTranslationInput(db: NodePgDatabase, resourceId: string, revision: number, lang: ContentTranslationLang) {
 	const { rows } = await db.execute<{
 		id: string;
@@ -223,6 +221,11 @@ async function loadResourceTranslationInput(db: NodePgDatabase, resourceId: stri
 		title: string | null;
 		tree: Root | null;
 	}>(sql`
+		WITH leased AS (
+			UPDATE resource_derivations SET retry_at = NOW() + ${TRANSLATION_LEASE}, updated_at = NOW()
+			WHERE resource_id = ${resourceId}::uuid AND kind = 'translation' AND lang = ${lang}
+			  AND revision = ${revision} AND status = 'pending'
+		)
 		SELECT resource.id::text, resource.kind, resource.original_lang AS "originalLang",
 		       NULLIF(BTRIM(resource.title), '') AS title,
 		       original.tree
@@ -269,6 +272,7 @@ export async function deriveEntities(
 }
 
 type ResourceDerivationPayload = Derivation & { resourceId: string; revision: number };
+type AutomaticTranslationPayload = { resourceId: string; revision: number; lang: ContentTranslationLang };
 
 /** Deterministic Workflow instance for a claimed attempt, so starting the same claim twice is a no-op. */
 function derivationInstance({ resourceId, revision, attempts, ...derivation }: DerivationRun) {
@@ -278,7 +282,25 @@ function derivationInstance({ resourceId, revision, attempts, ...derivation }: D
 	};
 }
 
-/** A run of one derivation: a translation, or entities the acquisition that wrote the original did not settle. */
+/** Deterministic Workflow instance for a background content translation run under its own native concurrency limit. */
+function translationInstance({ resourceId, revision, attempts, lang }: Extract<DerivationRun, { kind: 'translation' }>) {
+	return {
+		id: `rd-${resourceId}-translation-${lang}-r${revision}-a${attempts}`,
+		params: { resourceId, revision, lang } satisfies AutomaticTranslationPayload,
+	};
+}
+
+/** Background automatic content translation, capped natively by `AutomaticTranslationWorkflow`'s concurrency limit. */
+export class AutomaticTranslationWorkflow extends WorkflowEntrypoint<CoreEnv, AutomaticTranslationPayload> {
+	async run(event: WorkflowEvent<AutomaticTranslationPayload>, step: WorkflowStep) {
+		const { resourceId, revision, lang } = event.payload;
+		return {
+			status: (await translateResource(this.env, step, resourceId, revision, lang)) ? 'written' : 'unchanged',
+		};
+	}
+}
+
+/** A run of one derivation: a reader-requested translation, or entities the acquisition that wrote the original did not settle. */
 export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, ResourceDerivationPayload> {
 	async run(event: WorkflowEvent<ResourceDerivationPayload>, step: WorkflowStep) {
 		const { resourceId, revision, ...derivation } = event.payload;
@@ -327,7 +349,7 @@ export async function rederiveEntities(env: CoreEnv, resourceId: string) {
 	return instance.id;
 }
 
-const DERIVATION_SWEEP_BATCH = 300;
+const DERIVATION_SWEEP_BATCH = 200;
 
 /** Cron sweep: leases each due derivation (failed, queued, or whose previous lease expired) and starts its run. */
 export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
@@ -342,18 +364,6 @@ export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
 			FROM resource_derivations due
 			JOIN resources resource ON resource.id = due.resource_id AND resource.revision = due.revision
 			WHERE due.status <> 'done' AND due.kind <> 'summary' AND due.retry_at <= NOW() AND due.attempts < ${MAX_DERIVATION_ATTEMPTS}
-			  AND (due.kind <> 'translation' OR (due.resource_id, due.lang) IN (
-			    SELECT waiting.resource_id, waiting.lang
-			    FROM resource_derivations waiting
-			    JOIN resources translated ON translated.id = waiting.resource_id AND translated.revision = waiting.revision
-			    WHERE waiting.kind = 'translation' AND waiting.status <> 'done'
-			      AND waiting.retry_at <= NOW() AND waiting.attempts < ${MAX_DERIVATION_ATTEMPTS}
-			    ORDER BY waiting.retry_at
-			    LIMIT GREATEST(0, ${MAX_RUNNING_TRANSLATIONS} - (
-			      SELECT count(*) FROM resource_derivations running
-			      WHERE running.kind = 'translation' AND running.status = 'pending' AND running.retry_at > NOW()
-			    ))
-			  ))
 			ORDER BY due.retry_at
 			LIMIT ${DERIVATION_SWEEP_BATCH}
 			FOR UPDATE OF due SKIP LOCKED
@@ -362,13 +372,18 @@ export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
 		RETURNING ${RUN_COLUMNS}
 	`);
 	if (!due.length) return;
-	await createInstances(coreExports.ResourceDerivationWorkflow, due.map(derivationInstance));
+	const translations = due.filter((run): run is Extract<DerivationRun, { kind: 'translation' }> => run.kind === 'translation');
+	const others = due.filter((run) => run.kind !== 'translation');
+	await Promise.all([
+		others.length ? createInstances(coreExports.ResourceDerivationWorkflow, others.map(derivationInstance)) : undefined,
+		translations.length ? createInstances(coreExports.AutomaticTranslationWorkflow, translations.map(translationInstance)) : undefined,
+	]);
 	console.info({ tag: 'DERIVATION', msg: 'Derivation sweep', started: due.length });
 }
 
 /** Leases and starts every due content translation for `resourceId` in one query and one Workflow batch. */
 export async function admitPendingTranslations(db: NodePgDatabase, resourceId: string, automaticLangs: readonly ContentTranslationLang[]) {
-	const { rows: claimed } = await db.execute<DerivationRun>(sql`
+	const { rows: claimed } = await db.execute<Extract<DerivationRun, { kind: 'translation' }>>(sql`
 		WITH due AS (
 			SELECT lang FROM resource_derivations
 			WHERE resource_id = ${resourceId}::uuid
@@ -391,7 +406,7 @@ export async function admitPendingTranslations(db: NodePgDatabase, resourceId: s
 		RETURNING resource_id::text AS "resourceId", kind, lang, revision, attempts
 	`);
 	if (!claimed.length) return 0;
-	await createInstances(coreExports.ResourceDerivationWorkflow, claimed.map(derivationInstance));
+	await createInstances(coreExports.AutomaticTranslationWorkflow, claimed.map(translationInstance));
 	return claimed.length;
 }
 

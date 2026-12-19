@@ -72,6 +72,8 @@ export const coreWorker = defineWorker(() => ({
 		/** Finds the named entities each original is about. */
 		FASTINO_API_KEY: bindings.secret(),
 		AI: bindings.ai({}),
+		/** Headless browser fallback for JS-rendered or challenge-gated web pages. */
+		BROWSER: bindings.browser(),
 		/** Hyperdrive — PlanetScale PostgreSQL connection pooling. */
 		HYPERDRIVE: bindings.hyperdrive({
 			id: '5d7b16cf287e4dcc8b36d43461ccbf5c',
@@ -99,9 +101,15 @@ export const coreWorker = defineWorker(() => ({
 			name: 'newsence-resource-processing-v2',
 			defaultRetention: { successRetention: '1 day', errorRetention: '7 days' },
 		}),
-		/** One attempt at a derivation: a content translation, or a card or entities the write that needed it left undone. */
+		/** One attempt at a derivation: entities, or a reader-requested content translation. */
 		ResourceDerivationWorkflow: exports.workflow({
 			name: 'newsence-resource-derivation',
+			defaultRetention: { successRetention: '1 day', errorRetention: '7 days' },
+		}),
+		/** Background automatic content translations, capped natively so a backlog never starves interactive work. */
+		AutomaticTranslationWorkflow: exports.workflow({
+			name: 'newsence-automatic-translation',
+			concurrency: { limit: 200 },
 			defaultRetention: { successRetention: '1 day', errorRetention: '7 days' },
 		}),
 		/** Writes every corpus Resource's vectors, a page per step. */

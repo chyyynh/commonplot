@@ -21,7 +21,7 @@ import { deleteResource, findResourcesByUrls, loadPaperPdfHash, writePaperPage }
 export { PdfRender } from './acquire/pdf';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
 export { ResourceProcessingV2Workflow } from './ingest/workflow';
-export { ResourceDerivationWorkflow } from './derive/workflow';
+export { AutomaticTranslationWorkflow, ResourceDerivationWorkflow } from './derive/workflow';
 export { PageFetcher } from './lib/page-fetcher';
 
 export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
