@@ -38,9 +38,9 @@ const PublicResourceSearchInputSchema = z.strictObject({
 
 export type PublicResourceSearchInput = z.input<typeof PublicResourceSearchInputSchema>;
 
-async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly string[]) {
+async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly string[]): Promise<SearchDocument[]> {
 	if (!resourceIds.length) return [];
-	const result = await db.execute<SearchDocument & { tree: Root | null; fingerprint: string }>(sql`
+	const result = await db.execute<SearchDocument & { tree: Root | null }>(sql`
 		SELECT resource.id::text,
 		       resource.kind,
 		       resource.original_lang,
@@ -65,59 +65,31 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 		             AND tr.lang <> resource.original_lang AND ${inArray(sql`tr.lang`, CONTENT_TRANSLATION_LANGS)}
 		         ) translation
 		       ), '[]'::jsonb) AS translations,
-		       (SELECT body.tree FROM resource_content body WHERE body.resource_id = resource.id) AS tree,
-		       ${SEARCH_FINGERPRINT_SQL} AS fingerprint
+		       (SELECT body.tree FROM resource_content body WHERE body.resource_id = resource.id) AS tree
 		FROM resources resource
 		WHERE ${inArray(sql`resource.id`, resourceIds)}
 		  AND ${READABLE_ORIGINAL_SQL}
 	`);
 	// Only the original's entry carries the text, as Markdown.
-	return result.rows.map(({ tree, fingerprint, ...document }) => ({
-		fingerprint,
-		document: {
-			...document,
-			translations: document.translations.map((translation) =>
-				translation.lang === document.original_lang && tree
-					? { ...translation, content: stringifyMarkdown(tree).slice(0, ORIGINAL_CONTENT_MAX_CHARS) }
-					: translation,
-			),
-		},
+	return result.rows.map(({ tree, ...document }) => ({
+		...document,
+		translations: document.translations.map((translation) =>
+			translation.lang === document.original_lang && tree
+				? { ...translation, content: stringifyMarkdown(tree).slice(0, ORIGINAL_CONTENT_MAX_CHARS) }
+				: translation,
+		),
 	}));
 }
 
-/** Compact fingerprint of everything indexed for `resource`, so post-sync checks never reload full bodies. */
-const SEARCH_FINGERPRINT_SQL = sql`MD5(jsonb_build_array(
-	resource.kind, resource.revision, resource.updated_at, resource.published_date, resource.source_name,
-	(SELECT jsonb_agg(jsonb_build_array(tr.lang, tr.updated_at) ORDER BY tr.lang)
-	 FROM resource_derivations tr
-	 WHERE tr.resource_id = resource.id AND tr.kind = 'translation' AND tr.status = 'done' AND ${inArray(sql`tr.lang`, CONTENT_TRANSLATION_LANGS)})
-)::text)`;
-
-/**
- * Writes these Resources' vectors, deleting those no longer searchable, and returns how many were written and the
- * ids whose snapshot changed meanwhile: another writer may have been first, so those must be synced again.
- */
-export async function syncSearchDocuments(
-	env: CoreEnv,
-	db: NodePgDatabase,
-	resourceIds: readonly string[],
-): Promise<{ written: number; changed: string[] }> {
-	const loaded = new Map((await loadSearchDocuments(db, resourceIds)).map((entry) => [entry.document.id, entry]));
+/** Writes these Resources' vectors as Postgres has them now, deleting those of any no longer searchable. */
+export async function syncSearchDocuments(env: CoreEnv, db: NodePgDatabase, resourceIds: readonly string[]) {
+	const documents = await loadSearchDocuments(db, resourceIds);
+	const searchable = new Set(documents.map(({ id }) => id));
 	await syncCorpusVectors(
 		env,
-		[...loaded.values()].map(({ document }) => document),
-		resourceIds.filter((id) => !loaded.has(id)),
+		documents,
+		resourceIds.filter((id) => !searchable.has(id)),
 	);
-	const { rows } = resourceIds.length
-		? await db.execute<{ id: string; fingerprint: string }>(sql`
-				SELECT resource.id::text, ${SEARCH_FINGERPRINT_SQL} AS fingerprint
-				FROM resources resource
-				WHERE ${inArray(sql`resource.id`, resourceIds)} AND ${READABLE_ORIGINAL_SQL}
-			`)
-		: { rows: [] };
-	const after = new Map(rows.map(({ id, fingerprint }) => [id, fingerprint]));
-	const changed = resourceIds.filter((id) => after.get(id) !== loaded.get(id)?.fingerprint);
-	return { written: loaded.size, changed };
 }
 
 /** What each of these Resources discusses, by its id: a subject that is readable and of an allowed kind. */

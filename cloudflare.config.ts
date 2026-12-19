@@ -44,13 +44,15 @@ export const coreWorker = defineWorker(() => ({
 	triggers: [
 		// Due monitors, derivations and stalled requests (every 5 minutes)
 		triggers.scheduled({ schedule: '*/5 * * * *' }),
-		/** The corpus vectors are a derived index; this Queue keeps them off canonical Resource Workflows. */
+		/** The corpus vectors are a derived index; this Queue keeps them off canonical Resource Workflows and alone writes them. */
 		triggers.queue({
 			name: 'resource-search-sync',
 			maxBatchSize: 10,
 			maxBatchTimeout: 5,
+			/** One batch at a time, so an older snapshot of a Resource never lands over a newer one. */
+			maxConcurrency: 1,
 			maxRetries: 3,
-			/** A Resource that keeps changing mid-sync gets time to settle before its retries run out. */
+			/** A failing embedding model or index gets time to recover before the retries run out. */
 			retryDelay: 30,
 			/** Exhausted syncs stay inspectable and replayable instead of being dropped. */
 			deadLetterQueue: 'resource-search-sync-dlq',
