@@ -192,21 +192,21 @@ const InterestInputSchema = z.strictObject({
 		.min(1)
 		.max(200),
 	publishedAfter: z.date(),
+	publishedBefore: z.date().default(() => new Date()),
 	/** The most interests kept apart; with one, the items count as a single subject. */
 	maxClusters: z.int().positive().default(4),
 	/** About how many to list across the interests. */
 	limit: z.int().positive().default(50),
-	/**
-	 * The equal parts of the time since `publishedAfter` each asked for by itself: one query answers with no more
-	 * than `VECTORIZE_MAX_TOP_K`, some of them what the reader already has.
-	 */
-	slices: z.int().positive().default(2),
+	/** The equal parts of that time each asked for by itself, since one query answers with no more than `VECTORIZE_MAX_TOP_K`. */
+	slices: z.int().positive().default(1),
 });
 
 /** At least how many to list for each interest. */
 const INTEREST_CLUSTER_MIN = 25;
 /** The most Vectorize answers with ids and scores alone. */
 const VECTORIZE_MAX_TOP_K = 100;
+/** The shortest time still asked for in halves, in seconds. */
+const INTEREST_SPAN_MIN = 86_400;
 /** Cosine similarity above which an engaged item joins an existing interest cluster instead of starting a new one. */
 const INTEREST_CLUSTER_MERGE = 0.65;
 
@@ -223,11 +223,34 @@ function dot(a: readonly number[], b: readonly number[]): number {
 }
 
 /**
- * Publications since `publishedAfter` nearest the reader's interest clusters, nearest first with
+ * The document vectors published from `from` until `to`, in seconds, nearest `centroid`, without the `owned`. What the
+ * reader has sits nearest their own interest: where it takes most of a full answer, each half of the time is asked again.
+ */
+async function nearestVectors(
+	env: CoreEnv,
+	centroid: number[],
+	owned: ReadonlySet<string>,
+	from: number,
+	to: number,
+): Promise<Array<{ id: string; score: number }>> {
+	// Scored as a raw query, each match's score is its cosine similarity.
+	const { matches } = await env.CORPUS_VECTORS.query(centroid, {
+		topK: VECTORIZE_MAX_TOP_K,
+		filter: { role: 'doc', published_at: { $gte: from, $lt: to } },
+	});
+	const fresh = matches.filter((match) => !owned.has(match.id));
+	if (matches.length < VECTORIZE_MAX_TOP_K || fresh.length >= matches.length / 2 || to - from <= INTEREST_SPAN_MIN) return fresh;
+	const middle = Math.floor((from + to) / 2);
+	const halves = await Promise.all([nearestVectors(env, centroid, owned, from, middle), nearestVectors(env, centroid, owned, middle, to)]);
+	return halves.flat();
+}
+
+/**
+ * Publications from `publishedAfter` until `publishedBefore` nearest the reader's interest clusters, nearest first with
  * their best cosine similarity; the items themselves are not listed.
  */
 export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestInputSchema>) {
-	const { items, publishedAfter, maxClusters, limit, slices } = InterestInputSchema.parse(input);
+	const { items, publishedAfter, publishedBefore, maxClusters, limit, slices } = InterestInputSchema.parse(input);
 	const vectors = await readDocumentVectors(
 		env,
 		items.map((item) => item.resourceId),
@@ -254,23 +277,15 @@ export async function nearInterest(env: CoreEnv, input: z.input<typeof InterestI
 	}
 	if (!clusters.length) return [];
 	const from = Math.floor(publishedAfter.getTime() / 1000);
-	const span = (Date.now() / 1000 - from) / slices;
-	const parts = Array.from({ length: slices }, (_, index) => {
-		const start = Math.floor(from + index * span);
-		return index === slices - 1 ? { $gte: start } : { $gte: start, $lt: Math.floor(from + (index + 1) * span) };
-	});
+	const span = (publishedBefore.getTime() / 1000 - from) / slices;
+	const edges = Array.from({ length: slices + 1 }, (_, index) => Math.floor(from + index * span));
 	const wanted = Math.max(INTEREST_CLUSTER_MIN, Math.ceil(limit / clusters.length));
 	const owned = new Set(items.map((item) => documentVectorId(item.resourceId)));
 	const bestByVector = new Map<string, number>();
 	await Promise.all(
 		clusters.map(async ({ centroid }) => {
-			// Scored as raw queries, each match's score is its cosine similarity; document vectors only.
-			const pages = await Promise.all(
-				parts.map((published_at) =>
-					env.CORPUS_VECTORS.query(centroid, { topK: VECTORIZE_MAX_TOP_K, filter: { role: 'doc', published_at } }),
-				),
-			);
-			const matches = pages.flatMap((page) => page.matches).filter((match) => !owned.has(match.id));
+			const parts = await Promise.all(edges.slice(1).map((to, index) => nearestVectors(env, centroid, owned, edges[index]!, to)));
+			const matches = parts.flat();
 			for (const { id, score } of matches.sort((a, b) => b.score - a.score).slice(0, wanted)) {
 				bestByVector.set(id, Math.max(score, bestByVector.get(id) ?? score));
 			}
