@@ -204,20 +204,10 @@ export async function syncCorpusVectors(env: CoreEnv, documents: readonly Search
 	await inBatches(stale, DELETE_BATCH, (batch) => env.CORPUS_VECTORS.deleteByIds(batch));
 }
 
-/** A stored document vector, and the time it is filtered by, in seconds; null when undated. */
-type DocumentVector = { values: number[]; publishedAt: number | null };
-
 /** The stored document vectors of these Resources, by Resource id; one without a vector is absent. */
-export async function readDocumentVectors(env: CoreEnv, resourceIds: readonly string[]): Promise<Map<string, DocumentVector>> {
+export async function readDocumentVectors(env: CoreEnv, resourceIds: readonly string[]): Promise<Map<string, number[]>> {
 	const pages = await inBatches(resourceIds.map(documentVectorId), READ_BATCH, (ids) => env.CORPUS_VECTORS.getByIds(ids));
-	return new Map(
-		pages
-			.flat()
-			.map(({ id, values, metadata }) => [
-				id.slice(0, -':d'.length),
-				{ values: [...values], publishedAt: typeof metadata?.published_at === 'number' ? metadata.published_at : null },
-			]),
-	);
+	return new Map(pages.flat().map(({ id, values }) => [id.slice(0, -':d'.length), [...values]]));
 }
 
 /** A matched passage of a Resource's indexed text, trimmed for a model to judge relevance. */
