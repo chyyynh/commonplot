@@ -153,16 +153,22 @@ const UPSERT_BATCH = 500;
 const DELETE_BATCH = 100;
 const READ_BATCH = 20;
 
-async function inBatches<T, R>(items: readonly T[], size: number, call: (batch: T[]) => Promise<R>): Promise<R[]> {
-	const results: R[] = [];
-	for (let start = 0; start < items.length; start += size) results.push(await call(items.slice(start, start + size)));
-	return results;
+async function inBatches<T>(items: readonly T[], size: number, call: (batch: T[]) => Promise<unknown>): Promise<void> {
+	for (let start = 0; start < items.length; start += size) await call(items.slice(start, start + size));
+}
+
+/** These Resources' stored document vectors, every batch read at once; a Resource without one is absent. */
+async function storedDocumentVectors(env: CoreEnv, resourceIds: readonly string[]): Promise<VectorizeVector[]> {
+	const reads: Promise<VectorizeVector[]>[] = [];
+	for (let start = 0; start < resourceIds.length; start += READ_BATCH)
+		reads.push(env.CORPUS_VECTORS.getByIds(resourceIds.slice(start, start + READ_BATCH).map(documentVectorId)));
+	return (await Promise.all(reads)).flat();
 }
 
 /** How many chunks each Resource's stored vectors have, by Resource id; a Resource without vectors is absent. */
 async function storedChunkCounts(env: CoreEnv, resourceIds: readonly string[]): Promise<Map<string, number>> {
-	const pages = await inBatches(resourceIds.map(documentVectorId), READ_BATCH, (ids) => env.CORPUS_VECTORS.getByIds(ids));
-	return new Map(pages.flat().map((vector) => [vector.id.slice(0, -':d'.length), Number(vector.metadata?.chunks ?? 0)]));
+	const vectors = await storedDocumentVectors(env, resourceIds);
+	return new Map(vectors.map((vector) => [vectorResourceId(vector.id), Number(vector.metadata?.chunks ?? 0)]));
 }
 
 async function embedTexts(env: CoreEnv, texts: readonly string[], feature: string): Promise<number[][]> {
@@ -206,8 +212,8 @@ export async function syncCorpusVectors(env: CoreEnv, documents: readonly Search
 
 /** The stored document vectors of these Resources, by Resource id; one without a vector is absent. */
 export async function readDocumentVectors(env: CoreEnv, resourceIds: readonly string[]): Promise<Map<string, number[]>> {
-	const pages = await inBatches(resourceIds.map(documentVectorId), READ_BATCH, (ids) => env.CORPUS_VECTORS.getByIds(ids));
-	return new Map(pages.flat().map(({ id, values }) => [id.slice(0, -':d'.length), [...values]]));
+	const vectors = await storedDocumentVectors(env, resourceIds);
+	return new Map(vectors.map(({ id, values }) => [vectorResourceId(id), [...values]]));
 }
 
 /** A matched passage of a Resource's indexed text, trimmed for a model to judge relevance. */
