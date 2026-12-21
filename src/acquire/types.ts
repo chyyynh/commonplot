@@ -37,8 +37,6 @@ export type AcquiredResource = {
 	creators?: ResourceCreator[];
 	kindMetadata?: ResourceKindMetadata;
 	fileType?: string | null;
-	/** Read from a PDF kept as the file of the Resource the run reads for, under that Resource's id. */
-	readsPdf?: true;
 	previewImageUrl?: string | null;
 	previewImageWidth?: number | null;
 	previewImageHeight?: number | null;

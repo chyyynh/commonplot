@@ -438,10 +438,6 @@ async function stagePaperMetadata(
 	return resolved;
 }
 
-/** What a paper's full text gives it, from a PDF or its page. */
-type FullText = Pick<AcquiredResource, 'title' | 'tree' | 'creators'> &
-	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'readsPdf' | 'previewImageUrl' | 'previewImageWidth' | 'previewImageHeight'>>;
-
 /**
  * Whether a text fetched for a work is that work's full text: long enough, opening with its title, and not what Jev reads as
  * about the work or as no work at all. Jev failing reads as no answer. On 652 stored and constructed texts this let through
@@ -450,7 +446,7 @@ type FullText = Pick<AcquiredResource, 'title' | 'tree' | 'creators'> &
 async function stageFullTextCheck(
 	env: CoreEnv,
 	step: WorkflowStep,
-	input: { text: FullText; title: string; source: PaperContentSource; processingId: string },
+	input: { text: ReadDocument; title: string; source: PaperContentSource; processingId: string },
 ) {
 	const content = stringifyMarkdown(input.text.tree);
 	const { processingId, source, title } = input;
@@ -552,7 +548,7 @@ export async function stagePaper(
 	if (!identity) throw new TypeError('A paper requires a DOI, arXiv, or OpenAlex identifier');
 	const url = canonicalPaperUrl(work?.preprint && identity.arxivId ? { arxivId: identity.arxivId } : identity);
 	const expectedTitle = work?.metadata.title ?? fallback?.title;
-	const checked = async (text: FullText | null, source: PaperContentSource) =>
+	const checked = async (text: ReadDocument | null, source: PaperContentSource) =>
 		text && (await stageFullTextCheck(env, step, { text, title: expectedTitle ?? text.title ?? '', source, processingId }))
 			? { text, source }
 			: null;
@@ -643,7 +639,6 @@ export async function stagePaper(
 		source: (host === 'doi.org' && kindMetadata.venue) || host,
 		contentSource,
 		fileType: text.fileType ?? null,
-		...(text.readsPdf ? { readsPdf: true as const } : {}),
 		...(text.previewImageUrl
 			? {
 					previewImageUrl: text.previewImageUrl,

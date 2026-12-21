@@ -2,31 +2,21 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
 import type { NormalizedResource } from '../acquire/normalize';
-import { hostPaperCover } from '../acquire/pdf';
 import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageOwner, resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { QUALITY_MIN } from '../contracts/monitors';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
-import { kindHas } from '../contracts/resource-kinds';
 import { deriveEntities, startAutomaticTranslations } from '../derive/workflow';
 import { stageJudge } from '../judge';
 import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
-import {
-	claimImageOwner,
-	loadReacquisitionSource,
-	loadResourcePdf,
-	persistResolvedResource,
-	type ResourcePersistenceTarget,
-	writePaperPage,
-} from '../store/resources';
+import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type ResourcePersistenceTarget } from '../store/resources';
 import { failRequests, loadUploadAttempt, rejectMonitorRequests } from './requests';
 
 /** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
-const PAPER_PAGE_STEP = { retries: { limit: 1, delay: '30 seconds', backoff: 'constant' }, timeout: '5 minutes' } as const;
 
 /** The published Resource, or a run with nothing left to read or that quality rejected. */
 type ResourceProcessingOutput =
@@ -284,7 +274,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	/** Best-effort post-publish fan-out: one failing does not fail the already-published Resource. */
 	private async followUp(step: WorkflowStep, instanceId: string, hosted: PublishedSource, persistence: Persistence) {
 		const { id: resourceId, revision, imports } = persistence;
-		const written = persistence.outcome === 'written';
 		const followUps: Array<{ name: string; when: boolean; run: () => Promise<unknown> }> = [
 			{
 				name: 'entities',
@@ -319,17 +308,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				name: 'translations',
 				when: persistence.translations.length > 0,
 				run: () => step.do('start-resource-translations-v2', STORAGE_STEP, () => startAutomaticTranslations(persistence.translations)),
-			},
-			{
-				// Fallback cover render if acquisition skipped it (a busy container).
-				name: 'paper-page',
-				when: kindHas(persistence.kind, 'pdf') && written && !hosted.previewImageUrl,
-				run: () =>
-					step.do('stage-paper-page-v2', PAPER_PAGE_STEP, async () => {
-						const pdf = await withCoreDb(this.env, (db) => loadResourcePdf(db, resourceId));
-						const page = pdf && (await hostPaperCover(this.env, { resourceId, contentHash: pdf.contentHash }));
-						if (page) await withCoreDb(this.env, (db) => writePaperPage(db, resourceId, page));
-					}),
 			},
 		];
 		const due = followUps.filter(({ when }) => when);

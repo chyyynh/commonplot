@@ -2,12 +2,11 @@ import { Buffer } from 'node:buffer';
 import { hash } from 'node:crypto';
 import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
-import pLimit from 'p-limit';
 import { drawnFromPdf, resourceImageOwner } from '../../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../../contracts/paper-identity.ts';
 import { objectKey, PDF_MIME, structuredPdfDocumentKey } from '../../contracts/storage-keys.ts';
 import { coreExports, WORKFLOW_LOCATION_HINT } from '../../exports.ts';
-import { type HostedPicture, hostOwnedImage, ownedImage } from '../../lib/image-rehosting.ts';
+import { type HostedPicture, hostOwnedImage, ownedImage, ownedImagesNamed } from '../../lib/image-rehosting.ts';
 import { errorMessage, limitByteStream, readBoundedBytes, readBoundedResponseText, statusError } from '../../lib/response.ts';
 import { stepJson } from '../../lib/workflow-step.ts';
 import { withCoreDb } from '../../store/db.ts';
@@ -163,63 +162,36 @@ async function renderStoredPdf(
 	return renderedRows(response, areas.length);
 }
 
-/**
- * Hosts the first page of a stored PDF as its Resource's cover image.
- * Pure R2/Images/PdfRender operation (no DB access); returns null if the PDF cannot be rendered.
- */
-export async function hostPaperCover(env: CoreEnv, pdf: PdfFile): Promise<HostedPicture | null> {
-	const owner = resourceImageOwner(pdf.resourceId);
-	try {
-		const existing = await ownedImage(env.IMAGES, owner, coverName(pdf));
-		if (existing) return existing;
-		for await (const row of await renderStoredPdf(env, pdf, [FIRST_PAGE])) {
-			const { bytes, filename, dimensions } = rowImage(row, 'paper-page');
-			return await hostOwnedImage(env.IMAGES, owner, coverName(pdf), bytes, filename, dimensions);
-		}
-		throw new Error('PDF render returned nothing');
-	} catch (error) {
-		if (!(error instanceof NonRetryableError)) throw error;
-		console.warn({ tag: 'PAPER_PAGE', event: 'pdf_refused', resource_id: pdf.resourceId, error: errorMessage(error) });
-		return null;
-	}
-}
-
 /** A crop's hosted picture, by its id: what the body's image nodes name. */
 type PdfPictures = Record<string, HostedPicture>;
 
-/**
- * Reads outline and hosts the first-page cover in one fast pass (run in parallel with Mistral OCR to warm the container).
- * The outline comes first and is kept whatever becomes of the cover, which is drawn again once the Resource is written.
- */
+/** Reads the outline and hosts the first-page cover in one pass (run beside Mistral OCR to warm the container). */
 async function hostPdfCoverAndOutline(env: CoreEnv, pdf: PdfFile): Promise<{ outline: PdfOutline; cover: HostedPicture | null }> {
 	const owner = resourceImageOwner(pdf.resourceId);
 	let cover = await ownedImage(env.IMAGES, owner, coverName(pdf));
-	let outline: PdfOutline | null = null;
-	try {
-		for await (const row of await renderStoredPdf(env, pdf, cover ? [] : [FIRST_PAGE], { outline: true })) {
-			if ('outline' in row) {
-				const parsed = PdfOutlineSchema.safeParse(row.outline);
-				outline = parsed.success ? parsed.data : [];
-			} else if (row.id === COVER_ID) {
-				const { bytes, filename, dimensions } = rowImage(row, 'paper-page');
-				cover = await hostOwnedImage(env.IMAGES, owner, coverName(pdf), bytes, filename, dimensions);
-			}
+	let outline: PdfOutline = [];
+	for await (const row of await renderStoredPdf(env, pdf, cover ? [] : [FIRST_PAGE], { outline: true })) {
+		if ('outline' in row) {
+			const parsed = PdfOutlineSchema.safeParse(row.outline);
+			outline = parsed.success ? parsed.data : [];
+		} else if (row.id === COVER_ID) {
+			const { bytes, filename, dimensions } = rowImage(row, 'paper-page');
+			cover = await hostOwnedImage(env.IMAGES, owner, coverName(pdf), bytes, filename, dimensions);
 		}
-	} catch (error) {
-		if (!outline) throw error;
-		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', resource_id: pdf.resourceId, error: errorMessage(error) });
 	}
-	return { outline: outline ?? [], cover };
+	// A cover not drawn is drawn again by the step's next attempt.
+	if (!cover) throw new Error('PDF render returned no cover');
+	return { outline, cover };
 }
 
-/** Already-hosted body figures for a PDF, each looked up by itself: one that failed says nothing about the rest. */
+/** Body figures already hosted for a PDF, found by one listing of what its Resource keeps. */
 async function hostedPdfPictures(env: CoreEnv, pdf: PdfFile, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
-	const owner = resourceImageOwner(pdf.resourceId);
+	const hosted = await ownedImagesNamed(env.IMAGES, resourceImageOwner(pdf.resourceId), `${drawnFrom(pdf)}-`);
 	const pictures: PdfPictures = {};
-	await pLimit(8).map(crops, async ({ id }) => {
-		const picture = await ownedImage(env.IMAGES, owner, pictureName(pdf, id));
+	for (const { id } of crops) {
+		const picture = hosted.get(pictureName(pdf, id));
 		if (picture) pictures[id] = picture;
-	});
+	}
 	return pictures;
 }
 
@@ -306,11 +278,14 @@ async function readOcrArtifact(env: CoreEnv, pdf: PdfFile): Promise<OcrDocument 
 }
 
 /** A PDF to read: an upload has no URL, a fetched one keeps where it was fetched from. */
-type PdfSource = PdfFile & Readonly<{ url: string | null; fileName: string | null; sourceLabel: string }>;
+type PdfSource = PdfFile & Readonly<{ url: string | null; fileName: string | null }>;
+
+/** How logs name a PDF. */
+const pdfLabel = (pdf: PdfFile) => `PDF ${pdf.resourceId}`;
 
 /** The PDF's OCR, read by Mistral once per PDF and model and kept beside it. */
 async function pdfOcr(env: CoreEnv, pdf: PdfSource): Promise<OcrDocument> {
-	const { sourceLabel } = pdf;
+	const label = pdfLabel(pdf);
 	const kept = await readOcrArtifact(env, pdf);
 	if (kept) return kept;
 	const object = await env.R2.get(pdfKey(pdf));
@@ -331,10 +306,10 @@ async function pdfOcr(env: CoreEnv, pdf: PdfSource): Promise<OcrDocument> {
 			// A page holding a picture too large for Mistral is left unread; the rest of the PDF still is.
 			const page = pageTooLarge(error);
 			if (page === null || skipped.includes(page) || skipped.length >= MAX_SKIPPED_PAGES) {
-				console.error({ tag: 'PDF_PARSE', event: 'pdf_ocr_failed', source: sourceLabel, skipped, error: errorMessage(error) });
+				console.error({ tag: 'PDF_PARSE', event: 'pdf_ocr_failed', source: label, skipped, error: errorMessage(error) });
 				throw error;
 			}
-			console.warn({ tag: 'PDF_PARSE', event: 'pdf_ocr_page_skipped', source: sourceLabel, page });
+			console.warn({ tag: 'PDF_PARSE', event: 'pdf_ocr_page_skipped', source: label, page });
 			skipped.push(page);
 			body = await env.R2.get(pdfKey(pdf));
 		}
@@ -342,7 +317,7 @@ async function pdfOcr(env: CoreEnv, pdf: PdfSource): Promise<OcrDocument> {
 	console.info({
 		tag: 'PDF_PARSE',
 		event: 'pdf_ocr_completed',
-		source: sourceLabel,
+		source: label,
 		pages: document.pages.length,
 		...(skipped.length ? { skipped } : {}),
 		ms: Date.now() - startedAt,
@@ -363,7 +338,7 @@ async function stagePdfCoverAndOutline(
 	try {
 		return await stepJson(step, `render-pdf-cover-v2-${scope}`, PDF_PICTURES_STEP, () => hostPdfCoverAndOutline(env, pdf));
 	} catch (error) {
-		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', source: pdf.sourceLabel, error: errorMessage(error) });
+		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', source: pdfLabel(pdf), error: errorMessage(error) });
 		return { outline: [], cover: null };
 	}
 }
@@ -380,7 +355,7 @@ async function stagePdfPictures(
 	try {
 		return await stepJson(step, `render-pdf-crops-v2-${scope}`, PDF_PICTURES_STEP, () => hostPdfPictures(env, pdf, crops));
 	} catch (error) {
-		console.warn({ tag: 'PDF_PARSE', event: 'pdf_pictures_incomplete', source: pdf.sourceLabel, error: errorMessage(error) });
+		console.warn({ tag: 'PDF_PARSE', event: 'pdf_pictures_incomplete', source: pdfLabel(pdf), error: errorMessage(error) });
 		return stepJson(step, `find-pdf-crops-v2-${scope}`, PDF_PARSE_STEP, () => hostedPdfPictures(env, pdf, crops));
 	}
 }
@@ -408,14 +383,14 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		console.info({
 			tag: 'PDF_PARSE',
 			event: 'pdf_body_completed',
-			source: pdf.sourceLabel,
+			source: pdfLabel(pdf),
 			crops: crops.length,
 			outline: outline.length,
 			...parse,
 		});
 		return { tree, references, paperIdentifierText, title };
 	});
-	if (!body.tree.children.length) throw new NonRetryableError(`${pdf.sourceLabel} has no readable text`);
+	if (!body.tree.children.length) throw new NonRetryableError(`${pdfLabel(pdf)} has no readable text`);
 	const name = pdf.fileName?.trim() || 'PDF';
 	return {
 		url: pdf.url,
@@ -423,7 +398,6 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		source: pdf.url ? new URL(pdf.url).hostname.replace(/^www\./, '') : 'File',
 		printed: { ...paperIdentityFromText(body.paperIdentifierText), title: body.title },
 		fileType: PDF_MIME,
-		readsPdf: true,
 		...(cover ? { previewImageUrl: cover.url, previewImageWidth: cover.width, previewImageHeight: cover.height } : {}),
 		tree: body.tree,
 		references: body.references,
@@ -457,7 +431,7 @@ export async function storePublicPdfResponse(env: CoreEnv, response: Response, s
 	const fileName = name ? decodedPathSegment(name).slice(0, 255) : null;
 	await withCoreDb(env, (db) => beginFetchedPdf(db, resourceId, { fileName, byteSize: bytes.byteLength, contentHash }));
 	await env.R2.put(objectKey(resourceId), bytes, { httpMetadata: { contentType: PDF_MIME } });
-	return { url: source.toString(), fileName, resourceId, contentHash, sourceLabel: `Public PDF ${resourceId}` };
+	return { url: source.toString(), fileName, resourceId, contentHash };
 }
 
 /** The stored PDF `stored`, read for the Resource `resourceId`. */
@@ -467,7 +441,6 @@ export function storedPdfSource(stored: StoredPdf, resourceId: string, url: stri
 		fileName: stored.fileName,
 		resourceId,
 		contentHash: stored.contentHash,
-		sourceLabel: `Stored PDF ${resourceId}`,
 	};
 }
 

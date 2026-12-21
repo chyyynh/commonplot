@@ -7,6 +7,7 @@ import { isPaperIdentifierScheme } from '../contracts/paper-identity';
 import { ResourceIdentifierSchema, ResourceIdentifiersSchema } from '../contracts/resource';
 import { kindHas, RESOURCE_KINDS, ResourceCreatorsSchema } from '../contracts/resource-kinds';
 import { resolveResourceUrl } from '../contracts/resource-url';
+import { PDF_MIME } from '../contracts/storage-keys';
 import type { AcquiredResource, SourceHints } from './types';
 
 const comparable = (value: string) =>
@@ -73,6 +74,8 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	) {
 		throw new NonRetryableError('Resource identifiers do not match its identity');
 	}
+	// A kind read from a PDF is one whose PDF was read: its file is kept under its id.
+	if (kindHas(resource.kind, 'pdf') !== (resource.fileType === PDF_MIME)) throw new NonRetryableError('Only a PDF is read as a document');
 	const url = resource.url ?? null;
 	const resolvedUrl = resolveResourceUrl(url);
 	if (url !== null && !resolvedUrl) throw new NonRetryableError('Resource URL must be HTTP(S) without credentials');

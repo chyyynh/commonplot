@@ -235,10 +235,11 @@ async function writeCanonicalResource(
 		: sql`1`;
 	// Icons and small avatars are dropped here; host-wide default cards are detected and cleared after commit.
 	const preview = previewForWrite(resource);
-	// A paper's or a document's image is its PDF's first page: one just drawn is written, and one drawn before is kept only
-	// while the PDF is the same. The picture of what was something else before is its site's, and goes.
-	const keepsImage = sql`(${preview.url === null && kindHas(resource.kind, 'pdf')}::boolean AND ${kindWhere(sql`kind`, 'pdf')}
-		AND (${!resource.readsPdf}::boolean OR object_id IS NOT NULL))`;
+	// A file's image is drawn from the file: a document's is its PDF's first page, one just drawn is written, and one drawn
+	// before is kept only while the PDF is the same; an uploaded image's is the copy Web hosted for it. The picture of what
+	// was something else before is its site's, and goes.
+	const keepsImage = sql`(${preview.url === null && (kindHas(resource.kind, 'pdf') || resource.kind === 'image')}::boolean
+		AND kind = ${resource.kind} AND object_id IS NOT NULL)`;
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = JSON.stringify(body.tree);
 	// A web page's opening words are its menus and buttons, so only its site's own description says what it is.
@@ -250,7 +251,7 @@ async function writeCanonicalResource(
 	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal, account }) => ({ role, name: literal, account }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},
-		${resource.fileType}, ${sql`COALESCE(${resource.readsPdf || upload ? resourceId : null}::uuid, ${existing ? sql`object_id` : sql`NULL`})`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
+		${resource.fileType}, ${sql`COALESCE(${kindHas(resource.kind, 'pdf') || upload ? resourceId : null}::uuid, ${existing ? sql`object_id` : sql`NULL`})`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
 		${
 			existing
 				? sql`CASE WHEN ${keepsImage} THEN og_image_url ELSE ${preview.url} END,
@@ -521,7 +522,7 @@ async function claimRow(
 		// the file's Resource, so a ready, locked row still has its owner.
 		const owned = await tx.execute(sql`SELECT 1 FROM stored_objects WHERE id = ${ownId}::uuid AND status = 'ready' FOR UPDATE`);
 		if (!owned.rows.length) throw new NonRetryableError('Uploaded PDF ownership was deleted');
-	} else if (resource.readsPdf) {
+	} else if (kindHas(resource.kind, 'pdf')) {
 		// A PDF is swept only once it is `deleting`, which the sweep sets on a pending one under this row lock.
 		const pdf = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${ownId}::uuid AND status <> 'deleting' FOR UPDATE`);
 		if (!pdf.rows.length) throw new NonRetryableError('Stored PDF was purged before its Resource committed');
@@ -545,7 +546,7 @@ async function claimRow(
 		target.kind === 'upload' ||
 		(target.kind === 'existing'
 			? !root.hasOriginal || target.force || contentLength >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO
-			: !root.hasOriginal && !resource.readsPdf)
+			: !root.hasOriginal && !kindHas(resource.kind, 'pdf'))
 			? 'written'
 			: 'kept';
 	return { resourceId, root, outcome, subjectResourceId: subject?.hasOriginal && subject.id !== resourceId ? subject.id : null };
@@ -638,16 +639,6 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	};
 }
 
-/** The stored PDF a document reads as; null for one without. */
-export async function loadResourcePdf(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ contentHash: string }>(sql`
-		SELECT object.content_hash AS "contentHash"
-		FROM resources resource JOIN stored_objects object ON object.id = resource.object_id
-		WHERE resource.id = ${resourceId}::uuid AND ${kindWhere(sql`resource.kind`, 'pdf')}
-	`);
-	return rows[0] ?? null;
-}
-
 /**
  * Records a PDF Core fetched as the file of the Resource `id`, before its bytes are put: no user owns it, and it stays
  * pending until the write that reads it, or goes. A retried fetch records it again.
@@ -665,18 +656,6 @@ export async function beginFetchedPdf(
 		WHERE object.status = 'pending'
 	`);
 	if (!rowCount) throw new NonRetryableError(`Fetched PDF ${id} was swept before it was read`);
-}
-
-export async function writePaperPage(
-	db: NodePgDatabase,
-	resourceId: string,
-	image: Readonly<{ url: string; width: number | null; height: number | null }>,
-) {
-	await db.execute(sql`
-		UPDATE resources SET og_image_url = ${image.url}, og_image_width = ${image.width}, og_image_height = ${image.height},
-			updated_at = NOW()
-		WHERE id = ${resourceId}::uuid AND og_image_url IS DISTINCT FROM ${image.url}
-	`);
 }
 
 const NO_PREVIEW = { url: null, width: null, height: null } as const;

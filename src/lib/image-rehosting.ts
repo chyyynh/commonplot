@@ -187,15 +187,30 @@ export async function hostOwnedImage(
 	return hostedPicture(image);
 }
 
+/** The images kept for the owner `creator` whose ids start with `prefix`, every page of them. */
+async function listOwnedImages(images: ImagesBinding, creator: string, prefix = ''): Promise<ImageMetadata[]> {
+	const listed: ImageMetadata[] = [];
+	let cursor: string | undefined;
+	do {
+		const page = await images.hosted.list({ creator, limit: IMAGE_LIST_PAGE, cursor });
+		listed.push(...page.images.filter(({ id }) => id.startsWith(prefix)));
+		cursor = page.listComplete ? undefined : page.cursor;
+	} while (cursor);
+	return listed;
+}
+
+/** The images of `owner` whose names start with `name`, by name: one listing, however many there are. */
+export async function ownedImagesNamed(images: ImagesBinding, owner: ImageOwner, name: string): Promise<Map<string, HostedPicture>> {
+	const prefix = `${owner.prefix}-`;
+	const listed = await listOwnedImages(images, owner.creator, `${prefix}${name}`);
+	return new Map(listed.map((image) => [image.id.slice(prefix.length), hostedPicture(image)]));
+}
+
 /** Deletes every image kept for the owner `creator`, and says how many there were. */
 export async function deleteOwnedImages(images: ImagesBinding, creator: string): Promise<number> {
 	let deleted = 0;
-	for (;;) {
-		// Each page is deleted before the next is listed, so the list is always what remains.
-		const page = await images.hosted.list({ creator, limit: IMAGE_LIST_PAGE });
-		for (const { id } of page.images) if (await images.hosted.image(id).delete()) deleted += 1;
-		if (page.listComplete || !page.images.length) return deleted;
-	}
+	for (const { id } of await listOwnedImages(images, creator)) if (await images.hosted.image(id).delete()) deleted += 1;
+	return deleted;
 }
 
 /** Hosts every source. `newResourceId` is the Resource this run makes, if it does: nothing is stored under it yet. */
