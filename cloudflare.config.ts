@@ -119,11 +119,6 @@ export const coreWorker = defineWorker(() => ({
 			name: 'newsence-corpus-vectors-backfill',
 			limits: { steps: 25000 },
 		}),
-		/** Moves files kept by content hash to the stored object that owns them; triggered once by hand. */
-		StoredObjectsMigrationWorkflow: exports.workflow({
-			name: 'newsence-stored-objects-migration',
-			limits: { steps: 25000 },
-		}),
 	},
 }));
 

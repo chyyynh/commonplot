@@ -24,7 +24,7 @@ import {
 } from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import { objectKey, PDF_MIME } from '../contracts/storage-keys';
+import { PDF_MIME } from '../contracts/storage-keys';
 import { pendingDerivations, syncDerivations } from '../derive/workflow';
 import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
 
@@ -609,7 +609,6 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 		kind: ResourceKind;
 		fileType: string | null;
 		storedObjectId: string | null;
-		storedKey: string | null;
 		storedFileName: string | null;
 		addedLang: string | null;
 		pdfObjectId: string | null;
@@ -617,7 +616,7 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 		pdfFileName: string | null;
 	}>(sql`
 		SELECT resource.url, resource.kind, resource.file_type AS "fileType",
-			stored.id::text AS "storedObjectId", stored.key AS "storedKey",
+			stored.id::text AS "storedObjectId",
 			stored.file_name AS "storedFileName",
 			(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id) AS "addedLang",
 			pdf.id::text AS "pdfObjectId", pdf.content_hash AS "pdfHash", pdf.file_name AS "pdfFileName",
@@ -634,10 +633,10 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	`);
 	const stored = rows[0];
 	if (!stored) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
-	if (stored.kind === 'image' && stored.storedObjectId && stored.storedKey && stored.fileType)
+	if (stored.kind === 'image' && stored.storedObjectId && stored.fileType)
 		return {
 			kind: 'storedImage',
-			image: { objectId: stored.storedObjectId, key: stored.storedKey, mediaType: stored.fileType, lang: stored.addedLang },
+			image: { objectId: stored.storedObjectId, mediaType: stored.fileType, lang: stored.addedLang },
 		};
 	const pdf =
 		stored.pdfObjectId && stored.pdfHash
@@ -673,8 +672,8 @@ export async function beginFetchedPdf(
 ): Promise<string> {
 	const id = crypto.randomUUID();
 	await db.execute(sql`
-		INSERT INTO stored_objects (id, user_id, key, origin, status, file_name, media_type, byte_size, content_hash)
-		VALUES (${id}::uuid, NULL, ${objectKey(id)}, 'fetched', 'pending', ${pdf.fileName}, ${PDF_MIME}, ${pdf.byteSize}, ${pdf.contentHash})
+		INSERT INTO stored_objects (id, user_id, origin, status, file_name, media_type, byte_size, content_hash)
+		VALUES (${id}::uuid, NULL, 'fetched', 'pending', ${pdf.fileName}, ${PDF_MIME}, ${pdf.byteSize}, ${pdf.contentHash})
 	`);
 	return id;
 }
