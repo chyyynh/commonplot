@@ -12,7 +12,7 @@ import { errorMessage, limitByteStream, readBoundedBytes, readBoundedResponseTex
 import { stepJson } from '../../lib/workflow-step.ts';
 import { withCoreDb } from '../../store/db.ts';
 import { beginFetchedPdf } from '../../store/resources.ts';
-import type { ReadDocument } from '../types.ts';
+import type { ReadDocument, StoredPdf } from '../types.ts';
 import {
 	MAX_OCR_RESPONSE_BYTES,
 	normalizeOcrPdf,
@@ -416,9 +416,10 @@ function decodedPathSegment(segment: string): string {
 
 /**
  * A fetched public PDF is a stored object no user owns, recorded pending before its bytes are put: the Resource that
- * reads it publishes it, and one that never does is swept with what was derived from it.
+ * reads it publishes it, and one that never does is swept with what was derived from it. The same bytes as `kept`, the
+ * PDF the Resource already reads, are read from it, with its OCR and pictures.
  */
-export async function storePublicPdfResponse(env: CoreEnv, response: Response, sourceUrl: string): Promise<PdfSource> {
+export async function storePublicPdfResponse(env: CoreEnv, response: Response, sourceUrl: string, kept?: StoredPdf): Promise<PdfSource> {
 	const source = new URL(sourceUrl);
 	// Checkpoint the bounded source before parsing; retries must not download it again.
 	const bytes = await readBoundedBytes(response, MAX_PDF_BYTES, 'PDF', true);
@@ -430,6 +431,13 @@ export async function storePublicPdfResponse(env: CoreEnv, response: Response, s
 	const contentHash = hash('sha256', new Uint8Array(bytes), 'hex');
 	const name = source.pathname.split('/').filter(Boolean).at(-1);
 	const fileName = name ? decodedPathSegment(name).slice(0, 255) : null;
+	if (kept?.contentHash === contentHash)
+		return {
+			url: source.toString(),
+			fileName: kept.fileName ?? fileName,
+			objectId: kept.objectId,
+			sourceLabel: `Public PDF ${kept.objectId}`,
+		};
 	const objectId = await withCoreDb(env, (db) => beginFetchedPdf(db, { fileName, byteSize: bytes.byteLength, contentHash }));
 	await env.R2.put(objectKey(objectId), bytes, { httpMetadata: { contentType: PDF_MIME } });
 	return { url: source.toString(), fileName, objectId, sourceLabel: `Public PDF ${objectId}` };

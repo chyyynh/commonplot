@@ -181,8 +181,8 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
  * null once a newer attempt took over.
  */
 export async function loadUploadAttempt(db: NodePgDatabase, objectId: string, requestId: string) {
-	const { rows } = await db.execute<{ fileName: string | null }>(sql`
-		SELECT object.file_name AS "fileName"
+	const { rows } = await db.execute<{ contentHash: string; fileName: string | null }>(sql`
+		SELECT object.content_hash AS "contentHash", object.file_name AS "fileName"
 		FROM stored_objects object
 		JOIN LATERAL (
 			SELECT id, status FROM resource_requests

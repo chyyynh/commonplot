@@ -69,11 +69,14 @@ export type ExtractionResult =
 /** Hints a source monitor already resolved for a draft. */
 export type SourceHints = Readonly<{ publishedDate?: string }>;
 
-/** A stored PDF, kept under `objectKey(objectId)`. */
-export type StoredPdf = Readonly<{ objectId: string; fileName: string | null }>;
+/**
+ * A stored PDF, kept under `objectKey(objectId)`. `contentHash` is the SHA-256 of its bytes: a PDF fetched again with the
+ * same bytes is read from this one rather than stored anew.
+ */
+export type StoredPdf = Readonly<{ objectId: string; contentHash: string; fileName: string | null }>;
 
-/** An uploaded image, kept under `objectKey(objectId)`. Its caption is written in `lang`, its uploader's language. */
-export type StoredImage = Readonly<{ objectId: string; mediaType: string; lang: string | null }>;
+/** An uploaded image, kept in R2 under `key`. Its caption is written in `lang`, its uploader's language. */
+export type StoredImage = Readonly<{ objectId: string; key: string; mediaType: string; lang: string | null }>;
 
 /** Everything acquisition needs, resolved before any adapter runs. */
 export type AcquisitionInput = Readonly<

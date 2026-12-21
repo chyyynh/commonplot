@@ -43,7 +43,7 @@ export class StoredObjectsMigrationWorkflow extends WorkflowEntrypoint<CoreEnv> 
 				const { rows } = await withCoreDb(this.env, (db) =>
 					db.execute<{ id: string; contentHash: string }>(sql`
 						SELECT id::text, content_hash AS "contentHash" FROM stored_objects
-						WHERE key LIKE 'blobs/%' ORDER BY id LIMIT ${PAGE_SIZE}
+						WHERE key LIKE 'blobs/%' AND status <> 'deleting' ORDER BY id LIMIT ${PAGE_SIZE}
 					`),
 				);
 				let missing = 0;
@@ -63,33 +63,25 @@ export class StoredObjectsMigrationWorkflow extends WorkflowEntrypoint<CoreEnv> 
 		let cursor: string | null = null;
 		for (let page = 0; ; page++) {
 			const moved: { count: number; missing: number; cursor: string | null } = await step.do(`move-papers-${page}`, PAGE_STEP, async () => {
-				// A Resource whose stored object was recorded but not yet filled is picked up again.
+				// A stored object whose copy was cut short is never read: it stays pending and is swept like any other.
 				const { rows } = await withCoreDb(this.env, (db) =>
-					db.execute<{ id: string; pdfHash: string; pdfObjectId: string | null }>(sql`
-							SELECT resource.id::text, resource.pdf_hash AS "pdfHash", resource.pdf_object_id::text AS "pdfObjectId"
-							FROM resources resource
-							LEFT JOIN stored_objects pdf ON pdf.id = resource.pdf_object_id
-							WHERE resource.pdf_hash IS NOT NULL
-							  AND (resource.pdf_object_id IS NULL OR (pdf.origin = 'fetched' AND pdf.status = 'pending'))
-							  AND (${cursor}::uuid IS NULL OR resource.id > ${cursor}::uuid)
-							ORDER BY resource.id LIMIT ${PAGE_SIZE}
+					db.execute<{ id: string; pdfHash: string }>(sql`
+							SELECT id::text, pdf_hash AS "pdfHash" FROM resources
+							WHERE pdf_hash IS NOT NULL AND pdf_object_id IS NULL
+							  AND (${cursor}::uuid IS NULL OR id > ${cursor}::uuid)
+							ORDER BY id LIMIT ${PAGE_SIZE}
 						`),
 				);
 				let missing = 0;
-				for (const { id, pdfHash, pdfObjectId } of rows) {
+				for (const { id, pdfHash } of rows) {
 					const legacy = await this.env.R2.head(legacyKey(pdfHash));
 					if (!legacy) {
 						missing++;
 						continue;
 					}
-					const objectId = pdfObjectId ?? (await recordPaperPdf(this.env, id, pdfHash, legacy.size));
-					if (!objectId) continue;
+					const objectId = await beginPaperPdf(this.env, pdfHash, legacy.size);
 					await copyLegacyObject(this.env, objectId, pdfHash);
-					await withCoreDb(this.env, (db) =>
-						db.execute(
-							sql`UPDATE stored_objects SET status = 'ready', updated_at = NOW() WHERE id = ${objectId}::uuid AND status = 'pending'`,
-						),
-					);
+					await publishPaperPdf(this.env, objectId, id);
 				}
 				return { count: rows.length, missing, cursor: rows.at(-1)?.id ?? null };
 			});
@@ -103,23 +95,29 @@ export class StoredObjectsMigrationWorkflow extends WorkflowEntrypoint<CoreEnv> 
 	}
 }
 
-/** A pending stored object for the PDF a Resource read by its hash, and the Resource reading it; null if it gained one meanwhile. */
-async function recordPaperPdf(env: CoreEnv, resourceId: string, contentHash: string, byteSize: number) {
+/** A pending stored object for a PDF a Resource read by its hash, no Resource's yet. */
+async function beginPaperPdf(env: CoreEnv, contentHash: string, byteSize: number) {
 	const id = crypto.randomUUID();
-	return withCoreDb(env, (db) =>
+	await withCoreDb(env, (db) =>
+		db.execute(sql`
+			INSERT INTO stored_objects (id, user_id, key, origin, status, file_name, media_type, byte_size, content_hash)
+			VALUES (${id}::uuid, NULL, ${objectKey(id)}, 'fetched', 'pending', NULL, ${PDF_MIME}, ${byteSize}, ${contentHash})
+		`),
+	);
+	return id;
+}
+
+/** The copied PDF becomes the Resource's, unless it gained one meanwhile: then the copy is let go. */
+async function publishPaperPdf(env: CoreEnv, objectId: string, resourceId: string) {
+	await withCoreDb(env, (db) =>
 		db.transaction(async (tx) => {
-			await tx.execute(sql`
-				INSERT INTO stored_objects (id, user_id, key, origin, status, file_name, media_type, byte_size, content_hash)
-				VALUES (${id}::uuid, NULL, ${objectKey(id)}, 'fetched', 'pending', NULL, ${PDF_MIME}, ${byteSize}, ${contentHash})
-			`);
 			const { rowCount } = await tx.execute(
-				sql`UPDATE resources SET pdf_object_id = ${id}::uuid WHERE id = ${resourceId}::uuid AND pdf_object_id IS NULL`,
+				sql`UPDATE resources SET pdf_object_id = ${objectId}::uuid WHERE id = ${resourceId}::uuid AND pdf_object_id IS NULL`,
 			);
-			if (!rowCount) {
-				await tx.execute(sql`DELETE FROM stored_objects WHERE id = ${id}::uuid`);
-				return null;
-			}
-			return id;
+			await tx.execute(sql`
+				UPDATE stored_objects SET status = ${rowCount ? 'ready' : 'deleting'}, updated_at = NOW()
+				WHERE id = ${objectId}::uuid AND status = 'pending'
+			`);
 		}),
 	);
 }

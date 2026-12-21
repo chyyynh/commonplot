@@ -288,6 +288,8 @@ async function stageFetchedPaperPdf(
 		permanent: readonly number[];
 		headers?: HeadersInit;
 		errorEvent: string;
+		/** The PDF the stored paper reads: the same bytes are read from it. */
+		kept: StoredPdf | undefined;
 		processingId: string;
 	},
 ) {
@@ -302,7 +304,7 @@ async function stageFetchedPaperPdf(
 					permanent: input.permanent,
 					headers: { Accept: 'application/pdf', ...input.headers },
 				});
-				return storePublicPdfResponse(env, response, input.sourceUrl ?? input.requestUrl);
+				return storePublicPdfResponse(env, response, input.sourceUrl ?? input.requestUrl, input.kept);
 			},
 		);
 		return await stagePdfDocument(env, step, source);
@@ -529,6 +531,7 @@ export async function stagePaper(
 			permanent: [400, 403, 404, 410],
 			headers: { 'User-Agent': crawlerUserAgent() },
 			errorEvent: 'arxiv_pdf_failed',
+			kept: input.storedPdf,
 			processingId,
 		});
 	const metadataP = candidate?.work
@@ -589,6 +592,7 @@ export async function stagePaper(
 					sourceUrl: contentPdfUrl,
 					permanent: [400, 401, 403, 404, 410, 422],
 					errorEvent: 'pdf_acquisition_failed',
+					kept: input.storedPdf,
 					processingId,
 				})
 			: null;

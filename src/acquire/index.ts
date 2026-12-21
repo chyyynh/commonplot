@@ -85,7 +85,7 @@ const URL_EXTRACTORS: readonly UrlExtractor[] = [
 		if (!paper) throw new NonRetryableError(`No full text found for ${detected.url}`);
 		return { outcome: 'resource', resource: paper };
 	},
-	({ env, step, detected }) => stageWebAcquisition(env, step, detected.url),
+	({ env, step, detected, storedPdf }) => stageWebAcquisition(env, step, detected.url, storedPdf),
 ];
 
 /**
