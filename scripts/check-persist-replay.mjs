@@ -79,7 +79,7 @@ const check = (name, ok, detail) => {
 // 1. A new draft, then the same step again.
 const importA = crypto.randomUUID();
 // The id a run chooses before it hosts the draft's images.
-const draftA = { kind: 'draft', id: crypto.randomUUID() };
+const draftA = { id: crypto.randomUUID(), resolves: true };
 const [leadA] = await recordRequests(db, [{ requester: 'user', id: importA, userId: users[0], target: { kind: 'draft', url } }]);
 const first = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId, blob);
 const again = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId, blob);
@@ -89,7 +89,7 @@ check('draft: replay answers the same', same(first, again), { first: view(first)
 
 // 2. Another user's import of the same URL keeps the original; its replay names only that import.
 const importB = crypto.randomUUID();
-const draftB = { kind: 'draft', id: crypto.randomUUID() };
+const draftB = { id: crypto.randomUUID(), resolves: true };
 const [leadB] = await recordRequests(db, [{ requester: 'user', id: importB, userId: users[1], target: { kind: 'draft', url } }]);
 const kept = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId, blob);
 const keptAgain = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId, blob);
@@ -102,7 +102,7 @@ check('kept: replay answers the same', same(kept, keptAgain), { kept: view(kept)
 
 // 3. A resync that replaces the text, then the same step again.
 const [leadC] = await recordRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: first.id, force: true } }]);
-const target = { kind: 'existing', resourceId: first.id, force: true };
+const target = { id: first.id, resolves: false, force: true };
 const resynced = await persistResolvedResource(db, hosted('a second, different text'), target, leadC.id, leadC.workflowId, blob);
 const resyncedAgain = await persistResolvedResource(db, hosted('a second, different text'), target, leadC.id, leadC.workflowId, blob);
 check(
@@ -115,7 +115,7 @@ check('resync: replay answers the same', same(resynced, resyncedAgain), { resync
 // 3b. A resync that finds the same text keeps the revision and leaves settled derivations alone.
 await db.execute(sql`UPDATE resource_derivations SET status = 'done', retry_at = NULL WHERE resource_id = ${first.id}::uuid`);
 const [leadMinor] = await recordRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: first.id } }]);
-const minorTarget = { kind: 'existing', resourceId: first.id };
+const minorTarget = { id: first.id, resolves: false };
 const minor = await persistResolvedResource(db, hosted('a second, different text'), minorTarget, leadMinor.id, leadMinor.workflowId, blob);
 const minorAgain = await persistResolvedResource(
 	db,

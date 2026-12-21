@@ -60,15 +60,12 @@ async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId
 /** What persistence writes: the normalized Resource, its hosted images, and its quality score (null when not judged). */
 type HostedResource = NormalizedResource & HostedPreview & Readonly<{ qualityScore: number | null }>;
 
-/** A draft writes an original only where none is readable yet; an existing Resource is reacquired under its single active lead. */
-export type ResourcePersistenceTarget =
-	/** `id` is the one a new row takes, chosen when its run began: what was drawn from its PDF is kept under it. */
-	Readonly<{ kind: 'draft'; id: string }> | Readonly<{ kind: 'existing'; resourceId: string; force?: boolean; rederive?: boolean }>;
-
-/** The id a run reads for, which a PDF it fetched is kept under. */
-function ownIdOf(target: ResourcePersistenceTarget) {
-	return target.kind === 'draft' ? target.id : target.resourceId;
-}
+/**
+ * The Resource a run reads for, chosen before anything is fetched; what is drawn from its PDF is kept under its `id`. A
+ * link `resolves`: its `id` is new, and its row takes it unless what was read names a Resource already here, which it
+ * writes only where no original is readable yet. Otherwise `id` is the Resource read again, under its single active lead.
+ */
+export type RunResource = Readonly<{ id: string; resolves: boolean; force?: boolean; rederive?: boolean }>;
 
 /** A reacquired original this much shorter than the stored one is kept out unless forced (error or challenge pages). */
 const MIN_REACQUIRED_CONTENT_RATIO = 0.5;
@@ -404,7 +401,7 @@ async function writeCanonicalResource(
 export async function persistResolvedResource(
 	db: NodePgDatabase,
 	resource: HostedResource,
-	target: ResourcePersistenceTarget,
+	target: RunResource,
 	requestId: string,
 	runId: string,
 ) {
@@ -424,7 +421,7 @@ export async function persistResolvedResource(
 				ON CONFLICT (scheme, value) DO UPDATE SET preferred = false WHERE stored.resource_id = EXCLUDED.resource_id
 			`);
 		const imports = await fulfillRequests(tx, requestId, claim.resourceId, resource.qualityScore);
-		const ownId = ownIdOf(target);
+		const ownId = target.id;
 		await tx.execute(sql`
 			UPDATE stored_objects SET updated_at = NOW(),
 				status = CASE WHEN EXISTS (SELECT 1 FROM resources WHERE object_id = ${ownId}::uuid) THEN 'ready' ELSE 'deleting' END
@@ -495,12 +492,7 @@ type RowClaim = Readonly<{
 }>;
 
 /** Locks every identity the Resource, its subject, and its account creators are known by, then decides which row it is and whether its original is replaced. */
-async function claimRow(
-	tx: NodePgDatabase,
-	resource: HostedResource,
-	contentLength: number,
-	target: ResourcePersistenceTarget,
-): Promise<RowClaim> {
+async function claimRow(tx: NodePgDatabase, resource: HostedResource, contentLength: number, target: RunResource): Promise<RowClaim> {
 	const identities = [
 		{ normalizedUrl: resource.normalizedUrl, identifiers: resource.resourceIdentifiers },
 		...(resource.subject ? [resource.subject] : []),
@@ -512,15 +504,15 @@ async function claimRow(
 		]),
 		...resource.creators.flatMap(({ account }) => (account ? [`${ACCOUNT_LOCK}${account.platform}:${account.id}`] : [])),
 	]);
-	const ownId = ownIdOf(target);
+	const ownId = target.id;
 	if (kindHas(resource.kind, 'pdf')) {
 		// A PDF is swept only once it is `deleting`, which the sweep, or an account purge for an upload, sets under this
 		// row lock.
 		const pdf = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${ownId}::uuid AND status <> 'deleting' FOR UPDATE`);
 		if (!pdf.rows.length) throw new NonRetryableError('Stored PDF was purged before its Resource committed');
 	}
-	// A draft is the Resource its identity names, if one is here already. A Resource being reacquired is the row it is.
-	const resolves = target.kind === 'draft';
+	// A link is the Resource its identity names, if one is here already. A Resource read again is the row it is.
+	const { resolves } = target;
 	const candidates = await findResourceCandidates(tx, resolves ? identities : identities.slice(1));
 	const rootCandidates = resolves ? candidates.shift()! : [];
 	const subject = soleOwner(candidates[0] ?? []);
@@ -528,13 +520,13 @@ async function claimRow(
 	if (rootCandidates.length > 1) throw new NonRetryableError('Resolved identity is ambiguous');
 	const rootId = resolves ? rootCandidates[0]?.id : ownId;
 	const root = rootId ? await lockResourceIfAny(tx, rootId, true) : null;
-	if (target.kind === 'existing' && !root) throw new Error(`Resource ${ownId} was not found`);
+	if (!resolves && !root) throw new Error(`Resource ${ownId} was not found`);
 	const resourceId = root?.id ?? ownId;
-	// A draft that resolved to another Resource writes into it only when that one has no original and this run drew
+	// A link that resolved to another Resource writes into it only when that one has no original and this run drew
 	// nothing from a PDF, which is kept under the run's own id.
 	const outcome: PersistOutcome =
 		root === null ||
-		(target.kind === 'existing'
+		(!resolves
 			? !root.hasOriginal || target.force || contentLength >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO
 			: !root.hasOriginal && !kindHas(resource.kind, 'pdf'))
 			? 'written'
@@ -549,23 +541,14 @@ async function writeOriginal(
 	tx: NodePgDatabase,
 	resource: HostedResource,
 	content: string,
-	target: ResourcePersistenceTarget,
+	target: RunResource,
 	claim: RowClaim,
 	requestId: string,
 ): Promise<StoredResource | null> {
 	const { resourceId, root, outcome, subjectResourceId } = claim;
 	if (outcome === 'written')
-		return writeCanonicalResource(
-			tx,
-			resourceId,
-			resource,
-			content,
-			root,
-			target.kind === 'existing' && !!target.rederive,
-			subjectResourceId,
-			requestId,
-		);
-	if (target.kind === 'existing')
+		return writeCanonicalResource(tx, resourceId, resource, content, root, !!target.rederive, subjectResourceId, requestId);
+	if (!target.resolves)
 		console.warn({ tag: 'PERSIST', msg: 'Reacquired original is much shorter; kept the stored one', resource_id: resourceId });
 	if (root && kindHas(root.kind, 'pdf') && resource.kind === 'document') {
 		// Another version's identifiers join the work that is already stored, so both find it next time.
@@ -662,13 +645,13 @@ const IMAGE_HASH_SQL = (url: SQL) => sql`substring(${url} from '([a-f0-9]{64})/p
  */
 export async function claimImageOwner(
 	db: NodePgDatabase,
-	run: Readonly<{ id: string; written: boolean }>,
+	run: RunResource,
 	resource: Pick<NormalizedResource, 'kind' | 'url' | 'normalizedUrl' | 'resourceIdentifiers' | 'previewImageUrl'>,
 ) {
 	const preview = resource.previewImageUrl && normalizedResourceImageUrl(resource.previewImageUrl);
 	const previewHash = preview && resource.url && RESOURCE_KINDS[resource.kind].sitePreview ? hash('sha256', preview, 'hex') : null;
-	if (run.written && !previewHash) return { resourceId: run.id, fresh: false, siteDefaultPreview: false };
-	const identity = run.written
+	if (!run.resolves && !previewHash) return { resourceId: run.id, fresh: false, siteDefaultPreview: false };
+	const identity = !run.resolves
 		? { normalizedUrl: null, identifiers: [] }
 		: { normalizedUrl: resource.normalizedUrl, identifiers: resource.resourceIdentifiers };
 	const { rows } = await db.execute<{ owners: { id: string }[]; siteDefaultPreview: boolean }>(sql`
@@ -684,7 +667,7 @@ export async function claimImageOwner(
 				  AND image_hash = ${previewHash}
 			) AS "siteDefaultPreview"
 	`);
-	const stored = run.written ? run.id : soleOwner(rows[0]?.owners ?? [])?.id;
+	const stored = !run.resolves ? run.id : soleOwner(rows[0]?.owners ?? [])?.id;
 	// `fresh`: no row has this id yet, so images kept under it belong to nothing unless this run writes it.
 	return { resourceId: stored ?? run.id, fresh: !stored, siteDefaultPreview: !!rows[0]?.siteDefaultPreview };
 }

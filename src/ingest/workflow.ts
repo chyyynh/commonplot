@@ -13,7 +13,7 @@ import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
-import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type ResourcePersistenceTarget } from '../store/resources';
+import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type RunResource } from '../store/resources';
 import { failRequests, rejectMonitorRequests } from './requests';
 
 /** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
@@ -26,25 +26,6 @@ type PublishedSource = Parameters<typeof persistResolvedResource>[1];
 type ImageOwnerClaim = Awaited<ReturnType<typeof claimImageOwner>>;
 /** What acquisition found, before the judgement says its language. */
 type AcquiredOriginal = Omit<NormalizedResource, 'originalLang'>;
-/**
- * The Resource a run reads for, chosen before anything is fetched: what is drawn from its PDF is kept under its id.
- * `written` when it is a row already, or an upload, which is never another Resource.
- */
-type RunResource = Readonly<{ id: string; written: boolean }>;
-
-function persistenceTargetOf(target: ResourceProcessingTarget, resource: RunResource): ResourcePersistenceTarget {
-	switch (target.kind) {
-		case 'draft':
-			return { kind: 'draft', id: resource.id };
-		case 'reacquire':
-			return {
-				kind: 'existing',
-				resourceId: target.resourceId,
-				...(target.force ? { force: true } : {}),
-				...(target.rederive ? { rederive: true } : {}),
-			};
-	}
-}
 
 /** The Resource with the pictures that are its own: a site's default card is none, and is not hosted. */
 function picturedBy<T extends AcquiredOriginal>(resource: T, owned: ImageOwnerClaim): T {
@@ -183,8 +164,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			...withHostedImages(picturedBy(judged.resource, owned), owned.resourceId, images),
 			qualityScore: judged.quality,
 		};
-		const persistenceTarget = persistenceTargetOf(target, resource);
-		const persistence = await this.persist(step, target.requestId, hosted, persistenceTarget, owned, instanceId, run);
+		const persistence = await this.persist(step, target.requestId, hosted, resource, owned, instanceId, run);
 		await this.followUp(step, instanceId, hosted, persistence);
 		return { outcome: 'ready', resourceId: persistence.id, revision: persistence.revision };
 	}
@@ -201,16 +181,18 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		}
 	}
 
-	/**
-	 * The Resource a run reads for, chosen before anything is fetched: the one it reacquires, an upload's own, or a new id,
-	 * chosen once, which the draft's row takes unless it resolves to one already here.
-	 */
+	/** The Resource a run reads for: the one read again, or for a link a new id, chosen once. */
 	private async runResource(step: WorkflowStep, target: ResourceProcessingTarget): Promise<RunResource> {
 		switch (target.kind) {
 			case 'reacquire':
-				return { id: target.resourceId, written: true };
+				return {
+					id: target.resourceId,
+					resolves: false,
+					...(target.force ? { force: true } : {}),
+					...(target.rederive ? { rederive: true } : {}),
+				};
 			case 'draft':
-				return { id: await step.do('choose-resource-id-v1', async () => crypto.randomUUID()), written: false };
+				return { id: await step.do('choose-resource-id-v1', async () => crypto.randomUUID()), resolves: true };
 		}
 	}
 
@@ -234,14 +216,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		step: WorkflowStep,
 		requestId: string,
 		hosted: PublishedSource,
-		persistenceTarget: ResourcePersistenceTarget,
+		target: RunResource,
 		owned: ImageOwnerClaim,
 		instanceId: string,
 		run: IngestRun,
 	) {
 		const persistence = await step.do('persist-resolved-resource-v16', STORAGE_STEP, () =>
 			withCoreDb(this.env, async (db) => {
-				const committed = await persistResolvedResource(db, hosted, persistenceTarget, requestId, instanceId);
+				const committed = await persistResolvedResource(db, hosted, target, requestId, instanceId);
 				return { ...committed, writtenAt: Date.now() };
 			}),
 		);
