@@ -571,7 +571,6 @@ export async function stagePaper(
 						url: null,
 						fileName: input.storedPdf.fileName,
 						objectId: input.storedPdf.objectId,
-						contentHash: input.storedPdf.contentHash,
 						sourceLabel: `Stored PDF ${input.storedPdf.objectId}`,
 					}).catch((error: unknown) => {
 						console.error({ tag: 'PAPER_CONTENT', event: 'stored_pdf_failed', processing_id: processingId, error: errorMessage(error) });

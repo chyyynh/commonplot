@@ -23,7 +23,7 @@ import {
 	type ResourcePersistenceTarget,
 	writePaperPage,
 } from '../store/resources';
-import { failRequests, rejectMonitorRequests } from './requests';
+import { failRequests, loadUploadAttempt, rejectMonitorRequests } from './requests';
 
 /** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
 const PAPER_PAGE_STEP = { retries: { limit: 1, delay: '30 seconds', backoff: 'constant' }, timeout: '5 minutes' } as const;
@@ -215,10 +215,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
 				);
 			case 'storedBlob': {
-				const upload = await step.do('start-owned-pdf-attempt-v2', async () => {
-					const verified = await this.env.APP.verifyStoredBlobProcessing(target.objectId, target.requestId);
-					return verified && { contentHash: verified.contentHash, fileName: verified.fileName };
-				});
+				const upload = await step.do('start-owned-pdf-attempt-v3', STORAGE_STEP, () =>
+					withCoreDb(this.env, (db) => loadUploadAttempt(db, target.objectId, target.requestId)),
+				);
 				if (upload) return { kind: 'storedPdf', pdf: { objectId: target.objectId, ...upload } };
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),

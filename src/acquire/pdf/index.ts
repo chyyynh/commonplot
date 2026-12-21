@@ -274,12 +274,12 @@ function shownSize(picture: HostedPicture): HostedPicture {
 	return { ...picture, width: shown(picture.width), height: shown(picture.height) };
 }
 
-/** The OCR kept beside the PDF, if this model read these bytes. */
-async function readOcrArtifact(env: CoreEnv, objectId: string, contentHash: string): Promise<OcrDocument | null> {
+/** The OCR kept beside the PDF, if this model read it: a stored object's bytes never change. */
+async function readOcrArtifact(env: CoreEnv, objectId: string): Promise<OcrDocument | null> {
 	const object = await env.R2.get(structuredPdfDocumentKey(objectId));
 	if (!object) return null;
-	const { artifactVersion, inputSha256 } = object.customMetadata ?? {};
-	if (artifactVersion !== OCR_ARTIFACT_VERSION || inputSha256 !== contentHash || object.size < 1 || object.size > MAX_OCR_RESPONSE_BYTES) {
+	const { artifactVersion } = object.customMetadata ?? {};
+	if (artifactVersion !== OCR_ARTIFACT_VERSION || object.size < 1 || object.size > MAX_OCR_RESPONSE_BYTES) {
 		await object.body.cancel('PDF OCR artifact is stale');
 		return null;
 	}
@@ -289,14 +289,14 @@ async function readOcrArtifact(env: CoreEnv, objectId: string, contentHash: stri
 }
 
 /**
- * A stored PDF to read, kept under `objectKey(objectId)` with the SHA-256 of its bytes: an upload has no URL, a fetched
- * one keeps where it was fetched from.
+ * A stored PDF to read, kept under `objectKey(objectId)`: an upload has no URL, a fetched one keeps where it was
+ * fetched from.
  */
-type PdfSource = Readonly<{ url: string | null; fileName: string | null; objectId: string; contentHash: string; sourceLabel: string }>;
+type PdfSource = Readonly<{ url: string | null; fileName: string | null; objectId: string; sourceLabel: string }>;
 
 /** The PDF's OCR, read by Mistral once per PDF and model and kept beside it. */
-async function pdfOcr(env: CoreEnv, { objectId, contentHash, sourceLabel }: PdfSource): Promise<OcrDocument> {
-	const kept = await readOcrArtifact(env, objectId, contentHash);
+async function pdfOcr(env: CoreEnv, { objectId, sourceLabel }: PdfSource): Promise<OcrDocument> {
+	const kept = await readOcrArtifact(env, objectId);
 	if (kept) return kept;
 	const object = await env.R2.get(objectKey(objectId));
 	if (!object) throw new NonRetryableError('PDF source object is missing');
@@ -320,7 +320,7 @@ async function pdfOcr(env: CoreEnv, { objectId, contentHash, sourceLabel }: PdfS
 		ms: Date.now() - startedAt,
 	});
 	await putPdfDerivative(env, objectId, structuredPdfDocumentKey(objectId), JSON.stringify(document), {
-		customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION, inputSha256: contentHash },
+		customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION },
 	});
 	return document;
 }
@@ -432,7 +432,7 @@ export async function storePublicPdfResponse(env: CoreEnv, response: Response, s
 	const fileName = name ? decodedPathSegment(name).slice(0, 255) : null;
 	const objectId = await withCoreDb(env, (db) => beginFetchedPdf(db, { fileName, byteSize: bytes.byteLength, contentHash }));
 	await env.R2.put(objectKey(objectId), bytes, { httpMetadata: { contentType: PDF_MIME } });
-	return { url: source.toString(), fileName, objectId, contentHash, sourceLabel: `Public PDF ${objectId}` };
+	return { url: source.toString(), fileName, objectId, sourceLabel: `Public PDF ${objectId}` };
 }
 
 const PORT = 8080;

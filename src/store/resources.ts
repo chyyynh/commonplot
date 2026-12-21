@@ -612,14 +612,13 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 		storedFileName: string | null;
 		addedLang: string | null;
 		pdfObjectId: string | null;
-		pdfHash: string | null;
 		pdfFileName: string | null;
 	}>(sql`
 		SELECT resource.url, resource.kind, resource.file_type AS "fileType",
 			stored.id::text AS "storedObjectId",
 			stored.file_name AS "storedFileName",
 			(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id) AS "addedLang",
-			pdf.id::text AS "pdfObjectId", pdf.content_hash AS "pdfHash", pdf.file_name AS "pdfFileName",
+			pdf.id::text AS "pdfObjectId", pdf.file_name AS "pdfFileName",
 			COALESCE((
 				SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
 					ORDER BY scheme, preferred DESC, value)
@@ -635,10 +634,7 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	if (!stored) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
 	if (stored.kind === 'image' && stored.storedObjectId && stored.fileType)
 		return { kind: 'storedImage', image: { objectId: stored.storedObjectId, mediaType: stored.fileType, lang: stored.addedLang } };
-	const pdf =
-		stored.pdfObjectId && stored.pdfHash
-			? { objectId: stored.pdfObjectId, contentHash: stored.pdfHash, fileName: stored.pdfFileName }
-			: null;
+	const pdf = stored.pdfObjectId ? { objectId: stored.pdfObjectId, fileName: stored.pdfFileName } : null;
 	if (stored.storedObjectId && pdf && !stored.url) return { kind: 'storedPdf', pdf };
 	const url = ResourceUrlSchema.safeParse(stored.url).data;
 	if (!url) throw new NonRetryableError(`Resource ${resourceId} has no valid external HTTP URL and cannot be reacquired`);

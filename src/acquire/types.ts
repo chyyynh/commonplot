@@ -69,8 +69,8 @@ export type ExtractionResult =
 /** Hints a source monitor already resolved for a draft. */
 export type SourceHints = Readonly<{ publishedDate?: string }>;
 
-/** A stored PDF, kept under `objectKey(objectId)`; `contentHash` is the SHA-256 of its bytes. */
-export type StoredPdf = Readonly<{ objectId: string; contentHash: string; fileName: string | null }>;
+/** A stored PDF, kept under `objectKey(objectId)`. */
+export type StoredPdf = Readonly<{ objectId: string; fileName: string | null }>;
 
 /** An uploaded image, kept under `objectKey(objectId)`. Its caption is written in `lang`, its uploader's language. */
 export type StoredImage = Readonly<{ objectId: string; mediaType: string; lang: string | null }>;
