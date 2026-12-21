@@ -15,7 +15,7 @@ export type YouTubeTranscriptLine = Readonly<{ speakerTurn: boolean; startTime: 
 export type YouTubeChapter = { title: string; startTime: number; endTime?: number };
 
 /** Where a paper's full text came from. */
-export type PaperContentSource = 'pdf' | 'arxiv_pdf' | 'openalex_pdf' | 'page';
+export type PaperContentSource = 'pdf' | 'arxiv_pdf' | 'openalex_pdf';
 
 // Adapters share an output contract; each adapter owns its mapping and identity.
 export type AcquiredResource = {

@@ -501,7 +501,8 @@ async function stageReferenceCandidates(
 }
 
 /**
- * A paper is its full text; null when no source holds one that passes its check. Without an OpenAlex record, the work its
+ * A paper is its PDF's full text; null when no PDF holds one that passes its check, and what was asked for is read as
+ * something else. Without an OpenAlex record, the work its
  * PDF was identified as (or doi.org CSL JSON) describes it. The paper lives at its canonical identifier URL, not at the
  * source it was read from: a published paper at its DOI, and a preprint on arXiv at arXiv, whatever DOIs its copies on
  * other servers carry. A DOI link names no publisher, so its venue does.
@@ -512,7 +513,6 @@ export async function stagePaper(
 	input: {
 		identifiers: readonly ResourceIdentifier[];
 		pdf?: ReadDocument;
-		readPage?: () => Promise<ReadDocument | null>;
 		/** The PDF the stored paper reads as, when this reacquires one. */
 		storedPdf?: StoredPdf;
 		candidate?: WorkCandidate;
@@ -556,9 +556,9 @@ export async function stagePaper(
 		text && (await stageFullTextCheck(env, step, { text, title: expectedTitle ?? text.title ?? '', source, processingId }))
 			? { text, source }
 			: null;
-	// A PDF in hand is the only source: an upload is that paper or stays a file. Otherwise, best first, arXiv's PDF, which its
-	// identifier makes that paper's own, the PDF the stored paper keeps (what its PDF view shows, and a publisher may no longer
-	// serve it), a licensed PDF, then the paper's web page.
+	// A paper is read from a PDF. One in hand is the only source: an upload is that paper or stays a file. Otherwise, best
+	// first, arXiv's PDF, which its identifier makes that paper's own, the PDF the stored paper keeps (what its PDF view shows,
+	// and a publisher may no longer serve it), then a licensed PDF.
 	const readFullText = async () => {
 		// An uploaded or fetched PDF in hand was already confirmed as this work by `printedWorkMatch` or `stageIdentify`;
 		// skip a redundant Jev full-text check and only ensure it is not a stub.
@@ -596,7 +596,7 @@ export async function stagePaper(
 					processingId,
 				})
 			: null;
-		return (await checked(pdf, 'openalex_pdf')) ?? checked((await input.readPage?.()) ?? null, 'page');
+		return checked(pdf, 'openalex_pdf');
 	};
 	const [fullText, referenceCandidates] = await Promise.all([readFullText(), referencesP]);
 	if (!fullText) return null;

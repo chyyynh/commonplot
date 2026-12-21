@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { externalMediaUrl, LOOP_VIDEO_PATH, normalizedResourceImageUrl } from '../contracts/image-mapping';
 import { captionedFigure, carried, cleanText, decodeCharacterReferences, htmlToMdast, stringifyMarkdown } from '../contracts/markdown';
 import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
-import { resolveResourceUrl } from '../contracts/resource-url';
+import { type ResolvedResourceUrl, resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { fetchPage } from '../lib/page-fetcher';
 import { BROWSER_USER_AGENT, errorMessage, readBoundedBytes, readBoundedResponseText, responseError, statusError } from '../lib/response';
@@ -333,7 +333,7 @@ async function tryBrowserFallback(
 		}
 		const resolved = resolveResourceUrl(body.meta.finalUrl ?? url);
 		if (!resolved) throw new Error('Browser response has no valid final URL');
-		if (resolved.resourcePlatform || resolved.identifiers.length) return { redirect: resolved.url };
+		if (leadsElsewhere(resolved, url)) return { redirect: resolved.url };
 		if (!body.result.trim()) throw new NonRetryableError('Browser rendered an empty page');
 		const document = await parseHtmlPage(body.result, resolved.url);
 		const chars = stringifyMarkdown(document.tree).length;
@@ -357,6 +357,14 @@ async function tryBrowserFallback(
  * a PDF is stored; an HTML or XML page is read as an article. Falls back to Browser Run on 403 challenges or
  * empty SPA shells.
  */
+/**
+ * Whether a page landed on a platform's or a work's address, which its own extractor reads. Only an address asked for
+ * itself reaches here when that extractor found nothing to read, such as a work with no PDF, so it reads as a page.
+ */
+function leadsElsewhere(resolved: ResolvedResourceUrl, url: string) {
+	return (resolved.resourcePlatform !== null || resolved.identifiers.length > 0) && resolved.url !== resolveResourceUrl(url)?.url;
+}
+
 async function acquireWebResource(env: CoreEnv, url: string, kept?: StoredPdf): Promise<WebAcquisition> {
 	const { response, url: fetchedUrl } = await fetchPage(url, {
 		timeoutMs: GENERIC_FETCH_TIMEOUT_MS,
@@ -379,7 +387,7 @@ async function acquireWebResource(env: CoreEnv, url: string, kept?: StoredPdf): 
 		await response.body?.cancel();
 		throw new Error('Fetch response has no valid final URL');
 	}
-	if (resolved.resourcePlatform || resolved.identifiers.length) {
+	if (leadsElsewhere(resolved, url)) {
 		await response.body?.cancel();
 		return { redirect: resolved.url };
 	}

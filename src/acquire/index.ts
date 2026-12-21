@@ -6,7 +6,6 @@ import type { ResourcePlatform } from '../contracts/resource-kinds';
 import { RESOURCE_PLATFORMS, type ResolvedResourceUrl, resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { isPageSite, stageIdentify } from '../judge/identify';
-import { errorMessage } from '../lib/response';
 import { stageHackerNewsAcquisition } from './hackernews';
 import { stageStoredImage } from './image';
 import { stageLessWrongAcquisition } from './lesswrong';
@@ -74,16 +73,11 @@ const URL_EXTRACTORS: readonly UrlExtractor[] = [
 	platformExtractor('lesswrong', (_env, step, id) => stageLessWrongAcquisition(step, id)),
 	platformExtractor('twitter', (_env, step, id) => stageTwitterAcquisition(step, id)),
 	platformExtractor('youtube', stageYouTubeAcquisition),
-	async ({ env, step, detected, identifiers, storedPdf, processingId }) => {
+	// A work without a PDF to read is the page its link opens.
+	async ({ env, step, identifiers, storedPdf, processingId }) => {
 		if (!identifiers.length) return null;
-		const paper = await stagePaper(env, step, {
-			identifiers,
-			readPage: () => readPaperPage(env, step, detected.url, processingId),
-			...(storedPdf ? { storedPdf } : {}),
-			processingId,
-		});
-		if (!paper) throw new NonRetryableError(`No full text found for ${detected.url}`);
-		return { outcome: 'resource', resource: paper };
+		const paper = await stagePaper(env, step, { identifiers, ...(storedPdf ? { storedPdf } : {}), processingId });
+		return paper && { outcome: 'resource', resource: paper };
 	},
 	({ env, step, detected, storedPdf }) => stageWebAcquisition(env, step, detected.url, storedPdf),
 ];
@@ -100,22 +94,15 @@ async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDoc
 	const { kind, work } = await stageIdentify(env, step, document, printedWork ? [] : candidates, printedWork, processingId);
 	if (work) {
 		const identifiers = work.work?.identifiers ?? paperIdentifiersFromIdentity({ doi: work.doi });
-		const source = read.fileType === PDF_MIME ? { pdf: read } : { readPage: async () => read };
-		const paper = await stagePaper(env, step, { identifiers, ...source, candidate: work, processingId });
+		const paper = await stagePaper(env, step, {
+			identifiers,
+			...(read.fileType === PDF_MIME ? { pdf: read } : {}),
+			candidate: work,
+			processingId,
+		});
 		if (paper) return paper;
 	}
 	return { ...read, kind };
-}
-
-/** The page a paper's link opens, when it opens one; the page failing or being a redirect only means this source has nothing. */
-async function readPaperPage(env: CoreEnv, step: WorkflowStep, url: string, processingId: string) {
-	try {
-		const page = await stageWebAcquisition(env, step, url);
-		return page.outcome === 'document' ? page.document : null;
-	} catch (error) {
-		console.error({ tag: 'PAPER_CONTENT', event: 'page_failed', processing_id: processingId, error: errorMessage(error) });
-		return null;
-	}
 }
 
 type AcquiredPayload = Readonly<{ resource: AcquiredResource; unidentified: boolean }>;
