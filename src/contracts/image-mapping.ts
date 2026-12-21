@@ -63,9 +63,13 @@ export function resourceImageOwner(resourceId: string): ImageOwner {
 	return { creator: resourceId, prefix: `r-${resourceId}` };
 }
 
-/** What a key names owns the images kept for it: an account its avatar. */
+/**
+ * What a key names owns the images kept for it: an account its avatar. Images refuses to list by a creator holding a
+ * colon, so the key is written as in the prefix.
+ */
 export function keyImageOwner(scheme: string, value: string): ImageOwner {
-	return { creator: `${scheme}:${value}`, prefix: `a-${scheme}-${value.replace(/[^A-Za-z0-9._-]/g, '_')}` };
+	const creator = `${scheme}-${value.replace(/[^A-Za-z0-9._-]/g, '_')}`;
+	return { creator, prefix: `a-${creator}` };
 }
 
 export type HostedResourceImage = Readonly<{
