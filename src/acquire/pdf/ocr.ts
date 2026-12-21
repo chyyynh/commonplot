@@ -95,6 +95,8 @@ export async function recognizePdf(apiKey: string, pdf: ReadableStream<Uint8Arra
 		permanent: [400, 401, 403, 413, 415, 422],
 		maxBytes: MAX_OCR_RESPONSE_BYTES,
 		permanentLimit: true,
+		// Mistral says why it refused a PDF.
+		errorBody: true,
 		method: 'POST',
 		headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
 		body: ocrRequestBody(pdf, byteLength),
