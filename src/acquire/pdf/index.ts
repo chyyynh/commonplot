@@ -255,17 +255,14 @@ function shownSize(picture: HostedPicture): HostedPicture {
 	return { ...picture, width: shown(picture.width), height: shown(picture.height) };
 }
 
-/**
- * The OCR kept beside the PDF, if this model read these bytes: a PDF fetched again for a Resource that had none may have
- * other bytes. One kept without its bytes' hash was read before hashes were kept, from bytes that never changed.
- */
+/** The OCR kept beside the PDF, if this model read these bytes: a PDF fetched again may have other bytes. */
 async function readOcrArtifact(env: CoreEnv, pdf: PdfFile): Promise<OcrDocument | null> {
 	const object = await env.R2.get(structuredPdfDocumentKey(pdf.resourceId));
 	if (!object) return null;
-	const { artifactVersion, contentHash } = object.customMetadata ?? {};
+	const { artifactVersion, inputSha256 } = object.customMetadata ?? {};
 	if (
 		artifactVersion !== OCR_ARTIFACT_VERSION ||
-		(contentHash !== undefined && contentHash !== pdf.contentHash) ||
+		inputSha256 !== pdf.contentHash ||
 		object.size < 1 ||
 		object.size > MAX_OCR_RESPONSE_BYTES
 	) {
@@ -323,7 +320,7 @@ async function pdfOcr(env: CoreEnv, pdf: PdfSource): Promise<OcrDocument> {
 		ms: Date.now() - startedAt,
 	});
 	await putPdfDerivative(env, pdf, structuredPdfDocumentKey(pdf.resourceId), JSON.stringify(document), {
-		customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION, contentHash: pdf.contentHash },
+		customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION, inputSha256: pdf.contentHash },
 	});
 	return document;
 }
