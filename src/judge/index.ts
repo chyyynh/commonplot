@@ -84,18 +84,6 @@ export async function stageJudge<T extends Judgeable>(
 	const boilerplateAsked = kind === 'blog' ? candidates.length : 0;
 	const boilerplateRemoved = cleanedTree ? result.removed.length : 0;
 
-	console.info({
-		tag: 'IDENTIFY',
-		event: 'resource_judged',
-		processing_id: processingId,
-		model: result.model,
-		kind,
-		original_lang: originalLang,
-		quality: result.quality,
-		boilerplate_asked: boilerplateAsked,
-		boilerplate_removed: boilerplateRemoved,
-	});
-
 	return {
 		resource: { ...resource, kind, tree: cleanedTree ?? resource.tree, originalLang },
 		quality: result.quality,

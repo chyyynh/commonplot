@@ -62,31 +62,25 @@ async function listPage(handle: string, since: number, cursor: string | null) {
 	throw new Error(`FxTwitter listing of @${handle} failed ${PAGE_ATTEMPTS} times: ${failure}`);
 }
 
-/** The account's own posts since `since`, as drafts, and what the listing held besides. */
+/** The account's own posts since `since`, as drafts: not its reposts, replies, or what others posted. */
 async function ownPosts(handle: string, since: number) {
 	const drafts: SourceResourceDraft[] = [];
-	const counts = { listed: 0, reposts: 0, replies: 0, skipped: 0, pages: 0 };
 	let cursor: string | null = null;
-	while (counts.pages < MAX_PAGES) {
+	for (let pages = 0; pages < MAX_PAGES; pages++) {
 		const page = await listPage(handle, since, cursor);
 		if (!page) break;
-		counts.pages++;
 		// Reposts keep their original's time, so only the account's own posts say how far back the page reaches.
 		let reachedSince = false;
 		for (const item of page.results) {
-			counts.listed++;
 			const post = ListedPostSchema.safeParse(item).data;
-			if (!post) counts.skipped++;
-			else if (post.reposted_by) counts.reposts++;
-			else if (post.author.screen_name.trim().toLowerCase() !== handle) counts.skipped++;
-			else if (post.created_timestamp <= since) reachedSince = true;
-			else if (post.replying_to) counts.replies++;
-			else drafts.push({ url: `https://x.com/i/status/${post.id}` });
+			if (!post || post.reposted_by || post.author.screen_name.trim().toLowerCase() !== handle) continue;
+			if (post.created_timestamp <= since) reachedSince = true;
+			else if (!post.replying_to) drafts.push({ url: `https://x.com/i/status/${post.id}` });
 		}
 		cursor = page.cursor?.bottom?.trim() || null;
 		if (reachedSince || !cursor || !page.results.length) break;
 	}
-	return { drafts, counts };
+	return drafts;
 }
 
 /** An X account, located by its lowercase handle. Each check lists what it posted since the last one. */
@@ -104,12 +98,6 @@ export const twitterMonitor: MonitorAdapter<z.infer<typeof TwitterStateSchema>> 
 		const since = monitor.state.windowEnd
 			? Math.floor(new Date(monitor.state.windowEnd).getTime() / 1000) - OVERLAP_SECONDS
 			: Math.floor(new Date(monitor.createdAt).getTime() / 1000);
-		const { drafts, counts } = await ownPosts(monitor.locator, since);
-		return {
-			drafts,
-			skipped: counts.skipped,
-			state: { windowEnd: windowEnd.toISOString() },
-			details: { since_time: since, pages: counts.pages, listed: counts.listed, reposts: counts.reposts, replies: counts.replies },
-		};
+		return { drafts: await ownPosts(monitor.locator, since), state: { windowEnd: windowEnd.toISOString() } };
 	},
 };

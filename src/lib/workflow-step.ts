@@ -18,19 +18,27 @@ export async function stepJson<T>(
 }
 
 /**
- * The same step, also adding each `do`'s wall time (retries and their waits included) to `timings`, keyed by its name
- * without the version suffix. A step replayed from its checkpoint after a restart adds about nothing.
+ * The same step, also adding to `timings` the wall time (retries and their waits included) during which at least one
+ * `do` of a name was running, keyed by the name without its version or index suffix: six pictures hosted at once count
+ * once, not six times. A step replayed from its checkpoint after a restart adds about nothing.
  */
 export function timedStep(step: WorkflowStep, timings: Record<string, number>): WorkflowStep {
+	const running = new Map<string, { count: number; since: number }>();
 	// The step is an RPC stub: its methods are only ever called on it, never bound or read off it.
 	const timed = {
 		do: async (name: string, ...rest: unknown[]) => {
-			const startedAt = Date.now();
+			const key = name.replace(/-v\d+(-.*)?$/, '');
+			const open = running.get(key) ?? { count: 0, since: Date.now() };
+			open.count += 1;
+			running.set(key, open);
 			try {
 				return await (step.do as (...args: unknown[]) => Promise<unknown>)(name, ...rest);
 			} finally {
-				const key = name.replace(/-v\d+(-.*)?$/, '');
-				timings[key] = (timings[key] ?? 0) + Date.now() - startedAt;
+				open.count -= 1;
+				if (open.count === 0) {
+					running.delete(key);
+					timings[key] = (timings[key] ?? 0) + Date.now() - open.since;
+				}
 			}
 		},
 		sleep: (name: string, duration: WorkflowSleepDuration) => step.sleep(name, duration),

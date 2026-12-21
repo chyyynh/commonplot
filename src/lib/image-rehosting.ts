@@ -228,7 +228,5 @@ export async function stageResourceImages(
 				return null;
 			}),
 	);
-	const ready = images.filter((image) => image !== null);
-	console.info({ tag: 'RESOURCE_IMAGE', event: 'eager_rehost_completed', processing_id: processingId, ready: ready.length });
-	return ready;
+	return images.filter((image) => image !== null);
 }

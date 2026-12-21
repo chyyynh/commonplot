@@ -58,9 +58,14 @@ export function resourceImageOwner(resourceId: string): ImageOwner {
 	return { creator: resourceId, prefix: `r-${resourceId}` };
 }
 
-/** What a key names owns the images kept for it: an account its avatar, a stored PDF the pictures cropped from its pages. */
+/** What a key names owns the images kept for it: an account its avatar. */
 export function keyImageOwner(scheme: string, value: string): ImageOwner {
 	return { creator: `${scheme}:${value}`, prefix: `a-${scheme}-${value.replace(/[^A-Za-z0-9._-]/g, '_')}` };
+}
+
+/** A stored PDF owns its cover and the pictures cropped from its pages, which go with it. */
+export function objectImageOwner(objectId: string): ImageOwner {
+	return keyImageOwner('object', objectId);
 }
 
 export type HostedResourceImage = Readonly<{

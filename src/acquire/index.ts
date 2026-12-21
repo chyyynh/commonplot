@@ -14,7 +14,15 @@ import { normalizeAcquiredResource } from './normalize';
 import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
 import { stagePdfDocument } from './pdf';
 import { stageTwitterAcquisition } from './twitter';
-import type { AcquiredResource, AcquisitionInput, ExtraResourceKey, ExtractionResult, PlatformResource, ReadDocument } from './types';
+import type {
+	AcquiredResource,
+	AcquisitionInput,
+	ExtraResourceKey,
+	ExtractionResult,
+	PlatformResource,
+	ReadDocument,
+	StoredPdf,
+} from './types';
 import { stageWebAcquisition } from './web';
 import { stageYouTubeAcquisition } from './youtube';
 
@@ -26,7 +34,7 @@ type UrlContext = Readonly<{
 	processingId: string;
 	detected: ResolvedResourceUrl;
 	identifiers: readonly ResourceIdentifier[];
-	storedPdfHash?: string;
+	storedPdf?: StoredPdf;
 }>;
 
 type UrlExtractor = (context: UrlContext) => Promise<ExtractionResult | null>;
@@ -66,18 +74,18 @@ const URL_EXTRACTORS: readonly UrlExtractor[] = [
 	platformExtractor('lesswrong', (_env, step, id) => stageLessWrongAcquisition(step, id)),
 	platformExtractor('twitter', (_env, step, id) => stageTwitterAcquisition(step, id)),
 	platformExtractor('youtube', stageYouTubeAcquisition),
-	async ({ env, step, detected, identifiers, storedPdfHash, processingId }) => {
+	async ({ env, step, detected, identifiers, storedPdf, processingId }) => {
 		if (!identifiers.length) return null;
 		const paper = await stagePaper(env, step, {
 			identifiers,
 			readPage: () => readPaperPage(env, step, detected.url, processingId),
-			...(storedPdfHash ? { storedPdfHash } : {}),
+			...(storedPdf ? { storedPdf } : {}),
 			processingId,
 		});
 		if (!paper) throw new NonRetryableError(`No full text found for ${detected.url}`);
 		return { outcome: 'resource', resource: paper };
 	},
-	({ env, step, detected }) => stageWebAcquisition(env, step, detected.url),
+	({ env, step, detected, storedPdf }) => stageWebAcquisition(env, step, detected.url, storedPdf),
 ];
 
 /**
@@ -115,11 +123,11 @@ type AcquiredPayload = Readonly<{ resource: AcquiredResource; unidentified: bool
 async function stageUrlAcquisition(
 	env: CoreEnv,
 	step: WorkflowStep,
-	input: { processingId: string; url: string; identifiers?: ResourceIdentifier[]; storedPdfHash?: string },
+	input: { processingId: string; url: string; identifiers?: ResourceIdentifier[]; storedPdf?: StoredPdf },
 ): Promise<AcquiredPayload> {
 	let current = input.url;
 	let identifiers = input.identifiers ?? [];
-	let storedPdfHash = input.storedPdfHash;
+	let storedPdf = input.storedPdf;
 	const extraKeys: ExtraResourceKey[] = [];
 
 	for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
@@ -131,7 +139,7 @@ async function stageUrlAcquisition(
 			processingId: input.processingId,
 			detected,
 			identifiers: detected.resourcePlatform ? detected.identifiers : [...identifiers, ...detected.identifiers],
-			storedPdfHash,
+			storedPdf,
 		};
 		let result: ExtractionResult | null = null;
 		for (const extract of URL_EXTRACTORS) {
@@ -143,7 +151,7 @@ async function stageUrlAcquisition(
 			if (result.extraKeys) extraKeys.push(...result.extraKeys);
 			current = result.url;
 			identifiers = [];
-			storedPdfHash = undefined;
+			storedPdf = undefined;
 			continue;
 		}
 		let resource: AcquiredResource;
@@ -183,8 +191,8 @@ export async function stageResourceAcquisition(env: CoreEnv, step: WorkflowStep,
 							await stagePdfDocument(env, step, {
 								url: null,
 								fileName: input.pdf.fileName,
-								inputContentHash: input.pdf.contentHash,
-								sourceLabel: `Stored PDF ${input.objectId}`,
+								objectId: input.pdf.objectId,
+								sourceLabel: `Stored PDF ${input.pdf.objectId}`,
 							}),
 							processingId,
 						),

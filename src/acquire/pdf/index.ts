@@ -3,14 +3,16 @@ import { hash } from 'node:crypto';
 import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import pLimit from 'p-limit';
-import { keyImageOwner } from '../../contracts/image-mapping.ts';
+import { objectImageOwner } from '../../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../../contracts/paper-identity.ts';
-import { blobKey, PDF_MIME, structuredPdfDocumentKey } from '../../contracts/storage-keys.ts';
+import { objectKey, PDF_MIME, structuredPdfDocumentKey } from '../../contracts/storage-keys.ts';
 import { coreExports, WORKFLOW_LOCATION_HINT } from '../../exports.ts';
 import { deleteOwnedImages, type HostedPicture, hostOwnedImage, ownedImage } from '../../lib/image-rehosting.ts';
 import { errorMessage, limitByteStream, readBoundedBytes, readBoundedResponseText, statusError } from '../../lib/response.ts';
 import { stepJson } from '../../lib/workflow-step.ts';
-import type { ReadDocument } from '../types.ts';
+import { withCoreDb } from '../../store/db.ts';
+import { beginFetchedPdf } from '../../store/resources.ts';
+import type { ReadDocument, StoredPdf } from '../types.ts';
 import {
 	MAX_OCR_RESPONSE_BYTES,
 	normalizeOcrPdf,
@@ -58,17 +60,11 @@ function renderFailure(error: unknown) {
 }
 
 /** A source deleted during reading must not leave newly written orphan derivatives. */
-async function putPdfDerivative(
-	env: CoreEnv,
-	pdfStorageKey: string,
-	key: string,
-	value: string | Buffer,
-	options: R2PutOptions,
-): Promise<void> {
+async function putPdfDerivative(env: CoreEnv, objectId: string, key: string, value: string | Buffer, options: R2PutOptions): Promise<void> {
 	await env.R2.put(key, value, options);
 	// Check after the write: if deletion races before it, remove our late object;
-	// if deletion starts after this check, its family scan sees our existing object.
-	if (!(await env.R2.head(pdfStorageKey))) {
+	// if deletion starts after this check, its purge removes our existing object.
+	if (!(await env.R2.head(objectKey(objectId)))) {
 		await env.R2.delete(key);
 		throw new NonRetryableError('PDF source was removed during processing');
 	}
@@ -139,11 +135,11 @@ function rowImage(
 /** Streams optional outline and one image row per area from the renderer for a stored PDF in R2. */
 async function renderStoredPdf(
 	env: CoreEnv,
-	pdfHash: string,
+	objectId: string,
 	areas: readonly (PdfArea & { id: string })[],
 	options: { outline?: boolean } = {},
 ) {
-	const pdf = await env.R2.get(blobKey(pdfHash));
+	const pdf = await env.R2.get(objectKey(objectId));
 	if (!pdf) throw new NonRetryableError('PDF source object is missing');
 	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME, { locationHint: WORKFLOW_LOCATION_HINT }).render(
 		pdf.body,
@@ -159,22 +155,22 @@ async function renderStoredPdf(
 }
 
 /**
- * Hosts the first page of a stored PDF as its cover image under `keyImageOwner('pdf', pdfHash)`.
+ * Hosts the first page of a stored PDF as its cover image under `objectImageOwner(objectId)`.
  * Pure R2/Images/PdfRender operation (no DB access); returns null if the PDF cannot be rendered.
  */
-export async function hostPaperCover(env: CoreEnv, pdfHash: string): Promise<HostedPicture | null> {
-	const owner = keyImageOwner('pdf', pdfHash);
+export async function hostPaperCover(env: CoreEnv, objectId: string): Promise<HostedPicture | null> {
+	const owner = objectImageOwner(objectId);
 	try {
 		const existing = await ownedImage(env.IMAGES, owner, COVER_NAME);
 		if (existing) return existing;
-		for await (const row of await renderStoredPdf(env, pdfHash, [FIRST_PAGE])) {
+		for await (const row of await renderStoredPdf(env, objectId, [FIRST_PAGE])) {
 			const { bytes, filename, dimensions } = rowImage(row, 'paper-page');
 			return await hostOwnedImage(env.IMAGES, owner, COVER_NAME, bytes, filename, dimensions);
 		}
 		throw new Error('PDF render returned nothing');
 	} catch (error) {
 		if (!(error instanceof NonRetryableError)) throw error;
-		console.warn({ tag: 'PAPER_PAGE', event: 'pdf_refused', pdf_hash: pdfHash, error: errorMessage(error) });
+		console.warn({ tag: 'PAPER_PAGE', event: 'pdf_refused', object_id: objectId, error: errorMessage(error) });
 		return null;
 	}
 }
@@ -186,15 +182,12 @@ type PdfPictures = Record<string, HostedPicture>;
  * Reads outline and hosts the first-page cover in one fast pass (run in parallel with Mistral OCR to warm the container).
  * The outline comes first and is kept whatever becomes of the cover, which is drawn again once the Resource is written.
  */
-async function hostPdfCoverAndOutline(
-	env: CoreEnv,
-	inputContentHash: string,
-): Promise<{ outline: PdfOutline; cover: HostedPicture | null }> {
-	const owner = keyImageOwner('pdf', inputContentHash);
+async function hostPdfCoverAndOutline(env: CoreEnv, objectId: string): Promise<{ outline: PdfOutline; cover: HostedPicture | null }> {
+	const owner = objectImageOwner(objectId);
 	let cover = await ownedImage(env.IMAGES, owner, COVER_NAME);
 	let outline: PdfOutline | null = null;
 	try {
-		for await (const row of await renderStoredPdf(env, inputContentHash, cover ? [] : [FIRST_PAGE], { outline: true })) {
+		for await (const row of await renderStoredPdf(env, objectId, cover ? [] : [FIRST_PAGE], { outline: true })) {
 			if ('outline' in row) {
 				const parsed = PdfOutlineSchema.safeParse(row.outline);
 				outline = parsed.success ? parsed.data : [];
@@ -205,14 +198,14 @@ async function hostPdfCoverAndOutline(
 		}
 	} catch (error) {
 		if (!outline) throw error;
-		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', pdf_hash: inputContentHash, error: errorMessage(error) });
+		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', object_id: objectId, error: errorMessage(error) });
 	}
 	return { outline: outline ?? [], cover };
 }
 
 /** Already-hosted body figures for a PDF, each looked up by itself: one that failed says nothing about the rest. */
-async function hostedPdfPictures(env: CoreEnv, inputContentHash: string, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
-	const owner = keyImageOwner('pdf', inputContentHash);
+async function hostedPdfPictures(env: CoreEnv, objectId: string, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
+	const owner = objectImageOwner(objectId);
 	const pictures: PdfPictures = {};
 	await pLimit(8).map(crops, async ({ id }) => {
 		const picture = await ownedImage(env.IMAGES, owner, pictureName(id));
@@ -222,9 +215,9 @@ async function hostedPdfPictures(env: CoreEnv, inputContentHash: string, crops: 
 }
 
 /** Crops and hosts a PDF's body figures in one container pass (up to 64 figures) using the already-warm container. */
-async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
-	const owner = keyImageOwner('pdf', inputContentHash);
-	const pictures = await hostedPdfPictures(env, inputContentHash, crops);
+async function hostPdfPictures(env: CoreEnv, objectId: string, crops: readonly PdfPictureCrop[]): Promise<PdfPictures> {
+	const owner = objectImageOwner(objectId);
+	const pictures = await hostedPdfPictures(env, objectId, crops);
 	const missingCrops = crops.filter(({ id }) => !pictures[id]);
 	if (!missingCrops.length) return pictures;
 
@@ -234,7 +227,7 @@ async function hostPdfPictures(env: CoreEnv, inputContentHash: string, crops: re
 			.slice(offset, offset + RENDER_BATCH_SIZE)
 			.map(({ id, page, box }) => ({ id, page, box, scale: PICTURE_SCALE }));
 		try {
-			const rows = await renderStoredPdf(env, inputContentHash, batch);
+			const rows = await renderStoredPdf(env, objectId, batch);
 			const expected = new Set(batch.map(({ id }) => id));
 			const store = async (id: string, row: Record<string, unknown>) => {
 				try {
@@ -281,17 +274,12 @@ function shownSize(picture: HostedPicture): HostedPicture {
 	return { ...picture, width: shown(picture.width), height: shown(picture.height) };
 }
 
-/** The OCR kept beside the PDF, if this model read these bytes. */
-async function readOcrArtifact(env: CoreEnv, pdfStorageKey: string, inputContentHash: string): Promise<OcrDocument | null> {
-	const object = await env.R2.get(structuredPdfDocumentKey(pdfStorageKey));
+/** The OCR kept beside the PDF, if this model read it: a stored object's bytes never change. */
+async function readOcrArtifact(env: CoreEnv, objectId: string): Promise<OcrDocument | null> {
+	const object = await env.R2.get(structuredPdfDocumentKey(objectId));
 	if (!object) return null;
-	const { artifactVersion, inputSha256 } = object.customMetadata ?? {};
-	if (
-		artifactVersion !== OCR_ARTIFACT_VERSION ||
-		inputSha256 !== inputContentHash ||
-		object.size < 1 ||
-		object.size > MAX_OCR_RESPONSE_BYTES
-	) {
+	const { artifactVersion } = object.customMetadata ?? {};
+	if (artifactVersion !== OCR_ARTIFACT_VERSION || object.size < 1 || object.size > MAX_OCR_RESPONSE_BYTES) {
 		await object.body.cancel('PDF OCR artifact is stale');
 		return null;
 	}
@@ -300,15 +288,17 @@ async function readOcrArtifact(env: CoreEnv, pdfStorageKey: string, inputContent
 	return parsed.success ? parsed.data : null;
 }
 
-/** A stored PDF to read, kept under `blobKey(inputContentHash)`: an owned upload has no URL, a fetched one keeps where it was fetched from. */
-type PdfSource = Readonly<{ url: string | null; fileName: string | null; inputContentHash: string; sourceLabel: string }>;
+/**
+ * A stored PDF to read, kept under `objectKey(objectId)`: an upload has no URL, a fetched one keeps where it was
+ * fetched from.
+ */
+type PdfSource = Readonly<{ url: string | null; fileName: string | null; objectId: string; sourceLabel: string }>;
 
 /** The PDF's OCR, read by Mistral once per PDF and model and kept beside it. */
-async function pdfOcr(env: CoreEnv, { inputContentHash, sourceLabel }: PdfSource): Promise<OcrDocument> {
-	const pdfStorageKey = blobKey(inputContentHash);
-	const kept = await readOcrArtifact(env, pdfStorageKey, inputContentHash);
+async function pdfOcr(env: CoreEnv, { objectId, sourceLabel }: PdfSource): Promise<OcrDocument> {
+	const kept = await readOcrArtifact(env, objectId);
 	if (kept) return kept;
-	const object = await env.R2.get(pdfStorageKey);
+	const object = await env.R2.get(objectKey(objectId));
 	if (!object) throw new NonRetryableError('PDF source object is missing');
 	if (object.size < 1 || object.size > MAX_PDF_BYTES) {
 		await object.body.cancel('PDF source size is invalid');
@@ -329,8 +319,8 @@ async function pdfOcr(env: CoreEnv, { inputContentHash, sourceLabel }: PdfSource
 		pages: document.pages.length,
 		ms: Date.now() - startedAt,
 	});
-	await putPdfDerivative(env, pdfStorageKey, structuredPdfDocumentKey(pdfStorageKey), JSON.stringify(document), {
-		customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION, inputSha256: inputContentHash },
+	await putPdfDerivative(env, objectId, structuredPdfDocumentKey(objectId), JSON.stringify(document), {
+		customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION },
 	});
 	return document;
 }
@@ -343,7 +333,7 @@ async function stagePdfCoverAndOutline(
 	scope: string,
 ): Promise<{ outline: PdfOutline; cover: HostedPicture | null }> {
 	try {
-		return await stepJson(step, `render-pdf-cover-v1-${scope}`, PDF_PICTURES_STEP, () => hostPdfCoverAndOutline(env, pdf.inputContentHash));
+		return await stepJson(step, `render-pdf-cover-v1-${scope}`, PDF_PICTURES_STEP, () => hostPdfCoverAndOutline(env, pdf.objectId));
 	} catch (error) {
 		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', source: pdf.sourceLabel, error: errorMessage(error) });
 		return { outline: [], cover: null };
@@ -360,10 +350,10 @@ async function stagePdfPictures(
 ): Promise<PdfPictures> {
 	if (!crops.length) return {};
 	try {
-		return await stepJson(step, `render-pdf-crops-v1-${scope}`, PDF_PICTURES_STEP, () => hostPdfPictures(env, pdf.inputContentHash, crops));
+		return await stepJson(step, `render-pdf-crops-v1-${scope}`, PDF_PICTURES_STEP, () => hostPdfPictures(env, pdf.objectId, crops));
 	} catch (error) {
 		console.warn({ tag: 'PDF_PARSE', event: 'pdf_pictures_incomplete', source: pdf.sourceLabel, error: errorMessage(error) });
-		return stepJson(step, `find-pdf-crops-v1-${scope}`, PDF_PARSE_STEP, () => hostedPdfPictures(env, pdf.inputContentHash, crops));
+		return stepJson(step, `find-pdf-crops-v1-${scope}`, PDF_PARSE_STEP, () => hostedPdfPictures(env, pdf.objectId, crops));
 	}
 }
 
@@ -373,17 +363,16 @@ async function stagePdfPictures(
  */
 export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: PdfSource): Promise<ReadDocument> {
 	// A fetched PDF is one of several a run may read; an owned upload is the run's only one.
-	const scope = pdf.url ? blobKey(pdf.inputContentHash) : 'stored';
+	const scope = pdf.url ? pdf.objectId : 'stored';
 	const [crops, { outline, cover }] = await Promise.all([
 		stepJson(step, `read-pdf-ocr-v1-${scope}`, PDF_PARSE_STEP, async () => pdfPictureCrops(await pdfOcr(env, pdf))),
 		stagePdfCoverAndOutline(env, step, pdf, scope),
 	]);
 	const pictures = await stagePdfPictures(env, step, pdf, scope, crops);
 	const body = await stepJson(step, `parse-pdf-body-v9-${scope}`, PDF_PARSE_STEP, async () => {
-		const pdfStorageKey = blobKey(pdf.inputContentHash);
 		// A PDF removed meanwhile was swept before its pictures were stored: nothing would remove them later.
-		if (!(await env.R2.head(pdfStorageKey))) {
-			await deleteOwnedImages(env.IMAGES, keyImageOwner('pdf', pdf.inputContentHash).creator);
+		if (!(await env.R2.head(objectKey(pdf.objectId)))) {
+			await deleteOwnedImages(env.IMAGES, objectImageOwner(pdf.objectId).creator);
 			throw new NonRetryableError('PDF source was removed during processing');
 		}
 		const { tree, references, paperIdentifierText, title, parse } = normalizeOcrPdf(
@@ -409,7 +398,7 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		source: pdf.url ? new URL(pdf.url).hostname.replace(/^www\./, '') : 'File',
 		printed: { ...paperIdentityFromText(body.paperIdentifierText), title: body.title },
 		fileType: PDF_MIME,
-		pdfHash: pdf.inputContentHash,
+		pdfObjectId: pdf.objectId,
 		...(cover ? { previewImageUrl: cover.url, previewImageWidth: cover.width, previewImageHeight: cover.height } : {}),
 		tree: body.tree,
 		references: body.references,
@@ -425,8 +414,12 @@ function decodedPathSegment(segment: string): string {
 	}
 }
 
-/** A fetched public PDF is stored by its bytes, like any upload. */
-export async function storePublicPdfResponse(env: CoreEnv, response: Response, sourceUrl: string): Promise<PdfSource> {
+/**
+ * A fetched public PDF is a stored object no user owns, recorded pending before its bytes are put: the Resource that
+ * reads it publishes it, and one that never does is swept with what was derived from it. The same bytes as `kept`, the
+ * PDF the Resource already reads, are read from it, with its OCR and pictures.
+ */
+export async function storePublicPdfResponse(env: CoreEnv, response: Response, sourceUrl: string, kept?: StoredPdf): Promise<PdfSource> {
 	const source = new URL(sourceUrl);
 	// Checkpoint the bounded source before parsing; retries must not download it again.
 	const bytes = await readBoundedBytes(response, MAX_PDF_BYTES, 'PDF', true);
@@ -435,15 +428,23 @@ export async function storePublicPdfResponse(env: CoreEnv, response: Response, s
 	if (!Buffer.from(bytes, 0, Math.min(bytes.byteLength, 1024)).includes('%PDF-')) {
 		throw new NonRetryableError('Fetched PDF response has no PDF header');
 	}
-	const inputContentHash = hash('sha256', new Uint8Array(bytes), 'hex');
-	await env.R2.put(blobKey(inputContentHash), bytes, { httpMetadata: { contentType: 'application/pdf' } });
-	const fileName = source.pathname.split('/').filter(Boolean).at(-1) ?? null;
-	return {
-		url: source.toString(),
-		fileName: fileName && decodedPathSegment(fileName),
-		inputContentHash,
-		sourceLabel: `Public PDF ${inputContentHash}`,
-	};
+	const contentHash = hash('sha256', new Uint8Array(bytes), 'hex');
+	const name = source.pathname.split('/').filter(Boolean).at(-1);
+	const fileName = name ? decodedPathSegment(name).slice(0, 255) : null;
+	if (kept?.contentHash === contentHash) {
+		// The same bytes, in hand: put back if the kept copy was lost.
+		if (!(await env.R2.head(objectKey(kept.objectId))))
+			await env.R2.put(objectKey(kept.objectId), bytes, { httpMetadata: { contentType: PDF_MIME } });
+		return {
+			url: source.toString(),
+			fileName: kept.fileName ?? fileName,
+			objectId: kept.objectId,
+			sourceLabel: `Public PDF ${kept.objectId}`,
+		};
+	}
+	const objectId = await withCoreDb(env, (db) => beginFetchedPdf(db, { fileName, byteSize: bytes.byteLength, contentHash }));
+	await env.R2.put(objectKey(objectId), bytes, { httpMetadata: { contentType: PDF_MIME } });
+	return { url: source.toString(), fileName, objectId, sourceLabel: `Public PDF ${objectId}` };
 }
 
 const PORT = 8080;

@@ -74,12 +74,10 @@ async function recordMonitorCheck(
 
 export type Monitor<State> = Omit<DueMonitor, 'state'> & Readonly<{ state: State }>;
 
-/** What one check found: the entries to admit, how many it dropped, the state for the next check, and what to log. */
+/** What one check found: the entries to admit, and the state for the next check. */
 type MonitorPoll<State> = Readonly<{
 	drafts: SourceResourceDraft[];
-	skipped: number;
 	state: State;
-	details?: Record<string, unknown>;
 }>;
 
 /** How one kind of monitor is checked. Its state is whatever it needs between checks, validated on the way in. */
@@ -116,8 +114,9 @@ const FAILING_FAILURES = 6;
 type Failure = Readonly<{ kind: MonitorKind; name: string; failures: number; nextCheckAt?: string; error: string }>;
 
 /**
- * Checks every monitor that is due, each kind at its own concurrency, and logs one MONITOR line per check. Monitors of a
- * kind that failed with the same error, such as a provider that is down, share one line.
+ * Checks every monitor that is due, each kind at its own concurrency, and logs one MONITOR line per failed check: the
+ * monitor's row keeps the rest. Monitors of a kind that failed with the same error, such as a provider that is down,
+ * share one line.
  */
 export async function runMonitors(env: CoreEnv, db: NodePgDatabase): Promise<void> {
 	const { rows: due } = await db.execute<DueMonitor>(sql`
@@ -165,31 +164,19 @@ export async function runMonitors(env: CoreEnv, db: NodePgDatabase): Promise<voi
 	}
 }
 
-/** Admits what one check found and logs it; a failed check is returned for `runMonitors` to log. */
+/** Admits what one check found; a failed check is returned for `runMonitors` to log. */
 async function checkMonitor(env: CoreEnv, db: NodePgDatabase, monitor: DueMonitor): Promise<Failure | undefined> {
 	const { interval } = MONITORS[monitor.kind];
-	let polled, admission;
+	let polled;
 	// A check whose entries were not admitted failed too: its window stays where it was, and it backs off.
 	try {
 		polled = await MONITORS[monitor.kind].check(env, monitor);
-		admission = await enqueueMonitorDrafts(db, monitor.id, polled.drafts);
+		await enqueueMonitorDrafts(db, monitor.id, polled.drafts);
 	} catch (error) {
 		const message = errorMessage(error);
 		const checked = await recordMonitorCheck(db, monitor.id, interval, { error: message });
 		return { kind: monitor.kind, name: monitor.name, failures: checked?.failures ?? 0, nextCheckAt: checked?.nextCheckAt, error: message };
 	}
-	const checked = await recordMonitorCheck(db, monitor.id, interval, { state: polled.state });
-	console.info({
-		tag: 'MONITOR',
-		kind: monitor.kind,
-		name: monitor.name,
-		outcome: admission.created ? 'new' : 'unchanged',
-		created: admission.created,
-		deduplicated: admission.deduplicated,
-		skipped: polled.skipped + admission.skipped,
-		failures: 0,
-		next_check_at: checked?.nextCheckAt,
-		...polled.details,
-	});
+	await recordMonitorCheck(db, monitor.id, interval, { state: polled.state });
 	return undefined;
 }

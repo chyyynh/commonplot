@@ -119,9 +119,9 @@ function feedReader(
 		concurrency,
 		async poll(_env, monitor) {
 			const feed = await readFeed(feedUrl(monitor.locator), monitor.state);
-			if (!feed) return { drafts: [], skipped: 0, state: monitor.state, details: { not_modified: true } };
+			if (!feed) return { drafts: [], state: monitor.state };
 			const drafts = feed.entries.flatMap((entry) => (keep(entry) ? (feedEntryDraft(entry) ?? []) : []));
-			return { drafts, skipped: feed.entries.length - drafts.length, state: feed.state, details: { entries: feed.entries.length } };
+			return { drafts, state: feed.state };
 		},
 	};
 }

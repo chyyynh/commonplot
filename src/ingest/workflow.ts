@@ -9,7 +9,6 @@ import { stringifyMarkdown } from '../contracts/markdown';
 import { QUALITY_MIN } from '../contracts/monitors';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { kindHas, type ResourceKind } from '../contracts/resource-kinds';
-import { blobKey } from '../contracts/storage-keys';
 import { deriveEntities, startAutomaticTranslations } from '../derive/workflow';
 import { stageJudge } from '../judge';
 import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
@@ -18,14 +17,13 @@ import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
 	claimImageOwner,
-	loadPaperPdfHash,
+	loadPaperPdfObject,
 	loadReacquisitionSource,
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
 	writePaperPage,
 } from '../store/resources';
-import { failRequests, rejectMonitorRequests } from './requests';
-import { type IngestRun, measureDbRtt, recordIngestRun } from './telemetry';
+import { failRequests, loadUploadAttempt, rejectMonitorRequests } from './requests';
 
 /** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
 const PAPER_PAGE_STEP = { retries: { limit: 1, delay: '30 seconds', backoff: 'constant' }, timeout: '5 minutes' } as const;
@@ -69,6 +67,52 @@ function picturedBy<T extends AcquiredOriginal>(resource: T, owned: ImageOwnerCl
 	return owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource;
 }
 
+/** What a run's `ingest_run` log line reports beside its outcome and step timings; the weekly ingest review reads it. */
+type IngestRun = {
+	resourceKind?: string;
+	resourcePlatform?: string | null;
+	contentSource?: string;
+	chars?: number;
+	quality?: number | null;
+	/** An article's blocks Jev was asked about, and those removed as the site's own. */
+	boilerplateAsked?: number;
+	boilerplateRemoved?: number;
+	images?: number;
+	writtenAt?: number;
+};
+
+/** Logs one `ingest_run` line, the run's last act, so a replay of the earlier steps never logs it twice. */
+function logIngestRun(
+	event: WorkflowEvent<ResourceProcessingTarget>,
+	target: ResourceProcessingTarget,
+	run: IngestRun,
+	timings: Record<string, number>,
+	outcome: string,
+	error?: string,
+) {
+	console.info({
+		tag: 'INGEST',
+		event: 'ingest_run',
+		workflow_id: event.instanceId,
+		requester: target.requester,
+		target_kind: target.kind,
+		outcome,
+		resource_kind: run.resourceKind ?? null,
+		resource_platform: run.resourcePlatform ?? null,
+		content_source: run.contentSource ?? null,
+		chars: run.chars ?? null,
+		quality: run.quality ?? null,
+		boilerplate_asked: run.boilerplateAsked ?? null,
+		boilerplate_removed: run.boilerplateRemoved ?? null,
+		images: run.images ?? null,
+		// From the Workflow's creation, so queueing counts: when the import could first show as ready.
+		written_ms: run.writtenAt ? run.writtenAt - event.timestamp.getTime() : null,
+		total_ms: Date.now() - event.timestamp.getTime(),
+		...(error ? { error: error.slice(0, 500) } : {}),
+		steps: timings,
+	});
+}
+
 /** Drops images hosted under a speculative fresh Resource ID if the Resource never landed in Postgres. */
 async function rollbackFreshImages(env: CoreEnv, output: ImageOwnerClaim | undefined, processingId: string) {
 	if (!output?.fresh) return;
@@ -97,14 +141,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const run: IngestRun = {};
 		try {
 			const output = await this.process(target, event.instanceId, timedStep(step, timings), run);
-			await recordIngestRun(this.env, step, { event, target, run, timings, outcome: output.outcome });
+			logIngestRun(event, target, run, timings, output.outcome);
 			return output;
 		} catch (error) {
 			const message = namedErrorMessage(error);
 			await step.do('fail-resource-requests-v1', STORAGE_STEP, () =>
 				withCoreDb(this.env, (db) => failRequests(db, target.requestId, message)),
 			);
-			await recordIngestRun(this.env, step, { event, target, run, timings, outcome: 'failed', error: message });
+			logIngestRun(event, target, run, timings, 'failed', message);
 			throw error;
 		}
 	}
@@ -150,6 +194,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			return { outcome: 'rejected', quality: judged.quality };
 
 		const { owned, images } = early.value ?? (await this.stageImages(step, target, judged.resource, instanceId));
+		run.images = images.length;
 		const hosted: PublishedSource = {
 			...withHostedImages(picturedBy(judged.resource, owned), owned.resourceId, images),
 			qualityScore: judged.quality,
@@ -166,15 +211,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			case 'draft':
 				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
 			case 'reacquire':
-				return step.do('load-resource-reacquisition-source-v6', STORAGE_STEP, () =>
+				return step.do('load-resource-reacquisition-source-v7', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
 				);
 			case 'storedBlob': {
-				const upload = await step.do('start-owned-pdf-attempt-v2', async () => {
-					const verified = await this.env.APP.verifyStoredBlobProcessing(target.objectId, target.requestId);
-					return verified && { contentHash: verified.contentHash, fileName: verified.fileName };
-				});
-				if (upload) return { kind: 'storedPdf', objectId: target.objectId, pdf: upload };
+				const upload = await step.do('start-owned-pdf-attempt-v3', STORAGE_STEP, () =>
+					withCoreDb(this.env, (db) => loadUploadAttempt(db, target.objectId, target.requestId)),
+				);
+				if (upload) return { kind: 'storedPdf', pdf: { objectId: target.objectId, ...upload } };
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
 				);
@@ -208,20 +252,12 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		instanceId: string,
 		run: IngestRun,
 	) {
-		const persistence = await step.do('persist-resolved-resource-v14', STORAGE_STEP, () =>
+		const persistence = await step.do('persist-resolved-resource-v15', STORAGE_STEP, () =>
 			withCoreDb(this.env, async (db) => {
-				const committed = await persistResolvedResource(
-					db,
-					hosted,
-					persistenceTarget,
-					target.requestId,
-					instanceId,
-					async (contentHash) => (await this.env.R2.head(blobKey(contentHash))) !== null,
-				);
-				return { ...committed, writtenAt: Date.now(), dbRttMs: await measureDbRtt(db).catch(() => undefined) };
+				const committed = await persistResolvedResource(db, hosted, persistenceTarget, target.requestId, instanceId);
+				return { ...committed, writtenAt: Date.now() };
 			}),
 		);
-		run.dbRttMs = persistence.dbRttMs;
 		run.writtenAt = persistence.writtenAt;
 		if (owned.fresh && persistence.id !== owned.resourceId && persistence.outcome === 'kept')
 			await step.do('drop-unowned-images-v1', async () => ({
@@ -285,8 +321,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				when: kindHas(persistence.kind, 'pdf') && written && !hosted.previewImageUrl,
 				run: () =>
 					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
-						const pdfHash = await withCoreDb(this.env, (db) => loadPaperPdfHash(db, resourceId));
-						const page = pdfHash && (await hostPaperCover(this.env, pdfHash));
+						const pdfObjectId = await withCoreDb(this.env, (db) => loadPaperPdfObject(db, resourceId));
+						const page = pdfObjectId && (await hostPaperCover(this.env, pdfObjectId));
 						if (page) await withCoreDb(this.env, (db) => writePaperPage(db, resourceId, page));
 					}),
 			},
