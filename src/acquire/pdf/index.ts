@@ -165,8 +165,15 @@ async function renderStoredPdf(
 /** A crop's hosted picture, by its id: what the body's image nodes name. */
 type PdfPictures = Record<string, HostedPicture>;
 
-/** Reads the outline and hosts the first-page cover in one pass (run beside Mistral OCR to warm the container). */
-async function hostPdfCoverAndOutline(env: CoreEnv, pdf: PdfFile): Promise<{ outline: PdfOutline; cover: HostedPicture | null }> {
+/**
+ * Reads the outline and hosts the first-page cover in one pass (run beside Mistral OCR to warm the container). A cover
+ * not drawn is drawn again by the step's next attempt; the `last` keeps the outline without it, and a resync draws it.
+ */
+async function hostPdfCoverAndOutline(
+	env: CoreEnv,
+	pdf: PdfFile,
+	last: boolean,
+): Promise<{ outline: PdfOutline; cover: HostedPicture | null }> {
 	const owner = resourceImageOwner(pdf.resourceId);
 	let cover = await ownedImage(env.IMAGES, owner, coverName(pdf));
 	let outline: PdfOutline = [];
@@ -179,8 +186,8 @@ async function hostPdfCoverAndOutline(env: CoreEnv, pdf: PdfFile): Promise<{ out
 			cover = await hostOwnedImage(env.IMAGES, owner, coverName(pdf), bytes, filename, dimensions);
 		}
 	}
-	// A cover not drawn is drawn again by the step's next attempt.
-	if (!cover) throw new Error('PDF render returned no cover');
+	if (!cover && !last) throw new Error('PDF render returned no cover');
+	if (!cover) console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', source: pdfLabel(pdf), error: 'PDF render returned no cover' });
 	return { outline, cover };
 }
 
@@ -333,7 +340,9 @@ async function stagePdfCoverAndOutline(
 	scope: string,
 ): Promise<{ outline: PdfOutline; cover: HostedPicture | null }> {
 	try {
-		return await stepJson(step, `render-pdf-cover-v2-${scope}`, PDF_PICTURES_STEP, () => hostPdfCoverAndOutline(env, pdf));
+		return await stepJson(step, `render-pdf-cover-v2-${scope}`, PDF_PICTURES_STEP, ({ attempt }) =>
+			hostPdfCoverAndOutline(env, pdf, attempt > PDF_PICTURES_STEP.retries.limit),
+		);
 	} catch (error) {
 		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', source: pdfLabel(pdf), error: errorMessage(error) });
 		return { outline: [], cover: null };
