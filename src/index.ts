@@ -1,6 +1,5 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { z } from 'zod';
-import { hostPaperCover } from './acquire/pdf';
 import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { ResourceImportDispatchSchema } from './contracts/processing-target';
@@ -16,7 +15,7 @@ import { runMonitors } from './monitors';
 import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
 import { consumeSearchSyncBatch } from './search/sync-consumer';
 import { withCoreDb } from './store/db';
-import { deleteResource, findResourcesByUrls, loadPaperPdfObject, writePaperPage } from './store/resources';
+import { deleteResource, findResourcesByUrls } from './store/resources';
 
 export { PdfRender } from './acquire/pdf';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
@@ -117,16 +116,6 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		await this.env.RESOURCE_SEARCH_SYNC_QUEUE.send({ resourceId: id });
 		console.info({ tag: 'CORE', msg: 'Resource removed', resource_id: id, deleted, images });
 		return { deleted, images };
-	}
-
-	/** Draws the first page of a paper or a document as its image, for those that arrived before it was drawn this way. */
-	async renderPaperPage(resourceId: string) {
-		const id = z.uuid().parse(resourceId);
-		const pdfObjectId = await withCoreDb(this.env, (db) => loadPaperPdfObject(db, id));
-		if (!pdfObjectId) return null;
-		const page = await hostPaperCover(this.env, pdfObjectId);
-		if (page) await withCoreDb(this.env, (db) => writePaperPage(db, id, page));
-		return page;
 	}
 
 	/**

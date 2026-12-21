@@ -407,7 +407,7 @@ async function acquireWebResource(env: CoreEnv, url: string, kept?: StoredPdf): 
 
 /**
  * A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own extractor. A PDF with
- * the bytes of `kept`, the one the Resource reads, is read from it.
+ * the bytes of `kept`, the one the Resource reads, is read from it, and so is `kept` when the URL cannot be read.
  */
 export async function stageWebAcquisition(
 	env: CoreEnv,
@@ -417,7 +417,11 @@ export async function stageWebAcquisition(
 ): Promise<Extract<ExtractionResult, { outcome: 'redirect' | 'document' }>> {
 	const acquired = await stepJson(step, 'acquire-web-v23', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
 		acquireWebResource(env, url, kept),
-	);
+	).catch((error: unknown) => {
+		if (!kept) throw error;
+		console.warn({ tag: 'WEB', event: 'kept_pdf_fallback', host: URL.parse(url)?.hostname ?? url, error: errorMessage(error) });
+		return { url, fileName: kept.fileName, objectId: kept.objectId, sourceLabel: `Public PDF ${kept.objectId}` };
+	});
 	if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect };
 	// A stored PDF reads on as a document.
 	const document = 'objectId' in acquired ? await stagePdfDocument(env, step, acquired) : acquired;
