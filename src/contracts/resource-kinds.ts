@@ -77,6 +77,15 @@ export type QuotedPost = Readonly<z.infer<typeof QuotedPostSchema>>;
  *
  * Filters list the kinds in this order.
  */
+/** A published work's record beyond its title, authors and date: each part where it is known. */
+const PaperRecordSchema = z.strictObject({
+	venue: z.string().trim().min(1).optional(),
+	year: z.int().positive().optional(),
+	citedByCount: z.int().nonnegative().optional(),
+	referenceCount: z.int().nonnegative().optional(),
+	pdfUrl: optionalHttpUrl.optional(),
+});
+
 export const RESOURCE_KINDS = {
 	/** An article or a discussion thread on the web. */
 	blog: { metadata: z.null(), medium: 'text', titled: true, sitePreview: true, pdf: false },
@@ -98,13 +107,7 @@ export const RESOURCE_KINDS = {
 		pdf: false,
 	},
 	paper: {
-		metadata: z.strictObject({
-			venue: z.string().trim().min(1).optional(),
-			year: z.int().positive().optional(),
-			citedByCount: z.int().nonnegative().optional(),
-			referenceCount: z.int().nonnegative().optional(),
-			pdfUrl: optionalHttpUrl.optional(),
-		}),
+		metadata: PaperRecordSchema,
 		medium: 'text',
 		titled: true,
 		sitePreview: false,
@@ -112,8 +115,11 @@ export const RESOURCE_KINDS = {
 	},
 	/** A web page that is not read as prose: a repository, documentation, a reference entry, a product page or a listing. It is shown as its preview image and title, and opens the original. */
 	page: { metadata: z.null(), medium: 'page', titled: true, sitePreview: true, pdf: false },
-	/** A PDF that is not a paper: fetched from a URL, or uploaded. */
-	document: { metadata: z.null(), medium: 'text', titled: true, sitePreview: false, pdf: true },
+	/**
+	 * A PDF, fetched from a URL or uploaded. One identified as a published work carries its record, as a paper does;
+	 * one that is not carries none.
+	 */
+	document: { metadata: PaperRecordSchema.nullable(), medium: 'text', titled: true, sitePreview: false, pdf: true },
 	/** A picture. Its text is what Core read in it: what it shows, then the words written in it. */
 	image: {
 		/** Its size in pixels; null until Core has read it. */
