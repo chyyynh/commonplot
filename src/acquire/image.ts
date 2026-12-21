@@ -2,13 +2,22 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { BlockContent, PhrasingContent, Root } from 'mdast';
 import { z } from 'zod';
+import { resourceImageOwner } from '../contracts/image-mapping';
 import { type ContentTranslationLang, LANGUAGES } from '../contracts/languages';
 import { objectKey } from '../contracts/storage-keys';
 import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../lib/ai-model';
+import { hostOwnedImage, ownedImage } from '../lib/image-rehosting';
 import type { AcquiredResource, StoredImage } from './types';
 
 /** The picture a model reads: its longest side, which keeps small print legible without sending a camera's full frame. */
 const READ_IMAGE_SIDE = 1568;
+/**
+ * The picture cards and the reader show, hosted once for its Resource: its longest side at most this, so a camera's
+ * full frame is never what a card loads. The upload itself stays the Resource's file.
+ */
+const SHOWN_IMAGE_SIDE = 3200;
+const SHOWN_IMAGE_NAME = 'shown-v1';
+const HOST_IMAGE_STEP = { retries: { limit: 3, delay: '5 seconds', backoff: 'exponential' }, timeout: '120 seconds' } as const;
 /** What is kept of the text in a picture; a page-long screenshot leads with its most prominent text. */
 const IMAGE_TEXT_MAX_CHARS = 6_000;
 
@@ -41,6 +50,20 @@ async function readableImage(env: CoreEnv, resourceId: string) {
 	};
 }
 
+/** The upload as it is shown, hosted under its Resource; a resync finds the one hosted before. */
+async function hostShownImage(env: CoreEnv, resourceId: string) {
+	const owner = resourceImageOwner(resourceId);
+	const hosted = await ownedImage(env.IMAGES, owner, SHOWN_IMAGE_NAME);
+	if (hosted) return hosted;
+	const stored = await env.R2.get(objectKey(resourceId));
+	if (!stored) throw new NonRetryableError('Uploaded image is no longer stored');
+	const shown = await env.IMAGES.input(stored.body)
+		.transform({ width: SHOWN_IMAGE_SIDE, height: SHOWN_IMAGE_SIDE, fit: 'scale-down' })
+		.output({ format: 'image/webp', quality: 85 });
+	const bytes = new Uint8Array(await shown.response().arrayBuffer());
+	return hostOwnedImage(env.IMAGES, owner, SHOWN_IMAGE_NAME, bytes, 'image.webp');
+}
+
 /** Lines of one block, each after the first on its own line. */
 function lines(block: string): PhrasingContent[] {
 	return block
@@ -71,7 +94,7 @@ function imageBody(caption: string, text: string): Root {
 
 /**
  * An uploaded image, read once: a model says what it shows and transcribes the text in it, which is the image's body.
- * An image has no title; its caption is written in its uploader's language.
+ * An image has no title; its caption is written in its uploader's language. What is shown of it is a hosted copy.
  */
 export async function stageStoredImage(
 	env: CoreEnv,
@@ -81,24 +104,27 @@ export async function stageStoredImage(
 	processingId: string,
 ): Promise<AcquiredResource> {
 	const lang = (image.lang && image.lang in LANGUAGES ? image.lang : 'en') as ContentTranslationLang;
-	const reading = await step.do('read-image-v1', AI_STEP, async () => {
-		const picture = await readableImage(env, resourceId);
-		const { output } = await generateObject(
-			env,
-			CORE_TEXT_MODEL,
-			{ feature: 'image-reading', processing_id: processingId },
-			{
-				system: SYSTEM,
-				prompt: `Write the caption in ${LANGUAGES[lang].name}. ${LANGUAGES[lang].style}`.trim(),
-				image: picture.url,
-				temperature: 0,
-				maxTokens: 8_000,
-				reasoning: CORE_TEXT_REASONING,
-				output: { name: 'image_reading', schema: ImageReadingSchema },
-			},
-		);
-		return { ...output, size: picture.size };
-	});
+	const [shown, reading] = await Promise.all([
+		step.do('host-image-v1', HOST_IMAGE_STEP, () => hostShownImage(env, resourceId)),
+		step.do('read-image-v1', AI_STEP, async () => {
+			const picture = await readableImage(env, resourceId);
+			const { output } = await generateObject(
+				env,
+				CORE_TEXT_MODEL,
+				{ feature: 'image-reading', processing_id: processingId },
+				{
+					system: SYSTEM,
+					prompt: `Write the caption in ${LANGUAGES[lang].name}. ${LANGUAGES[lang].style}`.trim(),
+					image: picture.url,
+					temperature: 0,
+					maxTokens: 8_000,
+					reasoning: CORE_TEXT_REASONING,
+					output: { name: 'image_reading', schema: ImageReadingSchema },
+				},
+			);
+			return { ...output, size: picture.size };
+		}),
+	]);
 	if (!reading.caption.trim()) throw new NonRetryableError('The image could not be described');
 	return {
 		kind: 'image',
@@ -106,5 +132,8 @@ export async function stageStoredImage(
 		source: 'File',
 		kindMetadata: reading.size,
 		fileType: image.mediaType,
+		previewImageUrl: shown.url,
+		previewImageWidth: shown.width,
+		previewImageHeight: shown.height,
 	};
 }
