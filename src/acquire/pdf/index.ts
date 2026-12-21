@@ -431,13 +431,17 @@ export async function storePublicPdfResponse(env: CoreEnv, response: Response, s
 	const contentHash = hash('sha256', new Uint8Array(bytes), 'hex');
 	const name = source.pathname.split('/').filter(Boolean).at(-1);
 	const fileName = name ? decodedPathSegment(name).slice(0, 255) : null;
-	if (kept?.contentHash === contentHash)
+	if (kept?.contentHash === contentHash) {
+		// The same bytes, in hand: put back if the kept copy was lost.
+		if (!(await env.R2.head(objectKey(kept.objectId))))
+			await env.R2.put(objectKey(kept.objectId), bytes, { httpMetadata: { contentType: PDF_MIME } });
 		return {
 			url: source.toString(),
 			fileName: kept.fileName ?? fileName,
 			objectId: kept.objectId,
 			sourceLabel: `Public PDF ${kept.objectId}`,
 		};
+	}
 	const objectId = await withCoreDb(env, (db) => beginFetchedPdf(db, { fileName, byteSize: bytes.byteLength, contentHash }));
 	await env.R2.put(objectKey(objectId), bytes, { httpMetadata: { contentType: PDF_MIME } });
 	return { url: source.toString(), fileName, objectId, sourceLabel: `Public PDF ${objectId}` };

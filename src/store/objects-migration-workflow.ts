@@ -58,6 +58,17 @@ export class StoredObjectsMigrationWorkflow extends WorkflowEntrypoint<CoreEnv> 
 			if (moved.count < PAGE_SIZE) break;
 		}
 
+		// An upload old Core finished after the database migration reads its own file, as the migration made every other.
+		const linkedUploads = await step.do('link-uploaded-pdfs', PAGE_STEP, async () => {
+			const { rowCount } = await withCoreDb(this.env, (db) =>
+				db.execute(sql`
+					UPDATE resources SET pdf_object_id = stored_object_id
+					WHERE stored_object_id IS NOT NULL AND pdf_object_id IS NULL AND file_type = ${PDF_MIME}
+				`),
+			);
+			return rowCount ?? 0;
+		});
+
 		let papers = 0;
 		let missingPapers = 0;
 		let cursor: string | null = null;
@@ -90,8 +101,8 @@ export class StoredObjectsMigrationWorkflow extends WorkflowEntrypoint<CoreEnv> 
 			if (moved.count < PAGE_SIZE) break;
 			cursor = moved.cursor;
 		}
-		console.info({ tag: 'STORAGE', event: 'objects_migrated', objects, missingObjects, papers, missingPapers });
-		return { objects, missingObjects, papers, missingPapers };
+		console.info({ tag: 'STORAGE', event: 'objects_migrated', objects, missingObjects, linkedUploads, papers, missingPapers });
+		return { objects, missingObjects, linkedUploads, papers, missingPapers };
 	}
 }
 
