@@ -39,6 +39,8 @@ export type AcquiredResource = {
 	fileType?: string | null;
 	/** The stored object a PDF representation was read from, which the Resource reads as its PDF. */
 	pdfObjectId?: string;
+	/** A PDF fetched anew for a Resource that has a file, kept at `stagedPdfKey(pdfObjectId)` until it is written. */
+	pdfStaged?: StagedPdf;
 	previewImageUrl?: string | null;
 	previewImageWidth?: number | null;
 	previewImageHeight?: number | null;
@@ -71,9 +73,18 @@ export type SourceHints = Readonly<{ publishedDate?: string }>;
 
 /**
  * A stored PDF, kept under `objectKey(objectId)`. `contentHash` is the SHA-256 of its bytes: a PDF fetched again with the
- * same bytes is read from this one rather than stored anew.
+ * same bytes is read from this one rather than stored anew. An upload is its reader's own copy, and is all it reads.
  */
-export type StoredPdf = Readonly<{ objectId: string; contentHash: string; fileName: string | null }>;
+export type StoredPdf = Readonly<{ objectId: string; contentHash: string; fileName: string | null; upload: boolean }>;
+
+/** What a staged PDF's stored object records once it is the Resource's file. */
+export type StagedPdf = Readonly<{ contentHash: string; byteSize: number; fileName: string | null }>;
+
+/**
+ * The Resource a run reads for, chosen before anything is fetched: what is drawn from its PDFs is kept under its id.
+ * `written` when it is a row already, whose file a PDF fetched anew replaces only once the write that keeps it commits.
+ */
+export type RunResource = Readonly<{ id: string; written: boolean }>;
 
 /** An uploaded image, kept under `objectKey(objectId)`. Its caption is written in `lang`, its uploader's language. */
 export type StoredImage = Readonly<{ objectId: string; mediaType: string; lang: string | null }>;

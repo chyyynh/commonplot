@@ -11,7 +11,7 @@ import { stageStoredImage } from './image';
 import { stageLessWrongAcquisition } from './lesswrong';
 import { normalizeAcquiredResource } from './normalize';
 import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
-import { stagePdfDocument } from './pdf';
+import { stagePdfDocument, storedPdfSource } from './pdf';
 import { stageTwitterAcquisition } from './twitter';
 import type {
 	AcquiredResource,
@@ -20,6 +20,7 @@ import type {
 	ExtractionResult,
 	PlatformResource,
 	ReadDocument,
+	RunResource,
 	StoredPdf,
 } from './types';
 import { stageWebAcquisition } from './web';
@@ -34,6 +35,7 @@ type UrlContext = Readonly<{
 	detected: ResolvedResourceUrl;
 	identifiers: readonly ResourceIdentifier[];
 	storedPdf?: StoredPdf;
+	resource: RunResource;
 }>;
 
 type UrlExtractor = (context: UrlContext) => Promise<ExtractionResult | null>;
@@ -74,12 +76,12 @@ const URL_EXTRACTORS: readonly UrlExtractor[] = [
 	platformExtractor('twitter', (_env, step, id) => stageTwitterAcquisition(step, id)),
 	platformExtractor('youtube', stageYouTubeAcquisition),
 	// A work without a PDF to read is the page its link opens.
-	async ({ env, step, identifiers, storedPdf, processingId }) => {
+	async ({ env, step, identifiers, storedPdf, resource, processingId }) => {
 		if (!identifiers.length) return null;
-		const paper = await stagePaper(env, step, { identifiers, ...(storedPdf ? { storedPdf } : {}), processingId });
+		const paper = await stagePaper(env, step, { identifiers, ...(storedPdf ? { storedPdf } : {}), resource, processingId });
 		return paper && { outcome: 'resource', resource: paper };
 	},
-	({ env, step, detected, storedPdf }) => stageWebAcquisition(env, step, detected.url, storedPdf),
+	({ env, step, detected, storedPdf, resource }) => stageWebAcquisition(env, step, detected.url, resource, storedPdf),
 ];
 
 /**
@@ -87,7 +89,13 @@ const URL_EXTRACTORS: readonly UrlExtractor[] = [
  * or one Jev confirms. Otherwise its kind is what Jev reads it as and its identity is its URL, or for an upload its bytes,
  * which stays its owner's file.
  */
-async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDocument, processingId: string): Promise<AcquiredResource> {
+async function stageDocument(
+	env: CoreEnv,
+	step: WorkflowStep,
+	document: ReadDocument,
+	resource: RunResource,
+	processingId: string,
+): Promise<AcquiredResource> {
 	const { printed, ...read } = document;
 	const candidates = printed ? await stageWorkCandidates(env, step, printed, processingId) : [];
 	const printedWork = printed ? printedWorkMatch(printed, candidates) : null;
@@ -98,6 +106,7 @@ async function stageDocument(env: CoreEnv, step: WorkflowStep, document: ReadDoc
 			identifiers,
 			...(read.fileType === PDF_MIME ? { pdf: read } : {}),
 			candidate: work,
+			resource,
 			processingId,
 		});
 		if (paper) return paper;
@@ -110,7 +119,7 @@ type AcquiredPayload = Readonly<{ resource: AcquiredResource; unidentified: bool
 async function stageUrlAcquisition(
 	env: CoreEnv,
 	step: WorkflowStep,
-	input: { processingId: string; url: string; identifiers?: ResourceIdentifier[]; storedPdf?: StoredPdf },
+	input: { processingId: string; url: string; identifiers?: ResourceIdentifier[]; storedPdf?: StoredPdf; resource: RunResource },
 ): Promise<AcquiredPayload> {
 	let current = input.url;
 	let identifiers = input.identifiers ?? [];
@@ -127,6 +136,7 @@ async function stageUrlAcquisition(
 			detected,
 			identifiers: detected.resourcePlatform ? detected.identifiers : [...identifiers, ...detected.identifiers],
 			storedPdf,
+			resource: input.resource,
 		};
 		let result: ExtractionResult | null = null;
 		for (const extract of URL_EXTRACTORS) {
@@ -153,7 +163,7 @@ async function stageUrlAcquisition(
 				resource = { ...read, kind: isPageSite(read.url) ? 'page' : 'blog' };
 				unidentified = true;
 			} else {
-				resource = await stageDocument(env, step, result.document, input.processingId);
+				resource = await stageDocument(env, step, result.document, input.resource, input.processingId);
 			}
 		}
 		return {
@@ -164,23 +174,28 @@ async function stageUrlAcquisition(
 	throw new NonRetryableError(`Resource ${input.url} redirects more than ${MAX_REDIRECTS} times`);
 }
 
-/** The acquired Resource, normalized, and whether its `blog`/`page` kind is deferred to the unified Jev judge step. */
-export async function stageResourceAcquisition(env: CoreEnv, step: WorkflowStep, input: AcquisitionInput, processingId: string) {
+/**
+ * The acquired Resource, normalized, and whether its `blog`/`page` kind is deferred to the unified Jev judge step. What is
+ * drawn from its PDFs is kept for `resource`.
+ */
+export async function stageResourceAcquisition(
+	env: CoreEnv,
+	step: WorkflowStep,
+	input: AcquisitionInput,
+	resource: RunResource,
+	processingId: string,
+) {
 	const acquired: AcquiredPayload =
 		input.kind === 'url'
-			? await stageUrlAcquisition(env, step, { ...input, processingId })
+			? await stageUrlAcquisition(env, step, { ...input, resource, processingId })
 			: input.kind === 'storedImage'
 				? { resource: await stageStoredImage(env, step, input.image, processingId), unidentified: false }
 				: {
 						resource: await stageDocument(
 							env,
 							step,
-							await stagePdfDocument(env, step, {
-								url: null,
-								fileName: input.pdf.fileName,
-								objectId: input.pdf.objectId,
-								sourceLabel: `Stored PDF ${input.pdf.objectId}`,
-							}),
+							await stagePdfDocument(env, step, storedPdfSource(input.pdf, resource, null)),
+							resource,
 							processingId,
 						),
 						unidentified: false,

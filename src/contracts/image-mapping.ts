@@ -63,7 +63,10 @@ export function keyImageOwner(scheme: string, value: string): ImageOwner {
 	return { creator: `${scheme}:${value}`, prefix: `a-${scheme}-${value.replace(/[^A-Za-z0-9._-]/g, '_')}` };
 }
 
-/** A stored PDF owns its cover and the pictures cropped from its pages, which go with it. */
+/**
+ * Who owned a PDF's cover and the pictures cropped from its pages before they were its Resource's: what goes with a
+ * stored object that is swept, until every one is handed to its Resource.
+ */
 export function objectImageOwner(objectId: string): ImageOwner {
 	return keyImageOwner('object', objectId);
 }

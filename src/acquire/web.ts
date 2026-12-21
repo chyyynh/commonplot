@@ -18,8 +18,8 @@ import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
 import { readDiscourseTopic } from './discourse';
 import { embedOf } from './links';
 import { withoutPageHeading } from './normalize';
-import { stagePdfDocument, storePublicPdfResponse } from './pdf';
-import type { ExtractionResult, ReadDocument, StoredPdf } from './types';
+import { stagePdfDocument, storedPdfSource, storePublicPdfResponse } from './pdf';
+import type { ExtractionResult, ReadDocument, RunResource, StoredPdf } from './types';
 
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const BROWSER_RENDER_TIMEOUT_MS = 30_000;
@@ -365,7 +365,7 @@ function leadsElsewhere(resolved: ResolvedResourceUrl, url: string) {
 	return (resolved.resourcePlatform !== null || resolved.identifiers.length > 0) && resolved.url !== resolveResourceUrl(url)?.url;
 }
 
-async function acquireWebResource(env: CoreEnv, url: string, kept?: StoredPdf): Promise<WebAcquisition> {
+async function acquireWebResource(env: CoreEnv, url: string, resource: RunResource, kept?: StoredPdf): Promise<WebAcquisition> {
 	const { response, url: fetchedUrl } = await fetchPage(url, {
 		timeoutMs: GENERIC_FETCH_TIMEOUT_MS,
 		headers: {
@@ -393,7 +393,7 @@ async function acquireWebResource(env: CoreEnv, url: string, kept?: StoredPdf): 
 	}
 	const contentType = response.headers.get('content-type')?.toLowerCase() || '';
 	if (contentType.includes(PDF_MIME) || new URL(resolved.url).pathname.toLowerCase().endsWith('.pdf')) {
-		return storePublicPdfResponse(env, response, resolved.url, kept);
+		return storePublicPdfResponse(env, response, resolved.url, resource, kept);
 	}
 	if (contentType && !/text\/(?:html|xml)|application\/(?:xhtml|xml)/.test(contentType)) {
 		await response.body?.cancel();
@@ -421,14 +421,15 @@ export async function stageWebAcquisition(
 	env: CoreEnv,
 	step: WorkflowStep,
 	url: string,
+	resource: RunResource,
 	kept?: StoredPdf,
 ): Promise<Extract<ExtractionResult, { outcome: 'redirect' | 'document' }>> {
-	const acquired = await stepJson(step, 'acquire-web-v23', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
-		acquireWebResource(env, url, kept),
+	const acquired = await stepJson(step, 'acquire-web-v24', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
+		acquireWebResource(env, url, resource, kept),
 	).catch((error: unknown) => {
 		if (!kept) throw error;
 		console.warn({ tag: 'WEB', event: 'kept_pdf_fallback', host: URL.parse(url)?.hostname ?? url, error: errorMessage(error) });
-		return { url, fileName: kept.fileName, objectId: kept.objectId, sourceLabel: `Public PDF ${kept.objectId}` };
+		return storedPdfSource(kept, resource, url);
 	});
 	if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect };
 	// A stored PDF reads on as a document.
