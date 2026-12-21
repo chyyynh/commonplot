@@ -8,11 +8,6 @@ const ResourceDraftTargetSchema = z.strictObject({
 	sourceHints: z.object({ publishedDate: z.iso.datetime().optional() }).optional(),
 });
 
-const StoredBlobTargetSchema = z.strictObject({
-	kind: z.literal('storedBlob'),
-	objectId: z.uuid(),
-});
-
 const ReacquireTargetSchema = z.strictObject({
 	kind: z.literal('reacquire'),
 	/** Replace the stored original even when the new one is less complete or much shorter. */
@@ -23,7 +18,7 @@ const ReacquireTargetSchema = z.strictObject({
 });
 
 /** What a request asks Core to acquire; who asked lives on the request row. */
-const RequestTargetSchema = z.discriminatedUnion('kind', [StoredBlobTargetSchema, ReacquireTargetSchema, ResourceDraftTargetSchema]);
+const RequestTargetSchema = z.discriminatedUnion('kind', [ReacquireTargetSchema, ResourceDraftTargetSchema]);
 
 export type RequestTarget = z.infer<typeof RequestTargetSchema>;
 
@@ -34,7 +29,6 @@ const lead = { requestId: z.uuid(), requester: z.enum(REQUESTERS) };
 
 /** A workflow acquires for the request it leads, and settles every request waiting on the same key. */
 export const ResourceProcessingTargetSchema = z.discriminatedUnion('kind', [
-	StoredBlobTargetSchema.extend(lead),
 	ReacquireTargetSchema.extend(lead),
 	ResourceDraftTargetSchema.extend(lead),
 ]);
@@ -46,7 +40,11 @@ export const ResourceImportDispatchSchema = z.strictObject({
 	requestId: z.uuid(),
 	/** Who asked, whom a new Resource credits; where it is filed is Web's own record. */
 	userId: z.string().min(1).max(128),
-	payload: z.discriminatedUnion('kind', [ResourceDraftTargetSchema.pick({ kind: true, url: true }), StoredBlobTargetSchema]),
+	/** A link to fetch, or an upload's Resource, which Web made with the upload, to read from its file. */
+	payload: z.discriminatedUnion('kind', [
+		ResourceDraftTargetSchema.pick({ kind: true, url: true }),
+		ReacquireTargetSchema.pick({ kind: true, resourceId: true }),
+	]),
 });
 
 export const SourceResourceDraftSchema = ResourceDraftTargetSchema.pick({ url: true, sourceHints: true });

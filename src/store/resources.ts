@@ -63,14 +63,11 @@ type HostedResource = NormalizedResource & HostedPreview & Readonly<{ qualitySco
 /** A draft writes an original only where none is readable yet; an existing Resource is reacquired under its single active lead. */
 export type ResourcePersistenceTarget =
 	/** `id` is the one a new row takes, chosen when its run began: what was drawn from its PDF is kept under it. */
-	| Readonly<{ kind: 'draft'; id: string }>
-	| Readonly<{ kind: 'existing'; resourceId: string; force?: boolean; rederive?: boolean }>
-	/** An upload's Resource, which has its stored object's id and is its uploader's alone. */
-	| Readonly<{ kind: 'upload'; objectId: string }>;
+	Readonly<{ kind: 'draft'; id: string }> | Readonly<{ kind: 'existing'; resourceId: string; force?: boolean; rederive?: boolean }>;
 
 /** The id a run reads for, which a PDF it fetched is kept under. */
 function ownIdOf(target: ResourcePersistenceTarget) {
-	return target.kind === 'draft' ? target.id : target.kind === 'existing' ? target.resourceId : target.objectId;
+	return target.kind === 'draft' ? target.id : target.resourceId;
 }
 
 /** A reacquired original this much shorter than the stored one is kept out unless forced (error or challenge pages). */
@@ -192,7 +189,6 @@ async function writeCanonicalResource(
 	rederive: boolean,
 	subjectResourceId: string | null,
 	requestId: string,
-	upload: boolean,
 ): Promise<StoredResource> {
 	const existing = root !== null;
 	const translatableLangs = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(resource, lang));
@@ -251,7 +247,7 @@ async function writeCanonicalResource(
 	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal, account }) => ({ role, name: literal, account }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},
-		${resource.fileType}, ${sql`COALESCE(${kindHas(resource.kind, 'pdf') || upload ? resourceId : null}::uuid, ${existing ? sql`object_id` : sql`NULL`})`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
+		${resource.fileType}, ${sql`COALESCE(${kindHas(resource.kind, 'pdf') ? resourceId : null}::uuid, ${existing ? sql`object_id` : sql`NULL`})`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
 		${
 			existing
 				? sql`CASE WHEN ${keepsImage} THEN og_image_url ELSE ${preview.url} END,
@@ -305,7 +301,7 @@ async function writeCanonicalResource(
 				: [];
 		}),
 	];
-	const backfillUrls = upload ? [] : linkedResourceUrls(resource.normalizedUrl, resource.resourceIdentifiers);
+	const backfillUrls = linkedResourceUrls(resource.normalizedUrl, resource.resourceIdentifiers);
 
 	// One data-modifying CTE writes the Resource, its content (and bibliography), keys, its accounts and their entities
 	// (under the locks already taken in `claimRow`), and outbound links + citations in a single round trip.
@@ -517,18 +513,13 @@ async function claimRow(
 		...resource.creators.flatMap(({ account }) => (account ? [`${ACCOUNT_LOCK}${account.platform}:${account.id}`] : [])),
 	]);
 	const ownId = ownIdOf(target);
-	if (target.kind === 'upload') {
-		// An account purge, the only way an upload ends, marks its object `deleting` in the same transaction as it drops
-		// the file's Resource, so a ready, locked row still has its owner.
-		const owned = await tx.execute(sql`SELECT 1 FROM stored_objects WHERE id = ${ownId}::uuid AND status = 'ready' FOR UPDATE`);
-		if (!owned.rows.length) throw new NonRetryableError('Uploaded PDF ownership was deleted');
-	} else if (kindHas(resource.kind, 'pdf')) {
-		// A PDF is swept only once it is `deleting`, which the sweep sets on a pending one under this row lock.
+	if (kindHas(resource.kind, 'pdf')) {
+		// A PDF is swept only once it is `deleting`, which the sweep, or an account purge for an upload, sets under this
+		// row lock.
 		const pdf = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${ownId}::uuid AND status <> 'deleting' FOR UPDATE`);
 		if (!pdf.rows.length) throw new NonRetryableError('Stored PDF was purged before its Resource committed');
 	}
-	// A draft is the Resource its identity names, if one is here already. A Resource being reacquired, or an upload,
-	// is the row it is.
+	// A draft is the Resource its identity names, if one is here already. A Resource being reacquired is the row it is.
 	const resolves = target.kind === 'draft';
 	const candidates = await findResourceCandidates(tx, resolves ? identities : identities.slice(1));
 	const rootCandidates = resolves ? candidates.shift()! : [];
@@ -543,7 +534,6 @@ async function claimRow(
 	// nothing from a PDF, which is kept under the run's own id.
 	const outcome: PersistOutcome =
 		root === null ||
-		target.kind === 'upload' ||
 		(target.kind === 'existing'
 			? !root.hasOriginal || target.force || contentLength >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO
 			: !root.hasOriginal && !kindHas(resource.kind, 'pdf'))
@@ -574,7 +564,6 @@ async function writeOriginal(
 			target.kind === 'existing' && !!target.rederive,
 			subjectResourceId,
 			requestId,
-			target.kind === 'upload',
 		);
 	if (target.kind === 'existing')
 		console.warn({ tag: 'PERSIST', msg: 'Reacquired original is much shorter; kept the stored one', resource_id: resourceId });

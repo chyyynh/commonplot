@@ -14,15 +14,12 @@ import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
 import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type ResourcePersistenceTarget } from '../store/resources';
-import { failRequests, loadUploadAttempt, rejectMonitorRequests } from './requests';
+import { failRequests, rejectMonitorRequests } from './requests';
 
 /** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
 
-/** The published Resource, or a run with nothing left to read or that quality rejected. */
-type ResourceProcessingOutput =
-	| { outcome: 'ready'; resourceId: string; revision: number }
-	| { outcome: 'superseded' }
-	| { outcome: 'rejected'; quality: number };
+/** The published Resource, or a run that quality rejected. */
+type ResourceProcessingOutput = { outcome: 'ready'; resourceId: string; revision: number } | { outcome: 'rejected'; quality: number };
 
 type Persistence = Awaited<ReturnType<typeof persistResolvedResource>>;
 type PublishedSource = Parameters<typeof persistResolvedResource>[1];
@@ -46,8 +43,6 @@ function persistenceTargetOf(target: ResourceProcessingTarget, resource: RunReso
 				...(target.force ? { force: true } : {}),
 				...(target.rederive ? { rederive: true } : {}),
 			};
-		case 'storedBlob':
-			return { kind: 'upload', objectId: target.objectId };
 	}
 }
 
@@ -149,7 +144,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		run: IngestRun,
 	): Promise<ResourceProcessingOutput> {
 		const input = await this.loadInput(target, step);
-		if (!input) return { outcome: 'superseded' };
 
 		const resource = await this.runResource(step, target);
 		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, resource.id, instanceId);
@@ -195,8 +189,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		return { outcome: 'ready', resourceId: persistence.id, revision: persistence.revision };
 	}
 
-	/** What this run acquires; null when its upload request already settled or the upload is gone. */
-	private async loadInput(target: ResourceProcessingTarget, step: WorkflowStep): Promise<AcquisitionInput | null> {
+	/** What this run acquires: the link asked for, or what the Resource is read from again. */
+	private async loadInput(target: ResourceProcessingTarget, step: WorkflowStep): Promise<AcquisitionInput> {
 		switch (target.kind) {
 			case 'draft':
 				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
@@ -204,16 +198,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				return step.do('load-resource-reacquisition-source-v8', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
 				);
-			case 'storedBlob': {
-				const upload = await step.do('start-owned-pdf-attempt-v3', STORAGE_STEP, () =>
-					withCoreDb(this.env, (db) => loadUploadAttempt(db, target.objectId, target.requestId)),
-				);
-				if (upload) return { kind: 'storedPdf', pdf: upload };
-				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
-					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'The uploaded PDF is gone')),
-				);
-				return null;
-			}
 		}
 	}
 
@@ -225,8 +209,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		switch (target.kind) {
 			case 'reacquire':
 				return { id: target.resourceId, written: true };
-			case 'storedBlob':
-				return { id: target.objectId, written: true };
 			case 'draft':
 				return { id: await step.do('choose-resource-id-v1', async () => crypto.randomUUID()), written: false };
 		}

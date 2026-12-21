@@ -9,7 +9,6 @@ import {
 	type SourceResourceDraft,
 } from '../contracts/processing-target';
 import { resolveResourceUrl } from '../contracts/resource-url';
-import { PDF_MIME } from '../contracts/storage-keys';
 import { coreExports, createInstances } from '../exports.ts';
 import { lockKeys, lockLeadKey, REQUEST_LOCK } from '../store/db';
 import { findResourcesByUrls } from '../store/resources';
@@ -32,7 +31,6 @@ type RequestRow = Readonly<{
 	targetKey: string;
 	requester: Requester['requester'];
 	url: string | null;
-	storedObjectId: string | null;
 	resourceId: string | null;
 	hints: Record<string, unknown> | null;
 	workflowId: string | null;
@@ -47,20 +45,18 @@ const HARD_STALE_REQUEST = sql`interval '60 minutes'`;
 /** Waiting requests without a lead take over once this quiet. */
 const STALE_ORPHAN = sql`interval '1 minute'`;
 const LIVE_WORKFLOW_STATUSES = new Set<InstanceStatus['status']>(['queued', 'running', 'waiting', 'waitingForPause', 'paused']);
-const REQUEST_COLUMNS = sql`id::text, target_key AS "targetKey", requester, url, stored_object_id::text AS "storedObjectId",
-	resource_id::text AS "resourceId", hints, workflow_id AS "workflowId", status`;
+const REQUEST_COLUMNS = sql`id::text, target_key AS "targetKey", requester, url, resource_id::text AS "resourceId", hints,
+	workflow_id AS "workflowId", status`;
 
 const SWEEP_BATCH = 20;
 
-/** What every request for the same thing shares: a draft's normalized URL, an upload's object, a resync's Resource. */
+/** What every request for the same thing shares: a draft's normalized URL, or the Resource read again. */
 function requestKey(target: RequestTarget): string | null {
 	switch (target.kind) {
 		case 'draft': {
 			const url = resolveResourceUrl(target.url);
 			return url && `url:${url.normalizedUrl}`;
 		}
-		case 'storedBlob':
-			return `object:${target.objectId}`;
 		case 'reacquire':
 			return `resource:${target.resourceId}`;
 	}
@@ -89,7 +85,6 @@ async function insertRequests(
 			id: request.requester === 'user' ? request.id : crypto.randomUUID(),
 			target_key: request.key,
 			url: target.kind === 'draft' ? target.url : null,
-			stored_object_id: target.kind === 'storedBlob' ? target.objectId : null,
 			hints,
 			requester: request.requester,
 			monitor_id: request.requester === 'monitor' ? request.monitorId : null,
@@ -102,7 +97,7 @@ async function insertRequests(
 		WITH incoming AS (
 			SELECT row.*, row_number() OVER (PARTITION BY row.target_key ORDER BY row.ord) AS rn
 			FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS row(
-				ord int, id uuid, target_key text, url text, stored_object_id uuid, hints jsonb,
+				ord int, id uuid, target_key text, url text, hints jsonb,
 				requester text, monitor_id uuid, resource_id uuid, user_id text
 			)
 		), active AS (
@@ -110,9 +105,9 @@ async function insertRequests(
 			WHERE target_key = ANY(${sql.param(keys)}::text[]) AND status = 'pending' AND workflow_id IS NOT NULL
 		)
 		INSERT INTO resource_requests
-			(id, target_key, url, stored_object_id, hints, requester, monitor_id, resource_id, user_id, workflow_id)
+			(id, target_key, url, hints, requester, monitor_id, resource_id, user_id, workflow_id)
 		SELECT
-			incoming.id, incoming.target_key, incoming.url, incoming.stored_object_id, incoming.hints,
+			incoming.id, incoming.target_key, incoming.url, incoming.hints,
 			incoming.requester, incoming.monitor_id, incoming.resource_id, incoming.user_id,
 			CASE WHEN incoming.rn = 1 AND incoming.target_key NOT IN (SELECT target_key FROM active)
 				THEN 'rq-' || incoming.id::text || '-a0' END
@@ -129,23 +124,21 @@ async function insertRequests(
 	return written.filter((row) => row.status === 'pending' && row.workflowId);
 }
 
-/** A lead and what its workflow acquires; no params when a resync's Resource was deleted meanwhile. */
+/** A lead and what its workflow acquires: a link, or a Resource read again; none when that Resource was deleted meanwhile. */
 function toLead(row: RequestRow): RequestLead {
-	const { id, requester, storedObjectId, resourceId, hints } = row;
-	const params: ResourceProcessingTarget | null = storedObjectId
-		? { kind: 'storedBlob', objectId: storedObjectId, requestId: id, requester }
-		: requester !== 'resync'
-			? { kind: 'draft', url: row.url!, ...(hints ? { sourceHints: hints } : {}), requestId: id, requester }
-			: resourceId
-				? {
-						kind: 'reacquire',
-						resourceId,
-						...(hints?.force ? { force: true } : {}),
-						...(hints?.rederive ? { rederive: true } : {}),
-						requestId: id,
-						requester,
-					}
-				: null;
+	const { id, requester, url, resourceId, hints } = row;
+	const params: ResourceProcessingTarget | null = url
+		? { kind: 'draft', url, ...(hints ? { sourceHints: hints } : {}), requestId: id, requester }
+		: resourceId
+			? {
+					kind: 'reacquire',
+					resourceId,
+					...(hints?.force ? { force: true } : {}),
+					...(hints?.rederive ? { rederive: true } : {}),
+					requestId: id,
+					requester,
+				}
+			: null;
 	return { id, workflowId: row.workflowId!, params };
 }
 
@@ -173,20 +166,6 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
 }
 
 /**
- * The uploaded PDF request `requestId` reads, while that request is pending; null once it settled. Every request for
- * one upload waits on the same key, so the run its lead started reads for all of them.
- */
-export async function loadUploadAttempt(db: NodePgDatabase, objectId: string, requestId: string) {
-	const { rows } = await db.execute<{ contentHash: string; fileName: string | null }>(sql`
-		SELECT object.content_hash AS "contentHash", object.file_name AS "fileName"
-		FROM stored_objects object
-		WHERE object.id = ${objectId}::uuid AND object.status = 'ready' AND object.origin = 'upload' AND object.media_type = ${PDF_MIME}
-		  AND EXISTS (SELECT 1 FROM resource_requests WHERE id = ${requestId}::uuid AND status = 'pending')
-	`);
-	return rows[0] ?? null;
-}
-
-/**
  * Fails the lead and every request waiting on its key, or only the lead when `alone`. A request whose Resource is
  * already written is fulfilled instead. A lead that already settled changes nothing.
  */
@@ -196,7 +175,7 @@ export async function failRequests(db: NodePgDatabase, requestId: string, error:
 		if (!key) return;
 		await tx.execute(sql`
 		UPDATE resource_requests SET
-			status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
+			status = CASE WHEN url IS NULL OR resource_id IS NULL THEN 'failed' ELSE 'fulfilled' END,
 			error = LEFT(${error}, 500), updated_at = NOW()
 		WHERE status = 'pending'
 		  AND (id = ${requestId}::uuid OR (
@@ -272,7 +251,7 @@ async function failStaleLeads(db: NodePgDatabase, limit: number): Promise<number
 				  AND status = 'pending' AND updated_at < NOW() - ${STALE_REQUEST}
 			)
 			UPDATE resource_requests SET
-				status = CASE WHEN resource_id IS NULL OR requester = 'resync' THEN 'failed' ELSE 'fulfilled' END,
+				status = CASE WHEN url IS NULL OR resource_id IS NULL THEN 'failed' ELSE 'fulfilled' END,
 				error = 'Acquisition timed out',
 				updated_at = NOW()
 			WHERE status = 'pending' AND target_key IN (SELECT target_key FROM timed_out)
@@ -282,7 +261,7 @@ async function failStaleLeads(db: NodePgDatabase, limit: number): Promise<number
 	});
 }
 
-/** Requests still waiting after their lead settled without them, such as behind a superseded upload; one per key takes over. */
+/** Requests still waiting after their lead settled without them; one per key takes over. */
 async function promoteOrphanRequests(db: NodePgDatabase, limit: number): Promise<RequestLead[]> {
 	const { rows: orphans } = await db.execute<{ id: string; targetKey: string }>(sql`
 		SELECT DISTINCT ON (target_key) id::text, target_key AS "targetKey" FROM resource_requests waiting
