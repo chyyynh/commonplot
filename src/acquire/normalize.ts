@@ -67,11 +67,9 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	if (
 		resourcePlatform !== null
 			? !identifiers.length || identifiers.some(({ scheme }) => scheme !== resourcePlatform)
-			: resource.kind === 'paper'
-				? !identifiers.length || identifiers.some((identifier) => !isPaperIdentifierScheme(identifier.scheme))
-				: resource.kind === 'document'
-					? identifiers.some((identifier) => !isPaperIdentifierScheme(identifier.scheme))
-					: identifiers.length > 0
+			: resource.kind === 'document'
+				? identifiers.some((identifier) => !isPaperIdentifierScheme(identifier.scheme))
+				: identifiers.length > 0
 	) {
 		throw new NonRetryableError('Resource identifiers do not match its identity');
 	}

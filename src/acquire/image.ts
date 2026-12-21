@@ -24,8 +24,8 @@ caption: one to three plain sentences on what the picture shows: its subject and
 text: every legible piece of text written in the picture, transcribed exactly, in its own language and reading order, one line or block per line. Never translate, correct or summarize it. When there is more than about ${IMAGE_TEXT_MAX_CHARS} characters, keep the most prominent. An empty string when the picture has no text.`;
 
 /** The picture's size, and the picture as a JPEG small enough to read, in a `data:` URL. */
-async function readableImage(env: CoreEnv, objectId: string) {
-	const stored = await env.R2.get(objectKey(objectId));
+async function readableImage(env: CoreEnv, resourceId: string) {
+	const stored = await env.R2.get(objectKey(resourceId));
 	if (!stored) throw new NonRetryableError('Uploaded image is no longer stored');
 	const [infoStream, resizeStream] = stored.body.tee();
 	const [info, resized] = await Promise.all([
@@ -77,11 +77,12 @@ export async function stageStoredImage(
 	env: CoreEnv,
 	step: WorkflowStep,
 	image: StoredImage,
+	resourceId: string,
 	processingId: string,
 ): Promise<AcquiredResource> {
 	const lang = (image.lang && image.lang in LANGUAGES ? image.lang : 'en') as ContentTranslationLang;
 	const reading = await step.do('read-image-v1', AI_STEP, async () => {
-		const picture = await readableImage(env, image.objectId);
+		const picture = await readableImage(env, resourceId);
 		const { output } = await generateObject(
 			env,
 			CORE_TEXT_MODEL,

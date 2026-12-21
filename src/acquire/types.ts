@@ -37,8 +37,8 @@ export type AcquiredResource = {
 	creators?: ResourceCreator[];
 	kindMetadata?: ResourceKindMetadata;
 	fileType?: string | null;
-	/** The stored object a PDF representation was read from, which the Resource reads as its PDF. */
-	pdfObjectId?: string;
+	/** Read from a PDF kept as the file of the Resource the run reads for, under that Resource's id. */
+	readsPdf?: true;
 	previewImageUrl?: string | null;
 	previewImageWidth?: number | null;
 	previewImageHeight?: number | null;
@@ -70,13 +70,13 @@ export type ExtractionResult =
 export type SourceHints = Readonly<{ publishedDate?: string }>;
 
 /**
- * A stored PDF, kept under `objectKey(objectId)`. `contentHash` is the SHA-256 of its bytes, which names what is drawn
- * from it.
+ * A Resource's stored PDF, kept under `objectKey(resourceId)`. `contentHash` is the SHA-256 of its bytes, which names
+ * what is drawn from it.
  */
-export type StoredPdf = Readonly<{ objectId: string; contentHash: string; fileName: string | null }>;
+export type StoredPdf = Readonly<{ contentHash: string; fileName: string | null }>;
 
-/** An uploaded image, kept under `objectKey(objectId)`. Its caption is written in `lang`, its uploader's language. */
-export type StoredImage = Readonly<{ objectId: string; mediaType: string; lang: string | null }>;
+/** An uploaded image, kept under `objectKey(resourceId)`. Its caption is written in `lang`, its uploader's language. */
+export type StoredImage = Readonly<{ mediaType: string; lang: string | null }>;
 
 /** Everything acquisition needs, resolved before any adapter runs. */
 export type AcquisitionInput = Readonly<

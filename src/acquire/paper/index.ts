@@ -440,9 +440,7 @@ async function stagePaperMetadata(
 
 /** What a paper's full text gives it, from a PDF or its page. */
 type FullText = Pick<AcquiredResource, 'title' | 'tree' | 'creators'> &
-	Partial<
-		Pick<AcquiredResource, 'references' | 'fileType' | 'pdfObjectId' | 'previewImageUrl' | 'previewImageWidth' | 'previewImageHeight'>
-	>;
+	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'readsPdf' | 'previewImageUrl' | 'previewImageWidth' | 'previewImageHeight'>>;
 
 /**
  * Whether a text fetched for a work is that work's full text: long enough, opening with its title, and not what Jev reads as
@@ -527,7 +525,7 @@ export async function stagePaper(
 	);
 	const fetchArxiv = (arxivId: string) =>
 		stageFetchedPaperPdf(env, step, {
-			stepName: 'download-paper-arxiv-pdf-v4',
+			stepName: 'download-paper-arxiv-pdf-v5',
 			label: 'arXiv PDF request',
 			requestUrl: `https://arxiv.org/pdf/${arxivId}`,
 			permanent: [400, 403, 404, 410],
@@ -582,7 +580,7 @@ export async function stagePaper(
 		const contentPdfUrl = work?.contentPdfUrl;
 		const pdf = contentPdfUrl
 			? await stageFetchedPaperPdf(env, step, {
-					stepName: 'download-paper-openalex-pdf-v4',
+					stepName: 'download-paper-openalex-pdf-v5',
 					label: 'OpenAlex PDF request',
 					requestUrl: `${contentPdfUrl}?api_key=${encodeURIComponent(env.OPENALEX_API_KEY.trim())}`,
 					sourceUrl: contentPdfUrl,
@@ -646,7 +644,7 @@ export async function stagePaper(
 		source: (host === 'doi.org' && kindMetadata.venue) || host,
 		contentSource,
 		fileType: text.fileType ?? null,
-		...(text.pdfObjectId ? { pdfObjectId: text.pdfObjectId } : {}),
+		...(text.readsPdf ? { readsPdf: true as const } : {}),
 		...(text.previewImageUrl
 			? {
 					previewImageUrl: text.previewImageUrl,

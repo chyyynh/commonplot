@@ -7,8 +7,8 @@ export function objectKey(id: string): string {
 }
 
 /** Core's parsed-document derivative of a stored PDF, which goes with it. */
-export function structuredPdfDocumentKey(objectId: string): string {
-	return `${objectKey(objectId)}.structured-document.json`;
+export function structuredPdfDocumentKey(resourceId: string): string {
+	return `${objectKey(resourceId)}.structured-document.json`;
 }
 
 /** A passage read aloud, by its clip's name (`speechClipName`). Nothing owns a clip: it is its words in one voice. */

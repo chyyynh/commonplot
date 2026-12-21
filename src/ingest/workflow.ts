@@ -211,14 +211,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			case 'draft':
 				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
 			case 'reacquire':
-				return step.do('load-resource-reacquisition-source-v8', STORAGE_STEP, () =>
+				return step.do('load-resource-reacquisition-source-v9', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
 				);
 			case 'storedBlob': {
 				const upload = await step.do('start-owned-pdf-attempt-v3', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => loadUploadAttempt(db, target.objectId, target.requestId)),
 				);
-				if (upload) return { kind: 'storedPdf', pdf: { objectId: target.objectId, ...upload } };
+				if (upload) return { kind: 'storedPdf', pdf: upload };
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
 				);
@@ -327,7 +327,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				run: () =>
 					step.do('stage-paper-page-v2', PAPER_PAGE_STEP, async () => {
 						const pdf = await withCoreDb(this.env, (db) => loadResourcePdf(db, resourceId));
-						const page = pdf && (await hostPaperCover(this.env, { ...pdf, resourceId }));
+						const page = pdf && (await hostPaperCover(this.env, { resourceId, contentHash: pdf.contentHash }));
 						if (page) await withCoreDb(this.env, (db) => writePaperPage(db, resourceId, page));
 					}),
 			},

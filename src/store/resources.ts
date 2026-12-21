@@ -192,8 +192,7 @@ async function writeCanonicalResource(
 	rederive: boolean,
 	subjectResourceId: string | null,
 	requestId: string,
-	storedObjectId: string | null,
-	backfillLinks: boolean,
+	upload: boolean,
 ): Promise<StoredResource> {
 	const existing = root !== null;
 	const translatableLangs = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(resource, lang));
@@ -239,7 +238,7 @@ async function writeCanonicalResource(
 	// A paper's or a document's image is its PDF's first page: one just drawn is written, and one drawn before is kept only
 	// while the PDF is the same. The picture of what was something else before is its site's, and goes.
 	const keepsImage = sql`(${preview.url === null && kindHas(resource.kind, 'pdf')}::boolean AND ${kindWhere(sql`kind`, 'pdf')}
-		AND object_id IS NOT DISTINCT FROM COALESCE(${resource.pdfObjectId ?? null}::uuid, object_id))`;
+		AND (${!resource.readsPdf}::boolean OR object_id IS NOT NULL))`;
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = JSON.stringify(body.tree);
 	// A web page's opening words are its menus and buttons, so only its site's own description says what it is.
@@ -251,7 +250,7 @@ async function writeCanonicalResource(
 	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal, account }) => ({ role, name: literal, account }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},
-		${resource.fileType}, ${sql`COALESCE(${resource.pdfObjectId ?? null}::uuid, ${existing ? sql`object_id` : sql`${storedObjectId}::uuid`})`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
+		${resource.fileType}, ${sql`COALESCE(${resource.readsPdf || upload ? resourceId : null}::uuid, ${existing ? sql`object_id` : sql`NULL`})`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
 		${
 			existing
 				? sql`CASE WHEN ${keepsImage} THEN og_image_url ELSE ${preview.url} END,
@@ -305,7 +304,7 @@ async function writeCanonicalResource(
 				: [];
 		}),
 	];
-	const backfillUrls = backfillLinks ? linkedResourceUrls(resource.normalizedUrl, resource.resourceIdentifiers) : [];
+	const backfillUrls = upload ? [] : linkedResourceUrls(resource.normalizedUrl, resource.resourceIdentifiers);
 
 	// One data-modifying CTE writes the Resource, its content (and bibliography), keys, its accounts and their entities
 	// (under the locks already taken in `claimRow`), and outbound links + citations in a single round trip.
@@ -516,11 +515,10 @@ async function claimRow(
 		]),
 		...resource.creators.flatMap(({ account }) => (account ? [`${ACCOUNT_LOCK}${account.platform}:${account.id}`] : [])),
 	]);
-	if (resource.pdfObjectId) {
+	const ownId = ownIdOf(target);
+	if (resource.readsPdf) {
 		// A PDF is swept only once it is `deleting`, which the sweep sets on a pending one under this row lock.
-		const pdf = await tx.execute(
-			sql`SELECT id FROM stored_objects WHERE id = ${resource.pdfObjectId}::uuid AND status <> 'deleting' FOR UPDATE`,
-		);
+		const pdf = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${ownId}::uuid AND status <> 'deleting' FOR UPDATE`);
 		if (!pdf.rows.length) throw new NonRetryableError('Stored PDF was purged before its Resource committed');
 	}
 	if (target.kind === 'upload') {
@@ -531,7 +529,6 @@ async function claimRow(
 	}
 	// A draft is the Resource its identity names, if one is here already. A Resource being reacquired, or an upload,
 	// is the row it is.
-	const ownId = ownIdOf(target);
 	const resolves = target.kind === 'draft';
 	const candidates = await findResourceCandidates(tx, resolves ? identities : identities.slice(1));
 	const rootCandidates = resolves ? candidates.shift()! : [];
@@ -549,7 +546,7 @@ async function claimRow(
 		target.kind === 'upload' ||
 		(target.kind === 'existing'
 			? !root.hasOriginal || target.force || contentLength >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO
-			: !root.hasOriginal && resource.pdfObjectId === undefined)
+			: !root.hasOriginal && !resource.readsPdf)
 			? 'written'
 			: 'kept';
 	return { resourceId, root, outcome, subjectResourceId: subject?.hasOriginal && subject.id !== resourceId ? subject.id : null };
@@ -577,8 +574,7 @@ async function writeOriginal(
 			target.kind === 'existing' && !!target.rederive,
 			subjectResourceId,
 			requestId,
-			target.kind === 'upload' ? target.objectId : null,
-			target.kind !== 'upload',
+			target.kind === 'upload',
 		);
 	if (target.kind === 'existing')
 		console.warn({ tag: 'PERSIST', msg: 'Reacquired original is much shorter; kept the stored one', resource_id: resourceId });
@@ -608,14 +604,13 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 		kind: ResourceKind;
 		fileType: string | null;
 		upload: boolean;
-		objectId: string | null;
 		contentHash: string | null;
 		fileName: string | null;
 		addedLang: string | null;
 	}>(sql`
 		SELECT resource.url, resource.kind, resource.file_type AS "fileType",
 			object.origin = 'upload' AS upload,
-			object.id::text AS "objectId", object.content_hash AS "contentHash", object.file_name AS "fileName",
+			object.content_hash AS "contentHash", object.file_name AS "fileName",
 			(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id) AS "addedLang",
 			COALESCE((
 				SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
@@ -629,16 +624,10 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	`);
 	const stored = rows[0];
 	if (!stored) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
-	if (stored.kind === 'image' && stored.upload && stored.objectId && stored.fileType)
-		return {
-			kind: 'storedImage',
-			image: { objectId: stored.objectId, mediaType: stored.fileType, lang: stored.addedLang },
-		};
+	if (stored.kind === 'image' && stored.upload && stored.fileType)
+		return { kind: 'storedImage', image: { mediaType: stored.fileType, lang: stored.addedLang } };
 	// Any other Resource's file is a PDF: an upload's own, or one Core fetched, which is read again rather than fetched.
-	const pdf =
-		stored.kind !== 'image' && stored.objectId && stored.contentHash
-			? { objectId: stored.objectId, contentHash: stored.contentHash, fileName: stored.fileName }
-			: null;
+	const pdf = stored.kind !== 'image' && stored.contentHash ? { contentHash: stored.contentHash, fileName: stored.fileName } : null;
 	if (stored.upload && pdf) return { kind: 'storedPdf', pdf };
 	const url = ResourceUrlSchema.safeParse(stored.url).data;
 	if (!url) throw new NonRetryableError(`Resource ${resourceId} has no valid external HTTP URL and cannot be reacquired`);
@@ -652,8 +641,8 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 
 /** The stored PDF a document reads as; null for one without. */
 export async function loadResourcePdf(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ objectId: string; contentHash: string }>(sql`
-		SELECT object.id::text AS "objectId", object.content_hash AS "contentHash"
+	const { rows } = await db.execute<{ contentHash: string }>(sql`
+		SELECT object.content_hash AS "contentHash"
 		FROM resources resource JOIN stored_objects object ON object.id = resource.object_id
 		WHERE resource.id = ${resourceId}::uuid AND ${kindWhere(sql`resource.kind`, 'pdf')}
 	`);

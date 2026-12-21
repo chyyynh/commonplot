@@ -193,7 +193,7 @@ export async function stageResourceAcquisition(
 		input.kind === 'url'
 			? await stageUrlAcquisition(env, step, { ...input, resourceId, processingId })
 			: input.kind === 'storedImage'
-				? { resource: await stageStoredImage(env, step, input.image, processingId), unidentified: false }
+				? { resource: await stageStoredImage(env, step, input.image, resourceId, processingId), unidentified: false }
 				: {
 						resource: {
 							...(await stageDocument(

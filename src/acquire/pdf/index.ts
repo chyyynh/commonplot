@@ -64,10 +64,10 @@ function renderFailure(error: unknown) {
 	};
 }
 
-/** A PDF read for the Resource `resourceId`, which keeps what is drawn from it. Its bytes are `objectKey(objectId)`. */
-export type PdfFile = Readonly<{ resourceId: string; objectId: string; contentHash: string }>;
+/** The PDF of the Resource `resourceId`, kept under its id with what is drawn from it. */
+export type PdfFile = Readonly<{ resourceId: string; contentHash: string }>;
 
-const pdfKey = (pdf: PdfFile) => objectKey(pdf.objectId);
+const pdfKey = (pdf: PdfFile) => objectKey(pdf.resourceId);
 
 /** A source deleted during reading must not leave newly written orphan derivatives. */
 async function putPdfDerivative(env: CoreEnv, pdf: PdfFile, key: string, value: string | Buffer, options: R2PutOptions): Promise<void> {
@@ -180,7 +180,7 @@ export async function hostPaperCover(env: CoreEnv, pdf: PdfFile): Promise<Hosted
 		throw new Error('PDF render returned nothing');
 	} catch (error) {
 		if (!(error instanceof NonRetryableError)) throw error;
-		console.warn({ tag: 'PAPER_PAGE', event: 'pdf_refused', object_id: pdf.objectId, error: errorMessage(error) });
+		console.warn({ tag: 'PAPER_PAGE', event: 'pdf_refused', resource_id: pdf.resourceId, error: errorMessage(error) });
 		return null;
 	}
 }
@@ -208,7 +208,7 @@ async function hostPdfCoverAndOutline(env: CoreEnv, pdf: PdfFile): Promise<{ out
 		}
 	} catch (error) {
 		if (!outline) throw error;
-		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', object_id: pdf.objectId, error: errorMessage(error) });
+		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', resource_id: pdf.resourceId, error: errorMessage(error) });
 	}
 	return { outline: outline ?? [], cover };
 }
@@ -289,7 +289,7 @@ function shownSize(picture: HostedPicture): HostedPicture {
  * other bytes. One kept without its bytes' hash was read before hashes were kept, from bytes that never changed.
  */
 async function readOcrArtifact(env: CoreEnv, pdf: PdfFile): Promise<OcrDocument | null> {
-	const object = await env.R2.get(structuredPdfDocumentKey(pdf.objectId));
+	const object = await env.R2.get(structuredPdfDocumentKey(pdf.resourceId));
 	if (!object) return null;
 	const { artifactVersion, contentHash } = object.customMetadata ?? {};
 	if (
@@ -348,7 +348,7 @@ async function pdfOcr(env: CoreEnv, pdf: PdfSource): Promise<OcrDocument> {
 		...(skipped.length ? { skipped } : {}),
 		ms: Date.now() - startedAt,
 	});
-	await putPdfDerivative(env, pdf, structuredPdfDocumentKey(pdf.objectId), JSON.stringify(document), {
+	await putPdfDerivative(env, pdf, structuredPdfDocumentKey(pdf.resourceId), JSON.stringify(document), {
 		customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION, contentHash: pdf.contentHash },
 	});
 	return document;
@@ -424,7 +424,7 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		source: pdf.url ? new URL(pdf.url).hostname.replace(/^www\./, '') : 'File',
 		printed: { ...paperIdentityFromText(body.paperIdentifierText), title: body.title },
 		fileType: PDF_MIME,
-		pdfObjectId: pdf.objectId,
+		readsPdf: true,
 		...(cover ? { previewImageUrl: cover.url, previewImageWidth: cover.width, previewImageHeight: cover.height } : {}),
 		tree: body.tree,
 		references: body.references,
@@ -458,7 +458,7 @@ export async function storePublicPdfResponse(env: CoreEnv, response: Response, s
 	const fileName = name ? decodedPathSegment(name).slice(0, 255) : null;
 	await withCoreDb(env, (db) => beginFetchedPdf(db, resourceId, { fileName, byteSize: bytes.byteLength, contentHash }));
 	await env.R2.put(objectKey(resourceId), bytes, { httpMetadata: { contentType: PDF_MIME } });
-	return { url: source.toString(), fileName, resourceId, objectId: resourceId, contentHash, sourceLabel: `Public PDF ${resourceId}` };
+	return { url: source.toString(), fileName, resourceId, contentHash, sourceLabel: `Public PDF ${resourceId}` };
 }
 
 /** The stored PDF `stored`, read for the Resource `resourceId`. */
@@ -467,9 +467,8 @@ export function storedPdfSource(stored: StoredPdf, resourceId: string, url: stri
 		url,
 		fileName: stored.fileName,
 		resourceId,
-		objectId: stored.objectId,
 		contentHash: stored.contentHash,
-		sourceLabel: `Stored PDF ${stored.objectId}`,
+		sourceLabel: `Stored PDF ${resourceId}`,
 	};
 }
 

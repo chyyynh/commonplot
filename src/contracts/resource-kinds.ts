@@ -72,7 +72,7 @@ export type QuotedPost = Readonly<z.infer<typeof QuotedPostSchema>>;
  * - `metadata`: the stable attributes stored in `kind_metadata`.
  * - `medium`: what its content is, which picks how it is read.
  * - `titled`: the original has its own title; a post is only its text, and an image only what it shows.
- * - `sitePreview`: may borrow its site's preview image. A paper's and a document's image is its first page instead.
+ * - `sitePreview`: may borrow its site's preview image. A document's image is its first page instead.
  * - `pdf`: rendered from a PDF, so its cover is its hosted first page and it opens as a PDF reader.
  *
  * Filters list the kinds in this order.
@@ -106,19 +106,9 @@ export const RESOURCE_KINDS = {
 		sitePreview: false,
 		pdf: false,
 	},
-	paper: {
-		metadata: PaperRecordSchema,
-		medium: 'text',
-		titled: true,
-		sitePreview: false,
-		pdf: true,
-	},
 	/** A web page that is not read as prose: a repository, documentation, a reference entry, a product page or a listing. It is shown as its preview image and title, and opens the original. */
 	page: { metadata: z.null(), medium: 'page', titled: true, sitePreview: true, pdf: false },
-	/**
-	 * A PDF, fetched from a URL or uploaded. One identified as a published work carries its record, as a paper does;
-	 * one that is not carries none.
-	 */
+	/** A PDF, fetched from a URL or uploaded. One identified as a published work carries its record; one that is not carries none. */
 	document: { metadata: PaperRecordSchema.nullable(), medium: 'text', titled: true, sitePreview: false, pdf: true },
 	/** A picture. Its text is what Core read in it: what it shows, then the words written in it. */
 	image: {
