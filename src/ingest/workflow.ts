@@ -83,7 +83,7 @@ type IngestRun = {
 };
 
 /** Logs one `ingest_run` line, the run's last act, so a replay of the earlier steps never logs it twice. */
-async function logIngestRun(
+function logIngestRun(
 	event: WorkflowEvent<ResourceProcessingTarget>,
 	target: ResourceProcessingTarget,
 	run: IngestRun,
@@ -91,10 +91,6 @@ async function logIngestRun(
 	outcome: string,
 	error?: string,
 ) {
-	// Where the run executed: a Workflow has no request to read `cf.colo` from.
-	const colo = await fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(2_000) })
-		.then(async (response) => /^colo=(\w+)$/m.exec(await response.text())?.[1] ?? null)
-		.catch(() => null);
 	console.info({
 		tag: 'INGEST',
 		event: 'ingest_run',
@@ -115,7 +111,6 @@ async function logIngestRun(
 		total_ms: Date.now() - event.timestamp.getTime(),
 		...(error ? { error: error.slice(0, 500) } : {}),
 		steps: timings,
-		colo,
 	});
 }
 
@@ -147,14 +142,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const run: IngestRun = {};
 		try {
 			const output = await this.process(target, event.instanceId, timedStep(step, timings), run);
-			await logIngestRun(event, target, run, timings, output.outcome);
+			logIngestRun(event, target, run, timings, output.outcome);
 			return output;
 		} catch (error) {
 			const message = namedErrorMessage(error);
 			await step.do('fail-resource-requests-v1', STORAGE_STEP, () =>
 				withCoreDb(this.env, (db) => failRequests(db, target.requestId, message)),
 			);
-			await logIngestRun(event, target, run, timings, 'failed', message);
+			logIngestRun(event, target, run, timings, 'failed', message);
 			throw error;
 		}
 	}
