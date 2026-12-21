@@ -68,7 +68,11 @@ function validAreas(areas) {
 	);
 }
 
-/** Races a pdf.js step against a timeout and optional client disconnect, running `onAbort` on either. */
+/**
+ * Races a pdf.js step against a timeout and optional client disconnect, running `onAbort` on either while the step
+ * is still running. Once it settles the timer is let go: a load's `onAbort` destroys the document, which a timer
+ * left armed would do under the renders that follow.
+ */
 function bounded(promise, timeoutMs, { signal, onAbort, label }) {
 	const limit = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
 	const abort = () => {
@@ -80,7 +84,12 @@ function bounded(promise, timeoutMs, { signal, onAbort, label }) {
 		return new Error(`${label} timed out or aborted.`);
 	};
 	if (limit.aborted) return Promise.reject(abort());
-	return Promise.race([promise, new Promise((_, reject) => limit.addEventListener('abort', () => reject(abort()), { once: true }))]);
+	let onLimit;
+	const limited = new Promise((_, reject) => {
+		onLimit = () => reject(abort());
+		limit.addEventListener('abort', onLimit, { once: true });
+	});
+	return Promise.race([promise, limited]).finally(() => limit.removeEventListener('abort', onLimit));
 }
 
 async function readBody(request) {
@@ -124,9 +133,15 @@ async function renderPageArea(page, { box: [left, top, right, bottom], scale: wa
 
 async function writeRow(response, row) {
 	if (response.destroyed || response.write(`${JSON.stringify(row)}\n`)) return;
+	// Whichever comes first, the other listener goes too: a response waits on many rows.
 	await new Promise((resolve) => {
-		response.once('drain', resolve);
-		response.once('close', resolve);
+		const done = () => {
+			response.off('drain', done);
+			response.off('close', done);
+			resolve();
+		};
+		response.once('drain', done);
+		response.once('close', done);
 	});
 }
 
