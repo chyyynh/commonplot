@@ -15,7 +15,7 @@ export type YouTubeTranscriptLine = Readonly<{ speakerTurn: boolean; startTime: 
 export type YouTubeChapter = { title: string; startTime: number; endTime?: number };
 
 /** Where a paper's full text came from. */
-export type PaperContentSource = 'pdf' | 'arxiv_pdf' | 'openalex_pdf' | 'page';
+export type PaperContentSource = 'pdf' | 'arxiv_pdf' | 'openalex_pdf';
 
 // Adapters share an output contract; each adapter owns its mapping and identity.
 export type AcquiredResource = {
@@ -70,8 +70,8 @@ export type ExtractionResult =
 export type SourceHints = Readonly<{ publishedDate?: string }>;
 
 /**
- * A stored PDF, kept under `objectKey(objectId)`. `contentHash` is the SHA-256 of its bytes: a PDF fetched again with the
- * same bytes is read from this one rather than stored anew.
+ * A stored PDF, kept under `objectKey(objectId)`. `contentHash` is the SHA-256 of its bytes, which names what is drawn
+ * from it.
  */
 export type StoredPdf = Readonly<{ objectId: string; contentHash: string; fileName: string | null }>;
 
@@ -84,10 +84,11 @@ export type AcquisitionInput = Readonly<
 			kind: 'url';
 			url: string;
 			identifiers?: ResourceIdentifier[];
-			/** The PDF a stored paper already reads as: a reacquisition reads it before the paper's web page. */
+			/** The PDF the Resource already reads as: a reacquisition reads it rather than fetch one again. */
 			storedPdf?: StoredPdf;
 			sourceHints?: SourceHints;
 	  }
+	/** An upload: its uploader's own Resource, which a work it is read as only describes. */
 	| { kind: 'storedPdf'; pdf: StoredPdf }
 	| { kind: 'storedImage'; image: StoredImage }
 >;

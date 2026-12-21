@@ -8,7 +8,7 @@ import { resourceImageOwner, resourceImageSources, withHostedImages } from '../c
 import { stringifyMarkdown } from '../contracts/markdown';
 import { QUALITY_MIN } from '../contracts/monitors';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
-import { kindHas, type ResourceKind } from '../contracts/resource-kinds';
+import { kindHas } from '../contracts/resource-kinds';
 import { deriveEntities, startAutomaticTranslations } from '../derive/workflow';
 import { stageJudge } from '../judge';
 import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
@@ -17,8 +17,8 @@ import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
 	claimImageOwner,
-	loadPaperPdfObject,
 	loadReacquisitionSource,
+	loadResourcePdf,
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
 	writePaperPage,
@@ -39,17 +39,16 @@ type PublishedSource = Parameters<typeof persistResolvedResource>[1];
 type ImageOwnerClaim = Awaited<ReturnType<typeof claimImageOwner>>;
 /** What acquisition found, before the judgement says its language. */
 type AcquiredOriginal = Omit<NormalizedResource, 'originalLang'>;
+/**
+ * The Resource a run reads for, chosen before anything is fetched: what is drawn from its PDF is kept under its id.
+ * `written` when it is a row already, or an upload, which is never another Resource.
+ */
+type RunResource = Readonly<{ id: string; written: boolean }>;
 
-/** The row a run already knows it writes: the Resource it reacquires, or the file Resource of an upload it could not identify. */
-function existingResource(target: ResourceProcessingTarget, kind: ResourceKind): { existingId?: string } {
-	if (target.kind === 'reacquire') return { existingId: target.resourceId };
-	return target.kind === 'storedBlob' && kind !== 'paper' ? { existingId: target.objectId } : {};
-}
-
-function persistenceTargetOf(target: ResourceProcessingTarget, kind: ResourceKind, newId: string): ResourcePersistenceTarget {
+function persistenceTargetOf(target: ResourceProcessingTarget, resource: RunResource): ResourcePersistenceTarget {
 	switch (target.kind) {
 		case 'draft':
-			return { kind: 'draft', id: newId };
+			return { kind: 'draft', id: resource.id };
 		case 'reacquire':
 			return {
 				kind: 'existing',
@@ -58,7 +57,7 @@ function persistenceTargetOf(target: ResourceProcessingTarget, kind: ResourceKin
 				...(target.rederive ? { rederive: true } : {}),
 			};
 		case 'storedBlob':
-			return kind === 'paper' ? { kind: 'draft', id: newId, uploadId: target.objectId } : { kind: 'upload', objectId: target.objectId };
+			return { kind: 'upload', objectId: target.objectId };
 	}
 }
 
@@ -162,14 +161,15 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const input = await this.loadInput(target, step);
 		if (!input) return { outcome: 'superseded' };
 
-		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, instanceId);
+		const resource = await this.runResource(step, target);
+		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, resource.id, instanceId);
 		// A monitor's entry is judged before its pictures are hosted, so a rejected one stores none. Whoever else asked chose
 		// it already, and waits for it: its pictures are hosted beside the judgement, which takes none out of the tree.
 		const monitored = target.requester === 'monitor';
 		// Both settle before either failure is raised, so the rollback finds every picture hosted.
 		const [judgement, early] = await Promise.allSettled([
 			stageJudge(this.env, step, raw, { identify: unidentified, quality: monitored }, instanceId),
-			monitored ? null : this.stageImages(step, target, raw, instanceId),
+			monitored ? null : this.stageImages(step, resource, raw, instanceId),
 		]);
 		if (judgement.status === 'rejected') throw judgement.reason;
 		if (early.status === 'rejected') throw early.reason;
@@ -193,15 +193,15 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		)
 			return { outcome: 'rejected', quality: judged.quality };
 
-		const { owned, images } = early.value ?? (await this.stageImages(step, target, judged.resource, instanceId));
+		const { owned, images } = early.value ?? (await this.stageImages(step, resource, judged.resource, instanceId));
 		run.images = images.length;
 		const hosted: PublishedSource = {
 			...withHostedImages(picturedBy(judged.resource, owned), owned.resourceId, images),
 			qualityScore: judged.quality,
 		};
-		const persistenceTarget = persistenceTargetOf(target, judged.resource.kind, owned.resourceId);
-		const persistence = await this.persist(step, target, hosted, persistenceTarget, owned, instanceId, run);
-		await this.followUp(step, instanceId, hosted, persistence, persistenceTarget);
+		const persistenceTarget = persistenceTargetOf(target, resource);
+		const persistence = await this.persist(step, target.requestId, hosted, persistenceTarget, owned, instanceId, run);
+		await this.followUp(step, instanceId, hosted, persistence);
 		return { outcome: 'ready', resourceId: persistence.id, revision: persistence.revision };
 	}
 
@@ -211,7 +211,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			case 'draft':
 				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
 			case 'reacquire':
-				return step.do('load-resource-reacquisition-source-v7', STORAGE_STEP, () =>
+				return step.do('load-resource-reacquisition-source-v8', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
 				);
 			case 'storedBlob': {
@@ -227,12 +227,27 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		}
 	}
 
+	/**
+	 * The Resource a run reads for, chosen before anything is fetched: the one it reacquires, an upload's own, or a new id,
+	 * chosen once, which the draft's row takes unless it resolves to one already here.
+	 */
+	private async runResource(step: WorkflowStep, target: ResourceProcessingTarget): Promise<RunResource> {
+		switch (target.kind) {
+			case 'reacquire':
+				return { id: target.resourceId, written: true };
+			case 'storedBlob':
+				return { id: target.objectId, written: true };
+			case 'draft':
+				return { id: await step.do('choose-resource-id-v1', async () => crypto.randomUUID()), written: false };
+		}
+	}
+
 	/** Claims the image owner ID (with saga rollback for fresh IDs) and hosts the Resource's images under it. */
-	private async stageImages(step: WorkflowStep, target: ResourceProcessingTarget, resource: AcquiredOriginal, instanceId: string) {
+	private async stageImages(step: WorkflowStep, run: RunResource, resource: AcquiredOriginal, instanceId: string) {
 		const owned = await step.do(
-			'claim-image-owner-v1',
+			'claim-image-owner-v2',
 			STORAGE_STEP,
-			() => withCoreDb(this.env, (db) => claimImageOwner(db, existingResource(target, resource.kind), resource)),
+			() => withCoreDb(this.env, (db) => claimImageOwner(db, run, resource)),
 			{
 				rollback: ({ output }) => rollbackFreshImages(this.env, output, instanceId),
 				rollbackConfig: STORAGE_STEP,
@@ -245,16 +260,16 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	/** Commits the Resource and drops fresh images if a concurrent run won under a different Resource ID. */
 	private async persist(
 		step: WorkflowStep,
-		target: ResourceProcessingTarget,
+		requestId: string,
 		hosted: PublishedSource,
 		persistenceTarget: ResourcePersistenceTarget,
 		owned: ImageOwnerClaim,
 		instanceId: string,
 		run: IngestRun,
 	) {
-		const persistence = await step.do('persist-resolved-resource-v15', STORAGE_STEP, () =>
+		const persistence = await step.do('persist-resolved-resource-v16', STORAGE_STEP, () =>
 			withCoreDb(this.env, async (db) => {
-				const committed = await persistResolvedResource(db, hosted, persistenceTarget, target.requestId, instanceId);
+				const committed = await persistResolvedResource(db, hosted, persistenceTarget, requestId, instanceId);
 				return { ...committed, writtenAt: Date.now() };
 			}),
 		);
@@ -267,13 +282,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	}
 
 	/** Best-effort post-publish fan-out: one failing does not fail the already-published Resource. */
-	private async followUp(
-		step: WorkflowStep,
-		instanceId: string,
-		hosted: PublishedSource,
-		persistence: Persistence,
-		target: ResourcePersistenceTarget,
-	) {
+	private async followUp(step: WorkflowStep, instanceId: string, hosted: PublishedSource, persistence: Persistence) {
 		const { id: resourceId, revision, imports } = persistence;
 		const written = persistence.outcome === 'written';
 		const followUps: Array<{ name: string; when: boolean; run: () => Promise<unknown> }> = [
@@ -303,11 +312,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				when: true,
 				run: () =>
 					step.do('enqueue-resolved-ai-search-sync-v3', STORAGE_STEP, async () => {
-						await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch(
-							[resourceId, ...(target.kind === 'draft' && target.uploadId ? [target.uploadId] : [])].map((id) => ({
-								body: { resourceId: id },
-							})),
-						);
+						await this.env.RESOURCE_SEARCH_SYNC_QUEUE.sendBatch([{ body: { resourceId } }]);
 					}),
 			},
 			{
@@ -316,13 +321,13 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				run: () => step.do('start-resource-translations-v2', STORAGE_STEP, () => startAutomaticTranslations(persistence.translations)),
 			},
 			{
-				// Fallback cover render if acquisition skipped it (busy container or paper read from web page with stored PDF).
+				// Fallback cover render if acquisition skipped it (a busy container).
 				name: 'paper-page',
 				when: kindHas(persistence.kind, 'pdf') && written && !hosted.previewImageUrl,
 				run: () =>
-					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
-						const pdfObjectId = await withCoreDb(this.env, (db) => loadPaperPdfObject(db, resourceId));
-						const page = pdfObjectId && (await hostPaperCover(this.env, pdfObjectId));
+					step.do('stage-paper-page-v2', PAPER_PAGE_STEP, async () => {
+						const pdf = await withCoreDb(this.env, (db) => loadResourcePdf(db, resourceId));
+						const page = pdf && (await hostPaperCover(this.env, { ...pdf, resourceId }));
 						if (page) await withCoreDb(this.env, (db) => writePaperPage(db, resourceId, page));
 					}),
 			},
