@@ -8,20 +8,7 @@ export function objectKey(id: string): string {
 
 /** Core's parsed-document derivative of a stored PDF, which goes with it. */
 export function structuredPdfDocumentKey(objectId: string): string {
-	return pdfDocumentKey(objectKey(objectId));
-}
-
-/** The parsed document of the PDF kept under `key`. */
-export function pdfDocumentKey(key: string): string {
-	return `${key}.structured-document.json`;
-}
-
-/**
- * A PDF fetched anew for a Resource that has one, read from here until the write that keeps it makes it the Resource's
- * file, `objectKey(resourceId)`; what a reader opens never changes before its text does.
- */
-export function stagedPdfKey(resourceId: string): string {
-	return `staged/${resourceId}`;
+	return `${objectKey(objectId)}.structured-document.json`;
 }
 
 /** A passage read aloud, by its clip's name (`speechClipName`). Nothing owns a clip: it is its words in one voice. */

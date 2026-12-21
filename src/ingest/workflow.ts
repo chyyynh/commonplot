@@ -2,8 +2,8 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
 import type { NormalizedResource } from '../acquire/normalize';
-import { hostPaperCover, settleStagedPdf } from '../acquire/pdf';
-import type { AcquisitionInput, RunResource } from '../acquire/types';
+import { hostPaperCover } from '../acquire/pdf';
+import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageOwner, resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { QUALITY_MIN } from '../contracts/monitors';
@@ -39,6 +39,11 @@ type PublishedSource = Parameters<typeof persistResolvedResource>[1];
 type ImageOwnerClaim = Awaited<ReturnType<typeof claimImageOwner>>;
 /** What acquisition found, before the judgement says its language. */
 type AcquiredOriginal = Omit<NormalizedResource, 'originalLang'>;
+/**
+ * The Resource a run reads for, chosen before anything is fetched: what is drawn from its PDF is kept under its id.
+ * `written` when it is a row already, or an upload, which is never another Resource.
+ */
+type RunResource = Readonly<{ id: string; written: boolean }>;
 
 function persistenceTargetOf(target: ResourceProcessingTarget, resource: RunResource): ResourcePersistenceTarget {
 	switch (target.kind) {
@@ -157,7 +162,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		if (!input) return { outcome: 'superseded' };
 
 		const resource = await this.runResource(step, target);
-		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, resource, instanceId);
+		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, resource.id, instanceId);
 		// A monitor's entry is judged before its pictures are hosted, so a rejected one stores none. Whoever else asked chose
 		// it already, and waits for it: its pictures are hosted beside the judgement, which takes none out of the tree.
 		const monitored = target.requester === 'monitor';
@@ -196,10 +201,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		};
 		const persistenceTarget = persistenceTargetOf(target, resource);
 		const persistence = await this.persist(step, target.requestId, hosted, persistenceTarget, owned, instanceId, run);
-		if (hosted.pdfStaged)
-			await step.do('settle-staged-pdf-v1', STORAGE_STEP, () =>
-				settleStagedPdf(this.env, persistence.id, persistence.outcome === 'written'),
-			);
 		await this.followUp(step, instanceId, hosted, persistence);
 		return { outcome: 'ready', resourceId: persistence.id, revision: persistence.revision };
 	}
@@ -210,14 +211,14 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			case 'draft':
 				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
 			case 'reacquire':
-				return step.do('load-resource-reacquisition-source-v7', STORAGE_STEP, () =>
+				return step.do('load-resource-reacquisition-source-v8', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
 				);
 			case 'storedBlob': {
 				const upload = await step.do('start-owned-pdf-attempt-v3', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => loadUploadAttempt(db, target.objectId, target.requestId)),
 				);
-				if (upload) return { kind: 'storedPdf', pdf: { objectId: target.objectId, ...upload, upload: true } };
+				if (upload) return { kind: 'storedPdf', pdf: { objectId: target.objectId, ...upload } };
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
 				);
@@ -266,7 +267,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		instanceId: string,
 		run: IngestRun,
 	) {
-		const persistence = await step.do('persist-resolved-resource-v15', STORAGE_STEP, () =>
+		const persistence = await step.do('persist-resolved-resource-v16', STORAGE_STEP, () =>
 			withCoreDb(this.env, async (db) => {
 				const committed = await persistResolvedResource(db, hosted, persistenceTarget, requestId, instanceId);
 				return { ...committed, writtenAt: Date.now() };

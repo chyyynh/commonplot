@@ -21,7 +21,7 @@ import { askJev, mostLikely } from '../../lib/jev';
 import { crawlerUserAgent, errorMessage, fetchJson, fetchOk } from '../../lib/response';
 import { stepJson } from '../../lib/workflow-step';
 import { stagePdfDocument, storedPdfSource, storePublicPdfResponse } from '../pdf';
-import type { AcquiredResource, PaperContentSource, ReadDocument, RunResource, StoredPdf } from '../types';
+import type { AcquiredResource, PaperContentSource, ReadDocument, StoredPdf } from '../types';
 
 const PAPER_METADATA_STEP = { retries: { limit: 2, delay: '15 seconds', backoff: 'exponential' }, timeout: '30 seconds' } as const;
 
@@ -288,9 +288,8 @@ async function stageFetchedPaperPdf(
 		permanent: readonly number[];
 		headers?: HeadersInit;
 		errorEvent: string;
-		/** The PDF the stored paper reads: the same bytes are read from it. */
-		kept: StoredPdf | undefined;
-		resource: RunResource;
+		/** The Resource whose file the PDF becomes. */
+		resourceId: string;
 		processingId: string;
 	},
 ) {
@@ -305,7 +304,7 @@ async function stageFetchedPaperPdf(
 					permanent: input.permanent,
 					headers: { Accept: 'application/pdf', ...input.headers },
 				});
-				return storePublicPdfResponse(env, response, input.sourceUrl ?? input.requestUrl, input.resource, input.kept);
+				return storePublicPdfResponse(env, response, input.sourceUrl ?? input.requestUrl, input.resourceId);
 			},
 		);
 		return await stagePdfDocument(env, step, source);
@@ -442,10 +441,7 @@ async function stagePaperMetadata(
 /** What a paper's full text gives it, from a PDF or its page. */
 type FullText = Pick<AcquiredResource, 'title' | 'tree' | 'creators'> &
 	Partial<
-		Pick<
-			AcquiredResource,
-			'references' | 'fileType' | 'pdfObjectId' | 'pdfStaged' | 'previewImageUrl' | 'previewImageWidth' | 'previewImageHeight'
-		>
+		Pick<AcquiredResource, 'references' | 'fileType' | 'pdfObjectId' | 'previewImageUrl' | 'previewImageWidth' | 'previewImageHeight'>
 	>;
 
 /**
@@ -520,33 +516,30 @@ export async function stagePaper(
 		/** The PDF the stored paper reads as, when this reacquires one. */
 		storedPdf?: StoredPdf;
 		candidate?: WorkCandidate;
-		/** The Resource the run reads for, which keeps the PDFs it fetches. */
-		resource: RunResource;
+		/** The Resource the run reads for, whose file a PDF it fetches becomes. */
+		resourceId: string;
 		processingId: string;
 	},
 ): Promise<(AcquiredResource & { kind: 'document'; resourcePlatform: null }) | null> {
-	const { candidate, processingId, resource } = input;
+	const { candidate, processingId, resourceId } = input;
 	const identifiers = mergePaperIdentifiers(
 		input.identifiers.filter((identifier): identifier is PaperIdentifier => isPaperIdentifierScheme(identifier.scheme)),
 	);
 	const fetchArxiv = (arxivId: string) =>
 		stageFetchedPaperPdf(env, step, {
-			stepName: 'download-paper-arxiv-pdf-v3',
+			stepName: 'download-paper-arxiv-pdf-v4',
 			label: 'arXiv PDF request',
 			requestUrl: `https://arxiv.org/pdf/${arxivId}`,
 			permanent: [400, 403, 404, 410],
 			headers: { 'User-Agent': crawlerUserAgent() },
 			errorEvent: 'arxiv_pdf_failed',
-			kept: input.storedPdf,
-			resource,
+			resourceId,
 			processingId,
 		});
 	const metadataP = candidate?.work
 		? Promise.resolve({ work: candidate.work, fallback: null })
 		: stagePaperMetadata(env, step, { identifiers, allowDoiFallback: !candidate, processingId });
-	// A paper read from its reader's upload reads only that, as one read from a PDF in hand does.
-	const ownCopy = input.storedPdf?.upload ? input.storedPdf : undefined;
-	const inputArxivId = !input.pdf && !ownCopy ? paperIdentityFromIdentifiers(identifiers)?.arxivId : undefined;
+	const inputArxivId = !input.pdf && !input.storedPdf ? paperIdentityFromIdentifiers(identifiers)?.arxivId : undefined;
 	const earlyArxivP = inputArxivId ? fetchArxiv(inputArxivId) : null;
 	const referencesP = metadataP.then(({ work }) =>
 		work?.referencedWorks.length && (!input.pdf || input.pdf.references?.length)
@@ -565,40 +558,37 @@ export async function stagePaper(
 		text && (await stageFullTextCheck(env, step, { text, title: expectedTitle ?? text.title ?? '', source, processingId }))
 			? { text, source }
 			: null;
-	// A paper is read from a PDF. One in hand or uploaded is the only source: an upload is that paper or stays a file.
-	// Otherwise, best first, arXiv's PDF, which its identifier makes that paper's own, the PDF the stored paper keeps (what
-	// its PDF view shows, and a publisher may no longer serve it), then a licensed PDF.
+	// A paper is read from one PDF, chosen before any is fetched: the one in hand or the one it keeps, else arXiv's,
+	// which its identifier makes that paper's own, else the licensed one OpenAlex links. One that fails is not replaced.
 	const readFullText = async () => {
 		// An uploaded or fetched PDF in hand was already confirmed as this work by `printedWorkMatch` or `stageIdentify`;
 		// skip a redundant Jev full-text check and only ensure it is not a stub.
 		if (input.pdf) {
 			return stringifyMarkdown(input.pdf.tree).length >= MIN_FULL_TEXT_CHARS ? { text: input.pdf, source: 'pdf' as const } : null;
 		}
-		const readStored = async (stored: StoredPdf) =>
-			checked(
-				await stagePdfDocument(env, step, storedPdfSource(stored, resource, null)).catch((error: unknown) => {
+		if (input.storedPdf)
+			return checked(
+				await stagePdfDocument(env, step, storedPdfSource(input.storedPdf, resourceId, null)).catch((error: unknown) => {
 					console.error({ tag: 'PAPER_CONTENT', event: 'stored_pdf_failed', processing_id: processingId, error: errorMessage(error) });
 					return null;
 				}),
 				'pdf',
 			);
-		if (ownCopy) return readStored(ownCopy);
-		const arxiv = earlyArxivP ? await earlyArxivP : identity.arxivId ? await fetchArxiv(identity.arxivId) : null;
-		// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
-		if (arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS) return { text: arxiv, source: 'arxiv_pdf' as const };
-		const stored = input.storedPdf && (await readStored(input.storedPdf));
-		if (stored) return stored;
+		if (identity.arxivId) {
+			const arxiv = await (earlyArxivP ?? fetchArxiv(identity.arxivId));
+			// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
+			return arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS ? { text: arxiv, source: 'arxiv_pdf' as const } : null;
+		}
 		const contentPdfUrl = work?.contentPdfUrl;
 		const pdf = contentPdfUrl
 			? await stageFetchedPaperPdf(env, step, {
-					stepName: 'download-paper-openalex-pdf-v3',
+					stepName: 'download-paper-openalex-pdf-v4',
 					label: 'OpenAlex PDF request',
 					requestUrl: `${contentPdfUrl}?api_key=${encodeURIComponent(env.OPENALEX_API_KEY.trim())}`,
 					sourceUrl: contentPdfUrl,
 					permanent: [400, 401, 403, 404, 410, 422],
 					errorEvent: 'pdf_acquisition_failed',
-					kept: input.storedPdf,
-					resource,
+					resourceId,
 					processingId,
 				})
 			: null;
@@ -657,7 +647,6 @@ export async function stagePaper(
 		contentSource,
 		fileType: text.fileType ?? null,
 		...(text.pdfObjectId ? { pdfObjectId: text.pdfObjectId } : {}),
-		...(text.pdfStaged ? { pdfStaged: text.pdfStaged } : {}),
 		...(text.previewImageUrl
 			? {
 					previewImageUrl: text.previewImageUrl,

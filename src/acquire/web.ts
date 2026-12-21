@@ -18,8 +18,8 @@ import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
 import { readDiscourseTopic } from './discourse';
 import { embedOf } from './links';
 import { withoutPageHeading } from './normalize';
-import { stagePdfDocument, storedPdfSource, storePublicPdfResponse } from './pdf';
-import type { ExtractionResult, ReadDocument, RunResource, StoredPdf } from './types';
+import { stagePdfDocument, storePublicPdfResponse } from './pdf';
+import type { ExtractionResult, ReadDocument } from './types';
 
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const BROWSER_RENDER_TIMEOUT_MS = 30_000;
@@ -365,7 +365,7 @@ function leadsElsewhere(resolved: ResolvedResourceUrl, url: string) {
 	return (resolved.resourcePlatform !== null || resolved.identifiers.length > 0) && resolved.url !== resolveResourceUrl(url)?.url;
 }
 
-async function acquireWebResource(env: CoreEnv, url: string, resource: RunResource, kept?: StoredPdf): Promise<WebAcquisition> {
+async function acquireWebResource(env: CoreEnv, url: string, resourceId: string): Promise<WebAcquisition> {
 	const { response, url: fetchedUrl } = await fetchPage(url, {
 		timeoutMs: GENERIC_FETCH_TIMEOUT_MS,
 		headers: {
@@ -393,7 +393,7 @@ async function acquireWebResource(env: CoreEnv, url: string, resource: RunResour
 	}
 	const contentType = response.headers.get('content-type')?.toLowerCase() || '';
 	if (contentType.includes(PDF_MIME) || new URL(resolved.url).pathname.toLowerCase().endsWith('.pdf')) {
-		return storePublicPdfResponse(env, response, resolved.url, resource, kept);
+		return storePublicPdfResponse(env, response, resolved.url, resourceId);
 	}
 	if (contentType && !/text\/(?:html|xml)|application\/(?:xhtml|xml)/.test(contentType)) {
 		await response.body?.cancel();
@@ -414,23 +414,18 @@ async function acquireWebResource(env: CoreEnv, url: string, resource: RunResour
 }
 
 /**
- * A page or a PDF as read; a redirect to a platform or a paper re-enters acquisition at its own extractor. A PDF with
- * the bytes of `kept`, the one the Resource reads, is read from it, and so is `kept` when the URL cannot be read.
+ * A page or a PDF as read, a PDF kept as the file of the Resource `resourceId`; a redirect to a platform or a paper
+ * re-enters acquisition at its own extractor.
  */
 export async function stageWebAcquisition(
 	env: CoreEnv,
 	step: WorkflowStep,
 	url: string,
-	resource: RunResource,
-	kept?: StoredPdf,
+	resourceId: string,
 ): Promise<Extract<ExtractionResult, { outcome: 'redirect' | 'document' }>> {
-	const acquired = await stepJson(step, 'acquire-web-v24', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
-		acquireWebResource(env, url, resource, kept),
-	).catch((error: unknown) => {
-		if (!kept) throw error;
-		console.warn({ tag: 'WEB', event: 'kept_pdf_fallback', host: URL.parse(url)?.hostname ?? url, error: errorMessage(error) });
-		return storedPdfSource(kept, resource, url);
-	});
+	const acquired = await stepJson(step, 'acquire-web-v25', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
+		acquireWebResource(env, url, resourceId),
+	);
 	if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect };
 	// A stored PDF reads on as a document.
 	const document = 'objectId' in acquired ? await stagePdfDocument(env, step, acquired) : acquired;

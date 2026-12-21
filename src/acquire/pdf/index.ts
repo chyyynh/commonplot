@@ -5,14 +5,14 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import pLimit from 'p-limit';
 import { resourceImageOwner } from '../../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../../contracts/paper-identity.ts';
-import { objectKey, PDF_MIME, pdfDocumentKey, stagedPdfKey, structuredPdfDocumentKey } from '../../contracts/storage-keys.ts';
+import { objectKey, PDF_MIME, structuredPdfDocumentKey } from '../../contracts/storage-keys.ts';
 import { coreExports, WORKFLOW_LOCATION_HINT } from '../../exports.ts';
 import { type HostedPicture, hostOwnedImage, ownedImage } from '../../lib/image-rehosting.ts';
 import { errorMessage, limitByteStream, readBoundedBytes, readBoundedResponseText, statusError } from '../../lib/response.ts';
 import { stepJson } from '../../lib/workflow-step.ts';
 import { withCoreDb } from '../../store/db.ts';
 import { beginFetchedPdf } from '../../store/resources.ts';
-import type { ReadDocument, RunResource, StoredPdf } from '../types.ts';
+import type { ReadDocument, StoredPdf } from '../types.ts';
 import {
 	MAX_OCR_RESPONSE_BYTES,
 	normalizeOcrPdf,
@@ -64,13 +64,10 @@ function renderFailure(error: unknown) {
 	};
 }
 
-/**
- * A PDF read for the Resource `resourceId`, which keeps what is drawn from it. Its bytes are the stored object
- * `objectKey(objectId)`, or with `staged` a copy fetched anew for a Resource that has a file, at `stagedPdfKey(objectId)`.
- */
-export type PdfFile = Readonly<{ resourceId: string; objectId: string; contentHash: string; staged?: Readonly<{ byteSize: number }> }>;
+/** A PDF read for the Resource `resourceId`, which keeps what is drawn from it. Its bytes are `objectKey(objectId)`. */
+export type PdfFile = Readonly<{ resourceId: string; objectId: string; contentHash: string }>;
 
-const pdfKey = (pdf: PdfFile) => (pdf.staged ? stagedPdfKey(pdf.objectId) : objectKey(pdf.objectId));
+const pdfKey = (pdf: PdfFile) => objectKey(pdf.objectId);
 
 /** A source deleted during reading must not leave newly written orphan derivatives. */
 async function putPdfDerivative(env: CoreEnv, pdf: PdfFile, key: string, value: string | Buffer, options: R2PutOptions): Promise<void> {
@@ -288,11 +285,11 @@ function shownSize(picture: HostedPicture): HostedPicture {
 }
 
 /**
- * The OCR kept beside the PDF, if this model read these bytes: another PDF fetched for a new Resource replaces the one
- * before it. One kept without its bytes' hash was read from a stored object whose bytes never changed.
+ * The OCR kept beside the PDF, if this model read these bytes: a PDF fetched again for a Resource that had none may have
+ * other bytes. One kept without its bytes' hash was read before hashes were kept, from bytes that never changed.
  */
 async function readOcrArtifact(env: CoreEnv, pdf: PdfFile): Promise<OcrDocument | null> {
-	const object = await env.R2.get(pdfDocumentKey(pdfKey(pdf)));
+	const object = await env.R2.get(structuredPdfDocumentKey(pdf.objectId));
 	if (!object) return null;
 	const { artifactVersion, contentHash } = object.customMetadata ?? {};
 	if (
@@ -351,7 +348,7 @@ async function pdfOcr(env: CoreEnv, pdf: PdfSource): Promise<OcrDocument> {
 		...(skipped.length ? { skipped } : {}),
 		ms: Date.now() - startedAt,
 	});
-	await putPdfDerivative(env, pdf, pdfDocumentKey(pdfKey(pdf)), JSON.stringify(document), {
+	await putPdfDerivative(env, pdf, structuredPdfDocumentKey(pdf.objectId), JSON.stringify(document), {
 		customMetadata: { artifactVersion: OCR_ARTIFACT_VERSION, contentHash: pdf.contentHash },
 	});
 	return document;
@@ -394,7 +391,7 @@ async function stagePdfPictures(
  * body figures then render in a single warm container pass.
  */
 export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: PdfSource): Promise<ReadDocument> {
-	// A run may read several PDFs, each named by its bytes.
+	// Its steps are named by its bytes, as what is drawn from it is.
 	const scope = drawnFrom(pdf);
 	const [crops, { outline, cover }] = await Promise.all([
 		stepJson(step, `read-pdf-ocr-v2-${scope}`, PDF_PARSE_STEP, async () => pdfPictureCrops(await pdfOcr(env, pdf))),
@@ -428,7 +425,6 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 		printed: { ...paperIdentityFromText(body.paperIdentifierText), title: body.title },
 		fileType: PDF_MIME,
 		pdfObjectId: pdf.objectId,
-		...(pdf.staged ? { pdfStaged: { contentHash: pdf.contentHash, byteSize: pdf.staged.byteSize, fileName: pdf.fileName } } : {}),
 		...(cover ? { previewImageUrl: cover.url, previewImageWidth: cover.width, previewImageHeight: cover.height } : {}),
 		tree: body.tree,
 		references: body.references,
@@ -445,17 +441,10 @@ function decodedPathSegment(segment: string): string {
 }
 
 /**
- * A fetched public PDF. One with the bytes of `kept`, the PDF the Resource already reads, is read from it, with its OCR
- * and pictures. Otherwise one fetched for a Resource that has no row yet is that Resource's file under its id, recorded
- * pending before its bytes are put so a run that never writes it is swept; one fetched for a written Resource is staged.
+ * A fetched public PDF, the file of the Resource `resourceId` under its id. It is recorded pending before its bytes are
+ * put, so a run that never writes it is swept.
  */
-export async function storePublicPdfResponse(
-	env: CoreEnv,
-	response: Response,
-	sourceUrl: string,
-	resource: RunResource,
-	kept?: StoredPdf,
-): Promise<PdfSource> {
+export async function storePublicPdfResponse(env: CoreEnv, response: Response, sourceUrl: string, resourceId: string): Promise<PdfSource> {
 	const source = new URL(sourceUrl);
 	// Checkpoint the bounded source before parsing; retries must not download it again.
 	const bytes = await readBoundedBytes(response, MAX_PDF_BYTES, 'PDF', true);
@@ -467,48 +456,21 @@ export async function storePublicPdfResponse(
 	const contentHash = hash('sha256', new Uint8Array(bytes), 'hex');
 	const name = source.pathname.split('/').filter(Boolean).at(-1);
 	const fileName = name ? decodedPathSegment(name).slice(0, 255) : null;
-	const read = { url: source.toString(), resourceId: resource.id, contentHash };
-	if (kept?.contentHash === contentHash) {
-		// The same bytes, in hand: put back if the kept copy was lost.
-		if (!(await env.R2.head(objectKey(kept.objectId))))
-			await env.R2.put(objectKey(kept.objectId), bytes, { httpMetadata: { contentType: PDF_MIME } });
-		return { ...read, fileName: kept.fileName ?? fileName, objectId: kept.objectId, sourceLabel: `Public PDF ${kept.objectId}` };
-	}
-	if (resource.written) {
-		await env.R2.put(stagedPdfKey(resource.id), bytes, { httpMetadata: { contentType: PDF_MIME } });
-		return { ...read, fileName, objectId: resource.id, staged: { byteSize: bytes.byteLength }, sourceLabel: `Staged PDF ${resource.id}` };
-	}
-	await withCoreDb(env, (db) => beginFetchedPdf(db, resource.id, { fileName, byteSize: bytes.byteLength, contentHash }));
-	await env.R2.put(objectKey(resource.id), bytes, { httpMetadata: { contentType: PDF_MIME } });
-	return { ...read, fileName, objectId: resource.id, sourceLabel: `Public PDF ${resource.id}` };
+	await withCoreDb(env, (db) => beginFetchedPdf(db, resourceId, { fileName, byteSize: bytes.byteLength, contentHash }));
+	await env.R2.put(objectKey(resourceId), bytes, { httpMetadata: { contentType: PDF_MIME } });
+	return { url: source.toString(), fileName, resourceId, objectId: resourceId, contentHash, sourceLabel: `Public PDF ${resourceId}` };
 }
 
-/** The stored PDF `kept`, read for `resource`. */
-export function storedPdfSource(kept: StoredPdf, resource: RunResource, url: string | null): PdfSource {
+/** The stored PDF `stored`, read for the Resource `resourceId`. */
+export function storedPdfSource(stored: StoredPdf, resourceId: string, url: string | null): PdfSource {
 	return {
 		url,
-		fileName: kept.fileName,
-		resourceId: resource.id,
-		objectId: kept.objectId,
-		contentHash: kept.contentHash,
-		sourceLabel: `Stored PDF ${kept.objectId}`,
+		fileName: stored.fileName,
+		resourceId,
+		objectId: stored.objectId,
+		contentHash: stored.contentHash,
+		sourceLabel: `Stored PDF ${stored.objectId}`,
 	};
-}
-
-/**
- * Makes the PDF staged for `resourceId`, with its parsed document, that Resource's file once its write kept it, or else
- * discards it. Done again after it finished, it finds nothing staged.
- */
-export async function settleStagedPdf(env: CoreEnv, resourceId: string, kept: boolean) {
-	const staged = stagedPdfKey(resourceId);
-	const pdf = kept ? await env.R2.get(staged) : null;
-	if (pdf) {
-		const document = await env.R2.get(pdfDocumentKey(staged));
-		if (document)
-			await env.R2.put(structuredPdfDocumentKey(resourceId), await document.arrayBuffer(), { customMetadata: document.customMetadata });
-		await env.R2.put(objectKey(resourceId), await pdf.arrayBuffer(), { httpMetadata: { contentType: PDF_MIME } });
-	}
-	await env.R2.delete([staged, pdfDocumentKey(staged)]);
 }
 
 const PORT = 8080;

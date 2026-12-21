@@ -65,8 +65,13 @@ export type ResourcePersistenceTarget =
 	/** `id` is the one a new row takes, chosen when its run began: what was drawn from its PDF is kept under it. */
 	| Readonly<{ kind: 'draft'; id: string }>
 	| Readonly<{ kind: 'existing'; resourceId: string; force?: boolean; rederive?: boolean }>
-	/** An upload's Resource, which has its stored object's id, unless it is a work already here. */
+	/** An upload's Resource, which has its stored object's id and is its uploader's alone. */
 	| Readonly<{ kind: 'upload'; objectId: string }>;
+
+/** The id a run reads for, which a PDF it fetched is kept under. */
+function ownIdOf(target: ResourcePersistenceTarget) {
+	return target.kind === 'draft' ? target.id : target.kind === 'existing' ? target.resourceId : target.objectId;
+}
 
 /** A reacquired original this much shorter than the stored one is kept out unless forced (error or challenge pages). */
 const MIN_REACQUIRED_CONTENT_RATIO = 0.5;
@@ -397,8 +402,8 @@ async function writeCanonicalResource(
 /**
  * Writes an acquired Resource in one transaction, in three parts: `claimRow` decides which row it is and whether its
  * original is replaced, `writeOriginal` writes or keeps that original, and `fulfillRequests` settles every request waiting
- * on the one `requestId` leads. The acquisition run `runId` holds the derivations the original needs. A PDF the Resource
- * now reads as is published in the same transaction; one fetched under a draft's id that no Resource reads goes.
+ * on the one `requestId` leads. The acquisition run `runId` holds the derivations the original needs. A PDF the run
+ * fetched under its own id is published in the same transaction if the Resource now reads it, and otherwise goes.
  */
 export async function persistResolvedResource(
 	db: NodePgDatabase,
@@ -413,19 +418,6 @@ export async function persistResolvedResource(
 		const replayed = await committedPersistence(tx, requestId, runId);
 		if (replayed) return replayed;
 		const claim = await claimRow(tx, resource, content.length, target);
-		const staged = resource.pdfStaged;
-		// A PDF fetched anew becomes the file of the Resource that keeps it, under that Resource's id; its bytes follow.
-		if (staged && claim.outcome === 'written') {
-			const promoted = await tx.execute(sql`
-				INSERT INTO stored_objects AS object (id, user_id, origin, status, file_name, media_type, byte_size, content_hash)
-				VALUES (${claim.resourceId}::uuid, NULL, 'fetched', 'ready', ${staged.fileName}, ${PDF_MIME}, ${staged.byteSize}, ${staged.contentHash})
-				ON CONFLICT (id) DO UPDATE SET status = 'ready', file_name = EXCLUDED.file_name, byte_size = EXCLUDED.byte_size,
-					content_hash = EXCLUDED.content_hash, updated_at = NOW()
-				WHERE object.status <> 'deleting' AND object.origin = 'fetched'
-			`);
-			// A Resource read from its reader's upload keeps that file; one being swept is written again once it is gone.
-			if (!promoted.rowCount) throw new Error(`Resource ${claim.resourceId}'s file is an upload or is being swept`);
-		}
 		const written = await writeOriginal(tx, resource, content, target, claim, requestId);
 		if (!written && resource.extraKeys.length)
 			await tx.execute(sql`
@@ -436,12 +428,12 @@ export async function persistResolvedResource(
 				ON CONFLICT (scheme, value) DO UPDATE SET preferred = false WHERE stored.resource_id = EXCLUDED.resource_id
 			`);
 		const imports = await fulfillRequests(tx, requestId, claim.resourceId, resource.qualityScore);
-		if (target.kind === 'draft')
-			await tx.execute(sql`
-				UPDATE stored_objects SET updated_at = NOW(),
-					status = CASE WHEN EXISTS (SELECT 1 FROM resources WHERE object_id = ${target.id}::uuid) THEN 'ready' ELSE 'deleting' END
-				WHERE id = ${target.id}::uuid AND status = 'pending'
-			`);
+		const ownId = ownIdOf(target);
+		await tx.execute(sql`
+			UPDATE stored_objects SET updated_at = NOW(),
+				status = CASE WHEN EXISTS (SELECT 1 FROM resources WHERE object_id = ${ownId}::uuid) THEN 'ready' ELSE 'deleting' END
+			WHERE id = ${ownId}::uuid AND status = 'pending'
+		`);
 		const stored = written ?? claim.root!;
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
 		const synced = await syncDerivations(
@@ -531,43 +523,40 @@ async function claimRow(
 		);
 		if (!pdf.rows.length) throw new NonRetryableError('Stored PDF was purged before its Resource committed');
 	}
-	let uploadWritten = false;
 	if (target.kind === 'upload') {
 		// Core's one locked read of Web's stored_objects: an account purge, the only way an upload ends, marks its object
 		// `deleting` in the same transaction as it drops the file's Resource, so a ready, locked row still has its owner.
-		const owned = await tx.execute<{ written: boolean }>(sql`
-			SELECT EXISTS (SELECT 1 FROM resources WHERE id = object.id) AS written
-			FROM stored_objects object WHERE object.id = ${target.objectId}::uuid AND object.status = 'ready' FOR UPDATE OF object
-		`);
-		if (!owned.rows[0]) throw new NonRetryableError('Uploaded PDF ownership was deleted');
-		uploadWritten = owned.rows[0].written;
+		const owned = await tx.execute(sql`SELECT 1 FROM stored_objects WHERE id = ${target.objectId}::uuid AND status = 'ready' FOR UPDATE`);
+		if (!owned.rows.length) throw new NonRetryableError('Uploaded PDF ownership was deleted');
 	}
-	// A new row is looked up by the identity it resolved to: a draft, or an upload that names a work already here, is that
-	// Resource. One already written is the row it is.
-	const knownId = target.kind === 'existing' ? target.resourceId : uploadWritten && target.kind === 'upload' ? target.objectId : null;
-	const candidates = await findResourceCandidates(tx, knownId ? identities.slice(1) : identities);
-	const rootCandidates = knownId ? [] : candidates.shift()!;
+	// A draft is the Resource its identity names, if one is here already. A Resource being reacquired, or an upload,
+	// is the row it is.
+	const ownId = ownIdOf(target);
+	const resolves = target.kind === 'draft';
+	const candidates = await findResourceCandidates(tx, resolves ? identities : identities.slice(1));
+	const rootCandidates = resolves ? candidates.shift()! : [];
 	const subject = soleOwner(candidates[0] ?? []);
 	// Each candidate is already committed; another attempt finds the same ones.
 	if (rootCandidates.length > 1) throw new NonRetryableError('Resolved identity is ambiguous');
-	const rootId = knownId ?? rootCandidates[0]?.id;
+	const rootId = resolves ? rootCandidates[0]?.id : ownId;
 	const root = rootId ? await lockResourceIfAny(tx, rootId, true) : null;
-	if (knownId && !root) throw new Error(`Resource ${knownId} was not found`);
-	const ownId = target.kind === 'draft' ? target.id : target.kind === 'upload' ? target.objectId : target.resourceId;
+	if (target.kind === 'existing' && !root) throw new Error(`Resource ${ownId} was not found`);
 	const resourceId = root?.id ?? ownId;
-	// What a run drew from its PDF is kept under its own id, so another Resource it resolved to keeps its own original.
+	// A draft that resolved to another Resource writes into it only when that one has no original and this run drew
+	// nothing from a PDF, which is kept under the run's own id.
 	const outcome: PersistOutcome =
 		root === null ||
+		target.kind === 'upload' ||
 		(target.kind === 'existing'
 			? !root.hasOriginal || target.force || contentLength >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO
-			: root.id === ownId || (!root.hasOriginal && resource.pdfObjectId === undefined))
+			: !root.hasOriginal && resource.pdfObjectId === undefined)
 			? 'written'
 			: 'kept';
 	return { resourceId, root, outcome, subjectResourceId: subject?.hasOriginal && subject.id !== resourceId ? subject.id : null };
 }
 
 /**
- * Writes the original where the claim replaces it; a kept paper still gains the new version's identifiers and PDF.
+ * Writes the original where the claim replaces it; a kept paper still gains the new version's identifiers.
  */
 async function writeOriginal(
 	tx: NodePgDatabase,
@@ -645,12 +634,12 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 			kind: 'storedImage',
 			image: { objectId: stored.objectId, mediaType: stored.fileType, lang: stored.addedLang },
 		};
-	// Any other Resource's file is a PDF: an upload's own, or one Core fetched.
+	// Any other Resource's file is a PDF: an upload's own, or one Core fetched, which is read again rather than fetched.
 	const pdf =
 		stored.kind !== 'image' && stored.objectId && stored.contentHash
-			? { objectId: stored.objectId, contentHash: stored.contentHash, fileName: stored.fileName, upload: stored.upload }
+			? { objectId: stored.objectId, contentHash: stored.contentHash, fileName: stored.fileName }
 			: null;
-	if (stored.upload && pdf && !stored.url) return { kind: 'storedPdf', pdf };
+	if (stored.upload && pdf) return { kind: 'storedPdf', pdf };
 	const url = ResourceUrlSchema.safeParse(stored.url).data;
 	if (!url) throw new NonRetryableError(`Resource ${resourceId} has no valid external HTTP URL and cannot be reacquired`);
 	return {
@@ -672,8 +661,8 @@ export async function loadResourcePdf(db: NodePgDatabase, resourceId: string) {
 }
 
 /**
- * Records a PDF Core fetched for the new Resource `id`, before its bytes are put: no user owns it, and it stays pending
- * until that Resource is written. Another PDF the same run fetches replaces it.
+ * Records a PDF Core fetched as the file of the Resource `id`, before its bytes are put: no user owns it, and it stays
+ * pending until the write that reads it, or goes. A retried fetch records it again.
  */
 export async function beginFetchedPdf(
 	db: NodePgDatabase,
