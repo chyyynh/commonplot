@@ -56,12 +56,33 @@ const OcrPage = z.object({
 });
 
 /** What Core keeps of Mistral's answer: each page's Markdown, picture boxes, running header and footer. */
-export const OcrDocumentSchema = z.object({ pages: z.array(OcrPage).max(5_000) });
+const MAX_OCR_PAGES = 5_000;
+export const OcrDocumentSchema = z.object({ pages: z.array(OcrPage).max(MAX_OCR_PAGES) });
 export type OcrDocument = z.infer<typeof OcrDocumentSchema>;
 
+/** Every page but `skipped`, as Mistral's ranges: a range past the last page ends at it. */
+function pagesBut(skipped: readonly number[]): string {
+	const ranges: string[] = [];
+	let from = 0;
+	for (const page of [...new Set(skipped)].sort((a, b) => a - b)) {
+		if (page > from) ranges.push(`${from}-${page - 1}`);
+		from = page + 1;
+	}
+	ranges.push(`${from}-${MAX_OCR_PAGES - 1}`);
+	return ranges.join(',');
+}
+
+/** The page, counted from 0, holding a picture too large for Mistral to read: its refusal names it, counted from 1. */
+export function pageTooLarge(error: unknown): number | null {
+	const message = error instanceof Error ? error.message : '';
+	const page = message.includes('document_parser_image_too_large') ? /on page (\d+)/.exec(message)?.[1] : undefined;
+	return page ? Number(page) - 1 : null;
+}
+
 /** The request's JSON around the PDF's base64, streamed so a large PDF is never held whole as text. */
-function ocrRequestBody(pdf: ReadableStream<Uint8Array>, byteLength: number) {
-	const prefix = `{"model":"${OCR_MODEL}","include_image_base64":false,"extract_header":true,"extract_footer":true,"document":{"type":"document_url","document_url":"data:application/pdf;base64,`;
+function ocrRequestBody(pdf: ReadableStream<Uint8Array>, byteLength: number, skipped: readonly number[]) {
+	const pages = skipped.length ? `"pages":"${pagesBut(skipped)}",` : '';
+	const prefix = `{"model":"${OCR_MODEL}",${pages}"include_image_base64":false,"extract_header":true,"extract_footer":true,"document":{"type":"document_url","document_url":"data:application/pdf;base64,`;
 	const suffix = '"}}';
 	const encoder = new TextEncoder();
 	let carry = new Uint8Array(0);
@@ -81,8 +102,13 @@ function ocrRequestBody(pdf: ReadableStream<Uint8Array>, byteLength: number) {
 	return body.pipeThrough(new FixedLengthStream(prefix.length + Math.ceil(byteLength / 3) * 4 + suffix.length));
 }
 
-/** Reads a PDF of exactly `byteLength` bytes with Mistral OCR. */
-export async function recognizePdf(apiKey: string, pdf: ReadableStream<Uint8Array>, byteLength: number): Promise<OcrDocument> {
+/** Reads a PDF of exactly `byteLength` bytes with Mistral OCR, all but the `skipped` pages (counted from 0). */
+export async function recognizePdf(
+	apiKey: string,
+	pdf: ReadableStream<Uint8Array>,
+	byteLength: number,
+	skipped: readonly number[] = [],
+): Promise<OcrDocument> {
 	const key = apiKey?.trim();
 	if (!key) {
 		await pdf.cancel('MISTRAL_API_KEY is not configured');
@@ -99,7 +125,7 @@ export async function recognizePdf(apiKey: string, pdf: ReadableStream<Uint8Arra
 		errorBody: true,
 		method: 'POST',
 		headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-		body: ocrRequestBody(pdf, byteLength),
+		body: ocrRequestBody(pdf, byteLength, skipped),
 	});
 }
 
@@ -225,7 +251,9 @@ function joinPages(document: OcrDocument, pictures: ReadonlyMap<string, PictureL
 	for (const [index, page] of document.pages.entries()) {
 		const text = texDelimiters(pages[index]!).replace(LINE_NUMBERS, '').trim();
 		const notes = pending.length ? `\n\n${pending.join('\n\n')}` : '';
-		if (markdown && text && continues(markdown, text)) {
+		// A page left unread (`recognizePdf`'s skipped) breaks the text: what is on either side of it is not joined.
+		const next = index === 0 || page.index === document.pages[index - 1]!.index + 1;
+		if (markdown && text && next && continues(markdown, text)) {
 			// The notes of the page before wait until its last paragraph ends.
 			const end = text.indexOf('\n\n');
 			const first = end < 0 ? text : text.slice(0, end);

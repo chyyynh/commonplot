@@ -23,11 +23,14 @@ import {
 	PdfOutlineSchema,
 	type PdfPictureCrop,
 	pdfPictureCrops,
+	pageTooLarge,
 	recognizePdf,
 } from './ocr.ts';
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4_096;
+/** Pages left unread for a picture too large for Mistral, before the PDF is given up as unreadable. */
+const MAX_SKIPPED_PAGES = 5;
 const PDF_RENDER_NAME = 'pdf-render-v2';
 const RENDER_BATCH_SIZE = 64;
 /** Pictures held at once: a row is read only when an earlier one is stored, so memory does not grow with a PDF's figures. */
@@ -305,18 +308,31 @@ async function pdfOcr(env: CoreEnv, { objectId, sourceLabel }: PdfSource): Promi
 		throw new NonRetryableError(`PDF source object must contain 1-${MAX_PDF_BYTES} bytes`);
 	}
 	const startedAt = Date.now();
-	let document: OcrDocument;
-	try {
-		document = await recognizePdf(env.MISTRAL_API_KEY, object.body, object.size);
-	} catch (error) {
-		console.error({ tag: 'PDF_PARSE', event: 'pdf_ocr_failed', source: sourceLabel, error: errorMessage(error) });
-		throw error;
+	const skipped: number[] = [];
+	let document: OcrDocument | undefined;
+	let body: R2ObjectBody | null = object;
+	while (!document) {
+		if (!body) throw new NonRetryableError('PDF source object is missing');
+		try {
+			document = await recognizePdf(env.MISTRAL_API_KEY, body.body, body.size, skipped);
+		} catch (error) {
+			// A page holding a picture too large for Mistral is left unread; the rest of the PDF still is.
+			const page = pageTooLarge(error);
+			if (page === null || skipped.includes(page) || skipped.length >= MAX_SKIPPED_PAGES) {
+				console.error({ tag: 'PDF_PARSE', event: 'pdf_ocr_failed', source: sourceLabel, skipped, error: errorMessage(error) });
+				throw error;
+			}
+			console.warn({ tag: 'PDF_PARSE', event: 'pdf_ocr_page_skipped', source: sourceLabel, page });
+			skipped.push(page);
+			body = await env.R2.get(objectKey(objectId));
+		}
 	}
 	console.info({
 		tag: 'PDF_PARSE',
 		event: 'pdf_ocr_completed',
 		source: sourceLabel,
 		pages: document.pages.length,
+		...(skipped.length ? { skipped } : {}),
 		ms: Date.now() - startedAt,
 	});
 	await putPdfDerivative(env, objectId, structuredPdfDocumentKey(objectId), JSON.stringify(document), {
