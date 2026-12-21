@@ -20,7 +20,6 @@ import { deleteResource, findResourcesByUrls, loadPaperPdfObject, writePaperPage
 
 export { PdfRender } from './acquire/pdf';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
-export { StoredObjectsMigrationWorkflow } from './store/objects-migration-workflow';
 export { ResourceProcessingV2Workflow } from './ingest/workflow';
 export { AutomaticTranslationWorkflow, ResourceDerivationWorkflow } from './derive/workflow';
 export { PageFetcher } from './lib/page-fetcher';

@@ -75,8 +75,8 @@ export type SourceHints = Readonly<{ publishedDate?: string }>;
  */
 export type StoredPdf = Readonly<{ objectId: string; contentHash: string; fileName: string | null }>;
 
-/** An uploaded image, kept in R2 under `key`. Its caption is written in `lang`, its uploader's language. */
-export type StoredImage = Readonly<{ objectId: string; key: string; mediaType: string; lang: string | null }>;
+/** An uploaded image, kept under `objectKey(objectId)`. Its caption is written in `lang`, its uploader's language. */
+export type StoredImage = Readonly<{ objectId: string; mediaType: string; lang: string | null }>;
 
 /** Everything acquisition needs, resolved before any adapter runs. */
 export type AcquisitionInput = Readonly<
