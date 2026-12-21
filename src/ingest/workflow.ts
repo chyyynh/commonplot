@@ -28,7 +28,7 @@ import { failRequests, loadUploadAttempt, rejectMonitorRequests } from './reques
 /** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
 const PAPER_PAGE_STEP = { retries: { limit: 1, delay: '30 seconds', backoff: 'constant' }, timeout: '5 minutes' } as const;
 
-/** The published Resource, or a run a newer attempt replaced or quality rejected. */
+/** The published Resource, or a run with nothing left to read or that quality rejected. */
 type ResourceProcessingOutput =
 	| { outcome: 'ready'; resourceId: string; revision: number }
 	| { outcome: 'superseded' }
@@ -205,13 +205,13 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		return { outcome: 'ready', resourceId: persistence.id, revision: persistence.revision };
 	}
 
-	/** What this run acquires; null when a newer attempt of the same upload replaced it. */
+	/** What this run acquires; null when its upload request already settled or the upload is gone. */
 	private async loadInput(target: ResourceProcessingTarget, step: WorkflowStep): Promise<AcquisitionInput | null> {
 		switch (target.kind) {
 			case 'draft':
 				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
 			case 'reacquire':
-				return step.do('load-resource-reacquisition-source-v9', STORAGE_STEP, () =>
+				return step.do('load-resource-reacquisition-source-v8', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
 				);
 			case 'storedBlob': {
@@ -220,7 +220,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				);
 				if (upload) return { kind: 'storedPdf', pdf: upload };
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
-					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
+					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'The uploaded PDF is gone')),
 				);
 				return null;
 			}

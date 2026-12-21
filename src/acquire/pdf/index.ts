@@ -3,7 +3,7 @@ import { hash } from 'node:crypto';
 import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import pLimit from 'p-limit';
-import { resourceImageOwner } from '../../contracts/image-mapping.ts';
+import { drawnFromPdf, resourceImageOwner } from '../../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../../contracts/paper-identity.ts';
 import { objectKey, PDF_MIME, structuredPdfDocumentKey } from '../../contracts/storage-keys.ts';
 import { coreExports, WORKFLOW_LOCATION_HINT } from '../../exports.ts';
@@ -46,8 +46,7 @@ const PICTURE_SHOWN_SCALE = 2;
 const pictureName = (pdf: PdfFile, id: string) => `${drawnFrom(pdf)}-${id}-x${PICTURE_SCALE}`;
 const COVER_ID = 'cover';
 const coverName = (pdf: PdfFile) => `${drawnFrom(pdf)}-cover-v1`;
-/** What is drawn from a PDF is named for its bytes, so another PDF read for the same Resource draws its own. */
-const drawnFrom = (pdf: PdfFile) => pdf.contentHash.slice(0, 16);
+const drawnFrom = (pdf: PdfFile) => drawnFromPdf(pdf.contentHash);
 /** The whole first page at twice its printed size (~1,200 px wide for Letter/A4). */
 const FIRST_PAGE = { id: COVER_ID, page: 0, box: [0, 0, 1, 1], scale: 2 } as const;
 const PDF_PARSE_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;

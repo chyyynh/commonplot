@@ -516,16 +516,15 @@ async function claimRow(
 		...resource.creators.flatMap(({ account }) => (account ? [`${ACCOUNT_LOCK}${account.platform}:${account.id}`] : [])),
 	]);
 	const ownId = ownIdOf(target);
-	if (resource.readsPdf) {
+	if (target.kind === 'upload') {
+		// An account purge, the only way an upload ends, marks its object `deleting` in the same transaction as it drops
+		// the file's Resource, so a ready, locked row still has its owner.
+		const owned = await tx.execute(sql`SELECT 1 FROM stored_objects WHERE id = ${ownId}::uuid AND status = 'ready' FOR UPDATE`);
+		if (!owned.rows.length) throw new NonRetryableError('Uploaded PDF ownership was deleted');
+	} else if (resource.readsPdf) {
 		// A PDF is swept only once it is `deleting`, which the sweep sets on a pending one under this row lock.
 		const pdf = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${ownId}::uuid AND status <> 'deleting' FOR UPDATE`);
 		if (!pdf.rows.length) throw new NonRetryableError('Stored PDF was purged before its Resource committed');
-	}
-	if (target.kind === 'upload') {
-		// Core's one locked read of Web's stored_objects: an account purge, the only way an upload ends, marks its object
-		// `deleting` in the same transaction as it drops the file's Resource, so a ready, locked row still has its owner.
-		const owned = await tx.execute(sql`SELECT 1 FROM stored_objects WHERE id = ${target.objectId}::uuid AND status = 'ready' FOR UPDATE`);
-		if (!owned.rows.length) throw new NonRetryableError('Uploaded PDF ownership was deleted');
 	}
 	// A draft is the Resource its identity names, if one is here already. A Resource being reacquired, or an upload,
 	// is the row it is.

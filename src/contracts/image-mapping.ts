@@ -53,6 +53,11 @@ function bodyImageSource(image: Image): string | null {
  */
 export type ImageOwner = Readonly<{ creator: string; prefix: string }>;
 
+/** What is drawn from a PDF is named for its bytes, so another PDF read for the same Resource draws its own. */
+export function drawnFromPdf(contentHash: string): string {
+	return contentHash.slice(0, 16);
+}
+
 /** A Resource owns its preview, its attachments and the pictures Core makes for it. */
 export function resourceImageOwner(resourceId: string): ImageOwner {
 	return { creator: resourceId, prefix: `r-${resourceId}` };

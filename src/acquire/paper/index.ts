@@ -525,7 +525,7 @@ export async function stagePaper(
 	);
 	const fetchArxiv = (arxivId: string) =>
 		stageFetchedPaperPdf(env, step, {
-			stepName: 'download-paper-arxiv-pdf-v5',
+			stepName: 'download-paper-arxiv-pdf-v4',
 			label: 'arXiv PDF request',
 			requestUrl: `https://arxiv.org/pdf/${arxivId}`,
 			permanent: [400, 403, 404, 410],
@@ -559,18 +559,17 @@ export async function stagePaper(
 	// A paper is read from one PDF, chosen before any is fetched: the one in hand or the one it keeps, else arXiv's,
 	// which its identifier makes that paper's own, else the licensed one OpenAlex links. One that fails is not replaced.
 	const readFullText = async () => {
-		// An uploaded or fetched PDF in hand was already confirmed as this work by `printedWorkMatch` or `stageIdentify`;
-		// skip a redundant Jev full-text check and only ensure it is not a stub.
-		if (input.pdf) {
-			return stringifyMarkdown(input.pdf.tree).length >= MIN_FULL_TEXT_CHARS ? { text: input.pdf, source: 'pdf' as const } : null;
-		}
+		// A PDF in hand was already confirmed as this work by `printedWorkMatch` or `stageIdentify`, and the stored one is
+		// the Resource's own file: skip a redundant Jev full-text check and only ensure it is not a stub.
+		const inHand = (pdf: ReadDocument | null) =>
+			pdf && stringifyMarkdown(pdf.tree).length >= MIN_FULL_TEXT_CHARS ? { text: pdf, source: 'pdf' as const } : null;
+		if (input.pdf) return inHand(input.pdf);
 		if (input.storedPdf)
-			return checked(
+			return inHand(
 				await stagePdfDocument(env, step, storedPdfSource(input.storedPdf, resourceId, null)).catch((error: unknown) => {
 					console.error({ tag: 'PAPER_CONTENT', event: 'stored_pdf_failed', processing_id: processingId, error: errorMessage(error) });
 					return null;
 				}),
-				'pdf',
 			);
 		if (identity.arxivId) {
 			const arxiv = await (earlyArxivP ?? fetchArxiv(identity.arxivId));
@@ -580,7 +579,7 @@ export async function stagePaper(
 		const contentPdfUrl = work?.contentPdfUrl;
 		const pdf = contentPdfUrl
 			? await stageFetchedPaperPdf(env, step, {
-					stepName: 'download-paper-openalex-pdf-v5',
+					stepName: 'download-paper-openalex-pdf-v4',
 					label: 'OpenAlex PDF request',
 					requestUrl: `${contentPdfUrl}?api_key=${encodeURIComponent(env.OPENALEX_API_KEY.trim())}`,
 					sourceUrl: contentPdfUrl,

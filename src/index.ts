@@ -104,8 +104,8 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 
 	/**
 	 * Removes a Resource and what is kept for it alone: its rows, the images it owns and, once the queue is read, its
-	 * vectors. Deleting the row marks a PDF no user owns and no other Resource reads `deleting`, and Web's hourly sweep
-	 * removes it with its pictures. Called again for one already gone, it finishes what an earlier call left. Nothing
+	 * vectors. Deleting the row marks a PDF Core fetched for it `deleting`, and Web's hourly sweep removes its bytes.
+	 * Called again for one already gone, it finishes what an earlier call left. Nothing
 	 * remembers the removal, so a monitor or a reader may bring the same page in again.
 	 */
 	async removeResource(resourceId: string) {

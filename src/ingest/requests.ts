@@ -173,28 +173,23 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
 }
 
 /**
- * Fails the lead and every request waiting on its key, or only the lead when `alone`. A request whose Resource is
- * already written is fulfilled instead. A lead that already settled changes nothing.
- */
-/**
- * The uploaded PDF request `requestId` reads, while it is still its uploader's latest pending attempt at that upload;
- * null once a newer attempt took over.
+ * The uploaded PDF request `requestId` reads, while that request is pending; null once it settled. Every request for
+ * one upload waits on the same key, so the run its lead started reads for all of them.
  */
 export async function loadUploadAttempt(db: NodePgDatabase, objectId: string, requestId: string) {
 	const { rows } = await db.execute<{ contentHash: string; fileName: string | null }>(sql`
 		SELECT object.content_hash AS "contentHash", object.file_name AS "fileName"
 		FROM stored_objects object
-		JOIN LATERAL (
-			SELECT id, status FROM resource_requests
-			WHERE user_id = object.user_id AND stored_object_id = object.id
-			ORDER BY created_at DESC LIMIT 1
-		) latest ON true
 		WHERE object.id = ${objectId}::uuid AND object.status = 'ready' AND object.origin = 'upload' AND object.media_type = ${PDF_MIME}
-		  AND latest.id = ${requestId}::uuid AND latest.status = 'pending'
+		  AND EXISTS (SELECT 1 FROM resource_requests WHERE id = ${requestId}::uuid AND status = 'pending')
 	`);
 	return rows[0] ?? null;
 }
 
+/**
+ * Fails the lead and every request waiting on its key, or only the lead when `alone`. A request whose Resource is
+ * already written is fulfilled instead. A lead that already settled changes nothing.
+ */
 export async function failRequests(db: NodePgDatabase, requestId: string, error: string, alone = false) {
 	await db.transaction(async (tx) => {
 		const key = await lockLeadKey(tx, requestId);
