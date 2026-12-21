@@ -9,7 +9,6 @@ import { stringifyMarkdown } from '../contracts/markdown';
 import { QUALITY_MIN } from '../contracts/monitors';
 import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { kindHas, type ResourceKind } from '../contracts/resource-kinds';
-import { blobKey } from '../contracts/storage-keys';
 import { deriveEntities, startAutomaticTranslations } from '../derive/workflow';
 import { stageJudge } from '../judge';
 import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
@@ -18,7 +17,7 @@ import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
 import {
 	claimImageOwner,
-	loadPaperPdfHash,
+	loadPaperPdfObject,
 	loadReacquisitionSource,
 	persistResolvedResource,
 	type ResourcePersistenceTarget,
@@ -220,7 +219,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					const verified = await this.env.APP.verifyStoredBlobProcessing(target.objectId, target.requestId);
 					return verified && { contentHash: verified.contentHash, fileName: verified.fileName };
 				});
-				if (upload) return { kind: 'storedPdf', objectId: target.objectId, pdf: upload };
+				if (upload) return { kind: 'storedPdf', pdf: { objectId: target.objectId, ...upload } };
 				await step.do('supersede-upload-request-v1', STORAGE_STEP, () =>
 					withCoreDb(this.env, (db) => failRequests(db, target.requestId, 'Superseded by a newer upload attempt', true)),
 				);
@@ -256,14 +255,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	) {
 		const persistence = await step.do('persist-resolved-resource-v15', STORAGE_STEP, () =>
 			withCoreDb(this.env, async (db) => {
-				const committed = await persistResolvedResource(
-					db,
-					hosted,
-					persistenceTarget,
-					target.requestId,
-					instanceId,
-					async (contentHash) => (await this.env.R2.head(blobKey(contentHash))) !== null,
-				);
+				const committed = await persistResolvedResource(db, hosted, persistenceTarget, target.requestId, instanceId);
 				return { ...committed, writtenAt: Date.now() };
 			}),
 		);
@@ -330,8 +322,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				when: kindHas(persistence.kind, 'pdf') && written && !hosted.previewImageUrl,
 				run: () =>
 					step.do('stage-paper-page-v1', PAPER_PAGE_STEP, async () => {
-						const pdfHash = await withCoreDb(this.env, (db) => loadPaperPdfHash(db, resourceId));
-						const page = pdfHash && (await hostPaperCover(this.env, pdfHash));
+						const pdfObjectId = await withCoreDb(this.env, (db) => loadPaperPdfObject(db, resourceId));
+						const page = pdfObjectId && (await hostPaperCover(this.env, pdfObjectId));
 						if (page) await withCoreDb(this.env, (db) => writePaperPage(db, resourceId, page));
 					}),
 			},

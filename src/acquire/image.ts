@@ -3,7 +3,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { BlockContent, PhrasingContent, Root } from 'mdast';
 import { z } from 'zod';
 import { type ContentTranslationLang, LANGUAGES } from '../contracts/languages';
-import { blobKey } from '../contracts/storage-keys';
+import { objectKey } from '../contracts/storage-keys';
 import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../lib/ai-model';
 import type { AcquiredResource, StoredImage } from './types';
 
@@ -24,8 +24,8 @@ caption: one to three plain sentences on what the picture shows: its subject and
 text: every legible piece of text written in the picture, transcribed exactly, in its own language and reading order, one line or block per line. Never translate, correct or summarize it. When there is more than about ${IMAGE_TEXT_MAX_CHARS} characters, keep the most prominent. An empty string when the picture has no text.`;
 
 /** The picture's size, and the picture as a JPEG small enough to read, in a `data:` URL. */
-async function readableImage(env: CoreEnv, contentHash: string) {
-	const stored = await env.R2.get(blobKey(contentHash));
+async function readableImage(env: CoreEnv, objectId: string) {
+	const stored = await env.R2.get(objectKey(objectId));
 	if (!stored) throw new NonRetryableError('Uploaded image is no longer stored');
 	const [infoStream, resizeStream] = stored.body.tee();
 	const [info, resized] = await Promise.all([
@@ -81,7 +81,7 @@ export async function stageStoredImage(
 ): Promise<AcquiredResource> {
 	const lang = (image.lang && image.lang in LANGUAGES ? image.lang : 'en') as ContentTranslationLang;
 	const reading = await step.do('read-image-v1', AI_STEP, async () => {
-		const picture = await readableImage(env, image.contentHash);
+		const picture = await readableImage(env, image.objectId);
 		const { output } = await generateObject(
 			env,
 			CORE_TEXT_MODEL,

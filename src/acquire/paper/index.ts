@@ -21,7 +21,7 @@ import { askJev, mostLikely } from '../../lib/jev';
 import { crawlerUserAgent, errorMessage, fetchJson, fetchOk } from '../../lib/response';
 import { stepJson } from '../../lib/workflow-step';
 import { stagePdfDocument, storePublicPdfResponse } from '../pdf';
-import type { AcquiredResource, PaperContentSource, ReadDocument } from '../types';
+import type { AcquiredResource, PaperContentSource, ReadDocument, StoredPdf } from '../types';
 
 const PAPER_METADATA_STEP = { retries: { limit: 2, delay: '15 seconds', backoff: 'exponential' }, timeout: '30 seconds' } as const;
 
@@ -438,7 +438,9 @@ async function stagePaperMetadata(
 
 /** What a paper's full text gives it, from a PDF or its page. */
 type FullText = Pick<AcquiredResource, 'title' | 'tree' | 'creators'> &
-	Partial<Pick<AcquiredResource, 'references' | 'fileType' | 'pdfHash' | 'previewImageUrl' | 'previewImageWidth' | 'previewImageHeight'>>;
+	Partial<
+		Pick<AcquiredResource, 'references' | 'fileType' | 'pdfObjectId' | 'previewImageUrl' | 'previewImageWidth' | 'previewImageHeight'>
+	>;
 
 /**
  * Whether a text fetched for a work is that work's full text: long enough, opening with its title, and not what Jev reads as
@@ -509,8 +511,8 @@ export async function stagePaper(
 		identifiers: readonly ResourceIdentifier[];
 		pdf?: ReadDocument;
 		readPage?: () => Promise<ReadDocument | null>;
-		/** The PDF the stored paper keeps, when this reacquires one. */
-		storedPdfHash?: string;
+		/** The PDF the stored paper reads as, when this reacquires one. */
+		storedPdf?: StoredPdf;
 		candidate?: WorkCandidate;
 		processingId: string;
 	},
@@ -521,7 +523,7 @@ export async function stagePaper(
 	);
 	const fetchArxiv = (arxivId: string) =>
 		stageFetchedPaperPdf(env, step, {
-			stepName: 'download-paper-arxiv-pdf-v1',
+			stepName: 'download-paper-arxiv-pdf-v2',
 			label: 'arXiv PDF request',
 			requestUrl: `https://arxiv.org/pdf/${arxivId}`,
 			permanent: [400, 403, 404, 410],
@@ -563,13 +565,14 @@ export async function stagePaper(
 		const arxiv = earlyArxivP ? await earlyArxivP : identity.arxivId ? await fetchArxiv(identity.arxivId) : null;
 		// A withdrawn paper's arXiv PDF is a one-page stub; keep only full-length papers.
 		if (arxiv && stringifyMarkdown(arxiv.tree).length >= MIN_FULL_TEXT_CHARS) return { text: arxiv, source: 'arxiv_pdf' as const };
-		const stored = input.storedPdfHash
+		const stored = input.storedPdf
 			? await checked(
 					await stagePdfDocument(env, step, {
 						url: null,
-						fileName: null,
-						inputContentHash: input.storedPdfHash,
-						sourceLabel: `Stored PDF ${input.storedPdfHash}`,
+						fileName: input.storedPdf.fileName,
+						objectId: input.storedPdf.objectId,
+						contentHash: input.storedPdf.contentHash,
+						sourceLabel: `Stored PDF ${input.storedPdf.objectId}`,
 					}).catch((error: unknown) => {
 						console.error({ tag: 'PAPER_CONTENT', event: 'stored_pdf_failed', processing_id: processingId, error: errorMessage(error) });
 						return null;
@@ -581,7 +584,7 @@ export async function stagePaper(
 		const contentPdfUrl = work?.contentPdfUrl;
 		const pdf = contentPdfUrl
 			? await stageFetchedPaperPdf(env, step, {
-					stepName: 'download-paper-openalex-pdf-v1',
+					stepName: 'download-paper-openalex-pdf-v2',
 					label: 'OpenAlex PDF request',
 					requestUrl: `${contentPdfUrl}?api_key=${encodeURIComponent(env.OPENALEX_API_KEY.trim())}`,
 					sourceUrl: contentPdfUrl,
@@ -644,7 +647,7 @@ export async function stagePaper(
 		source: (host === 'doi.org' && kindMetadata.venue) || host,
 		contentSource,
 		fileType: text.fileType ?? null,
-		...(text.pdfHash ? { pdfHash: text.pdfHash } : {}),
+		...(text.pdfObjectId ? { pdfObjectId: text.pdfObjectId } : {}),
 		...(text.previewImageUrl
 			? {
 					previewImageUrl: text.previewImageUrl,

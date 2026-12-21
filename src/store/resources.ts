@@ -24,7 +24,7 @@ import {
 } from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
 import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import { BLOB_LOCK_NAMESPACE, blobKey, PDF_MIME } from '../contracts/storage-keys';
+import { objectKey, PDF_MIME } from '../contracts/storage-keys';
 import { pendingDerivations, syncDerivations } from '../derive/workflow';
 import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
 
@@ -193,7 +193,7 @@ async function writeCanonicalResource(
 	const existing = root !== null;
 	const translatableLangs = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(resource, lang));
 	const columns = sql`
-		kind, resource_platform, source_name, title, excerpt, url, file_type, pdf_hash, original_lang, published_date,
+		kind, resource_platform, source_name, title, excerpt, url, file_type, pdf_object_id, original_lang, published_date,
 		og_image_url, og_image_width, og_image_height, kind_metadata, byline, subject_resource_id, revision, quality_score,
 		updated_at
 	`;
@@ -234,7 +234,7 @@ async function writeCanonicalResource(
 	// A paper's or a document's image is its PDF's first page: one just drawn is written, and one drawn before is kept only
 	// while the PDF is the same. The picture of what was something else before is its site's, and goes.
 	const keepsImage = sql`(${preview.url === null && kindHas(resource.kind, 'pdf')}::boolean AND ${kindWhere(sql`kind`, 'pdf')}
-		AND pdf_hash IS NOT DISTINCT FROM COALESCE(${resource.pdfHash ?? null}, pdf_hash))`;
+		AND pdf_object_id IS NOT DISTINCT FROM COALESCE(${resource.pdfObjectId ?? null}::uuid, pdf_object_id))`;
 	const body = numberBlocks(resource.tree, previousBody);
 	const tree = JSON.stringify(body.tree);
 	// A web page's opening words are its menus and buttons, so only its site's own description says what it is.
@@ -246,7 +246,7 @@ async function writeCanonicalResource(
 	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal, account }) => ({ role, name: literal, account }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},
-		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfHash ?? null}, pdf_hash)` : (resource.pdfHash ?? null)}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
+		${resource.fileType}, ${existing ? sql`COALESCE(${resource.pdfObjectId ?? null}::uuid, pdf_object_id)` : sql`${resource.pdfObjectId ?? null}::uuid`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
 		${
 			existing
 				? sql`CASE WHEN ${keepsImage} THEN og_image_url ELSE ${preview.url} END,
@@ -397,8 +397,8 @@ async function writeCanonicalResource(
 /**
  * Writes an acquired Resource in one transaction, in three parts: `claimRow` decides which row it is and whether its
  * original is replaced, `writeOriginal` writes or keeps that original, and `fulfillRequests` settles every request waiting
- * on the one `requestId` leads. The acquisition run `runId` holds the derivations the original needs. `blobExists` confirms, under the blob lock, that the PDF a Resource reads as was not purged
- * since it was stored.
+ * on the one `requestId` leads. The acquisition run `runId` holds the derivations the original needs. A PDF the Resource
+ * now reads as is published in the same transaction, so one no Resource reads stays pending and is swept.
  */
 export async function persistResolvedResource(
 	db: NodePgDatabase,
@@ -406,14 +406,13 @@ export async function persistResolvedResource(
 	target: ResourcePersistenceTarget,
 	requestId: string,
 	runId: string,
-	blobExists: (contentHash: string) => Promise<boolean>,
 ) {
 	const content = stringifyMarkdown(resource.tree);
 	const result = await db.transaction(async (tx) => {
 		// A retried step whose commit already landed answers what that commit did, instead of writing again.
 		const replayed = await committedPersistence(tx, requestId, runId);
 		if (replayed) return replayed;
-		const claim = await claimRow(tx, resource, content.length, target, blobExists);
+		const claim = await claimRow(tx, resource, content.length, target);
 		const written = await writeOriginal(tx, resource, content, target, claim, requestId);
 		if (!written && resource.extraKeys.length)
 			await tx.execute(sql`
@@ -428,6 +427,12 @@ export async function persistResolvedResource(
 		// the run syncs its search document.
 		if (target.kind === 'draft' && target.uploadId)
 			await tx.execute(sql`DELETE FROM resources WHERE id = ${target.uploadId}::uuid AND stored_object_id = ${target.uploadId}::uuid`);
+		if (resource.pdfObjectId)
+			await tx.execute(sql`
+				UPDATE stored_objects SET status = 'ready', updated_at = NOW()
+				WHERE id = ${resource.pdfObjectId}::uuid AND status = 'pending'
+				  AND EXISTS (SELECT 1 FROM resources WHERE pdf_object_id = ${resource.pdfObjectId}::uuid)
+			`);
 		const stored = written ?? claim.root!;
 		// Whether content translates automatically depends on who asked, which fulfilling the requests just recorded.
 		const synced = await syncDerivations(
@@ -498,7 +503,6 @@ async function claimRow(
 	resource: HostedResource,
 	contentLength: number,
 	target: ResourcePersistenceTarget,
-	blobExists: (contentHash: string) => Promise<boolean>,
 ): Promise<RowClaim> {
 	const identities = [
 		{ normalizedUrl: resource.normalizedUrl, identifiers: resource.resourceIdentifiers },
@@ -511,10 +515,12 @@ async function claimRow(
 		]),
 		...resource.creators.flatMap(({ account }) => (account ? [`${ACCOUNT_LOCK}${account.platform}:${account.id}`] : [])),
 	]);
-	if (resource.pdfHash) {
-		// Web purges a blob only while holding this lock and finding no Resource that reads it.
-		await tx.execute(sql`SELECT pg_advisory_xact_lock(${BLOB_LOCK_NAMESPACE}, hashtext(${blobKey(resource.pdfHash)}))`);
-		if (!(await blobExists(resource.pdfHash))) throw new NonRetryableError('Stored PDF was purged before its Resource committed');
+	if (resource.pdfObjectId) {
+		// A PDF is swept only once it is `deleting`, which the sweep sets on a pending one under this row lock.
+		const pdf = await tx.execute(
+			sql`SELECT id FROM stored_objects WHERE id = ${resource.pdfObjectId}::uuid AND status <> 'deleting' FOR UPDATE`,
+		);
+		if (!pdf.rows.length) throw new NonRetryableError('Stored PDF was purged before its Resource committed');
 	}
 	const uploadId = target.kind === 'upload' ? target.objectId : target.kind === 'draft' ? target.uploadId : undefined;
 	if (uploadId) {
@@ -584,8 +590,10 @@ async function writeOriginal(
 				ON CONFLICT (scheme, value) DO NOTHING
 			`);
 		// A kept full text without a PDF of its own, such as arXiv HTML, still gains a copy of about its length for the PDF view.
-		if (resource.pdfHash && content.length >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO)
-			await tx.execute(sql`UPDATE resources SET pdf_hash = ${resource.pdfHash} WHERE id = ${resourceId}::uuid AND pdf_hash IS NULL`);
+		if (resource.pdfObjectId && content.length >= root.originalChars * MIN_REACQUIRED_CONTENT_RATIO)
+			await tx.execute(
+				sql`UPDATE resources SET pdf_object_id = ${resource.pdfObjectId}::uuid WHERE id = ${resourceId}::uuid AND pdf_object_id IS NULL`,
+			);
 	}
 	return null;
 }
@@ -597,20 +605,21 @@ async function writeOriginal(
 export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: string): Promise<AcquisitionInput> {
 	const { rows } = await db.execute<{
 		url: string | null;
-		pdfHash: string | null;
 		identifiers: unknown;
 		kind: ResourceKind;
 		fileType: string | null;
 		storedObjectId: string | null;
-		storedHash: string | null;
 		storedFileName: string | null;
 		addedLang: string | null;
+		pdfObjectId: string | null;
+		pdfHash: string | null;
+		pdfFileName: string | null;
 	}>(sql`
-		SELECT resource.url, resource.pdf_hash AS "pdfHash", resource.kind, resource.file_type AS "fileType",
-			resource.stored_object_id::text AS "storedObjectId",
-			stored.content_hash AS "storedHash",
+		SELECT resource.url, resource.kind, resource.file_type AS "fileType",
+			stored.id::text AS "storedObjectId",
 			stored.file_name AS "storedFileName",
 			(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id) AS "addedLang",
+			pdf.id::text AS "pdfObjectId", pdf.content_hash AS "pdfHash", pdf.file_name AS "pdfFileName",
 			COALESCE((
 				SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
 					ORDER BY scheme, preferred DESC, value)
@@ -619,41 +628,51 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 			), '[]'::jsonb) AS identifiers
 		FROM resources resource
 		LEFT JOIN stored_objects stored ON stored.id = resource.stored_object_id AND stored.status = 'ready'
+		LEFT JOIN stored_objects pdf ON pdf.id = resource.pdf_object_id AND pdf.status = 'ready'
 		WHERE resource.id = ${resourceId}::uuid
 	`);
 	const stored = rows[0];
 	if (!stored) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
-	if (stored.kind === 'image' && stored.storedHash && stored.fileType)
-		return { kind: 'storedImage', image: { contentHash: stored.storedHash, mediaType: stored.fileType, lang: stored.addedLang } };
-	if (stored.storedObjectId && stored.storedHash && stored.fileType === PDF_MIME && !stored.url) {
-		return {
-			kind: 'storedPdf',
-			objectId: stored.storedObjectId,
-			pdf: { contentHash: stored.storedHash, fileName: stored.storedFileName },
-		};
-	}
+	if (stored.kind === 'image' && stored.storedObjectId && stored.fileType)
+		return { kind: 'storedImage', image: { objectId: stored.storedObjectId, mediaType: stored.fileType, lang: stored.addedLang } };
+	const pdf =
+		stored.pdfObjectId && stored.pdfHash
+			? { objectId: stored.pdfObjectId, contentHash: stored.pdfHash, fileName: stored.pdfFileName }
+			: null;
+	if (stored.storedObjectId && pdf && !stored.url) return { kind: 'storedPdf', pdf };
 	const url = ResourceUrlSchema.safeParse(stored.url).data;
 	if (!url) throw new NonRetryableError(`Resource ${resourceId} has no valid external HTTP URL and cannot be reacquired`);
-	const { pdfHash } = stored;
 	return {
 		kind: 'url',
 		url,
 		identifiers: ResourceIdentifiersSchema.parse(stored.identifiers),
-		...(pdfHash ? { storedPdfHash: pdfHash } : {}),
+		...(pdf ? { storedPdf: pdf } : {}),
 	};
 }
 
-/** The stored PDF of a paper or a document, its own or the upload it is; null for one only linked. */
-export async function loadPaperPdfHash(db: NodePgDatabase, resourceId: string) {
-	const { rows } = await db.execute<{ pdfHash: string | null }>(sql`
-		SELECT
-			COALESCE(resource.pdf_hash, (
-				SELECT stored.content_hash FROM stored_objects stored
-				WHERE stored.id = resource.stored_object_id AND stored.status = 'ready' AND stored.media_type = ${PDF_MIME}
-			)) AS "pdfHash"
-		FROM resources resource WHERE resource.id = ${resourceId}::uuid AND resource.kind IN ('paper', 'document')
+/** The stored PDF a paper or a document reads as; null for one only linked. */
+export async function loadPaperPdfObject(db: NodePgDatabase, resourceId: string) {
+	const { rows } = await db.execute<{ pdfObjectId: string | null }>(sql`
+		SELECT pdf_object_id::text AS "pdfObjectId"
+		FROM resources WHERE id = ${resourceId}::uuid AND kind IN ('paper', 'document')
 	`);
-	return rows[0]?.pdfHash ?? null;
+	return rows[0]?.pdfObjectId ?? null;
+}
+
+/**
+ * Records a PDF Core fetched, before its bytes are put: no user owns it, and it stays pending until the Resource that
+ * reads it publishes it.
+ */
+export async function beginFetchedPdf(
+	db: NodePgDatabase,
+	pdf: Readonly<{ fileName: string | null; byteSize: number; contentHash: string }>,
+): Promise<string> {
+	const id = crypto.randomUUID();
+	await db.execute(sql`
+		INSERT INTO stored_objects (id, user_id, key, origin, status, file_name, media_type, byte_size, content_hash)
+		VALUES (${id}::uuid, NULL, ${objectKey(id)}, 'fetched', 'pending', ${pdf.fileName}, ${PDF_MIME}, ${pdf.byteSize}, ${pdf.contentHash})
+	`);
+	return id;
 }
 
 export async function writePaperPage(

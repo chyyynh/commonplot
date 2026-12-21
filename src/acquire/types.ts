@@ -37,8 +37,8 @@ export type AcquiredResource = {
 	creators?: ResourceCreator[];
 	kindMetadata?: ResourceKindMetadata;
 	fileType?: string | null;
-	/** The stored PDF a PDF representation was read from, by SHA-256. */
-	pdfHash?: string;
+	/** The stored object a PDF representation was read from, which the Resource reads as its PDF. */
+	pdfObjectId?: string;
 	previewImageUrl?: string | null;
 	previewImageWidth?: number | null;
 	previewImageHeight?: number | null;
@@ -69,11 +69,11 @@ export type ExtractionResult =
 /** Hints a source monitor already resolved for a draft. */
 export type SourceHints = Readonly<{ publishedDate?: string }>;
 
-/** A PDF upload as Web describes it; its bytes live under `blobKey(contentHash)`. */
-export type StoredPdf = Readonly<{ contentHash: string; fileName: string | null }>;
+/** A stored PDF, kept under `objectKey(objectId)`; `contentHash` is the SHA-256 of its bytes. */
+export type StoredPdf = Readonly<{ objectId: string; contentHash: string; fileName: string | null }>;
 
-/** An uploaded image; its bytes live under `blobKey(contentHash)`. Its caption is written in `lang`, its uploader's language. */
-export type StoredImage = Readonly<{ contentHash: string; mediaType: string; lang: string | null }>;
+/** An uploaded image, kept under `objectKey(objectId)`. Its caption is written in `lang`, its uploader's language. */
+export type StoredImage = Readonly<{ objectId: string; mediaType: string; lang: string | null }>;
 
 /** Everything acquisition needs, resolved before any adapter runs. */
 export type AcquisitionInput = Readonly<
@@ -81,10 +81,10 @@ export type AcquisitionInput = Readonly<
 			kind: 'url';
 			url: string;
 			identifiers?: ResourceIdentifier[];
-			/** The PDF a stored paper already keeps, by its bytes: a reacquisition reads it before the paper's web page. */
-			storedPdfHash?: string;
+			/** The PDF a stored paper already reads as: a reacquisition reads it before the paper's web page. */
+			storedPdf?: StoredPdf;
 			sourceHints?: SourceHints;
 	  }
-	| { kind: 'storedPdf'; objectId: string; pdf: StoredPdf }
+	| { kind: 'storedPdf'; pdf: StoredPdf }
 	| { kind: 'storedImage'; image: StoredImage }
 >;

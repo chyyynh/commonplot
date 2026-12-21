@@ -411,11 +411,11 @@ export async function stageWebAcquisition(
 	step: WorkflowStep,
 	url: string,
 ): Promise<Extract<ExtractionResult, { outcome: 'redirect' | 'document' }>> {
-	const acquired = await stepJson(step, 'acquire-web-v22', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
+	const acquired = await stepJson(step, 'acquire-web-v23', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
 		acquireWebResource(env, url),
 	);
 	if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect };
 	// A stored PDF reads on as a document.
-	const document = 'inputContentHash' in acquired ? await stagePdfDocument(env, step, acquired) : acquired;
+	const document = 'objectId' in acquired ? await stagePdfDocument(env, step, acquired) : acquired;
 	return { outcome: 'document', document };
 }

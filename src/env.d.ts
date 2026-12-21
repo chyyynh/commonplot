@@ -10,7 +10,7 @@ declare global {
 	/** What Core calls on Web's `DomainRpc` binding; Web's `DomainRpc` implements this to keep signatures locked. */
 	interface CoreAppRpc {
 		saveImportedResources(requestIds: string[]): Promise<void>;
-		verifyStoredBlobProcessing(objectId: string, requestId: string): Promise<StoredPdf | null>;
+		verifyStoredBlobProcessing(objectId: string, requestId: string): Promise<Omit<StoredPdf, 'objectId'> | null>;
 	}
 	/** Inferred from Core's config, not `Cloudflare.Env`: Web's program also type-checks this code. */
 	type CoreEnv = Omit<CoreBindings, 'APP' | 'CORPUS_VECTORS'> & {
