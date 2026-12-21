@@ -320,7 +320,6 @@ export async function admitRequests(db: NodePgDatabase, requests: readonly Resou
  */
 export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string, drafts: SourceResourceDraft[]) {
 	const seen = new Set<string>();
-	let skipped = 0;
 	const targets = drafts.flatMap((draft, index) => {
 		const parsed = SourceResourceDraftSchema.safeParse(draft);
 		if (parsed.success) {
@@ -331,7 +330,6 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 			seen.add(key);
 			return [{ url, key, target: { ...parsed.data, kind: 'draft' as const } }];
 		}
-		skipped++;
 		console.warn({
 			tag: 'MONITOR',
 			msg: 'Invalid monitor draft skipped',
@@ -370,12 +368,10 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 				AS incoming(key text, url text, resource_id uuid)
 			ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO NOTHING
 		`);
-	const leads = await admitRequests(
+	await admitRequests(
 		db,
 		fresh.flatMap(({ target }, index) => (known[index]!.resourceId ? [] : [{ requester: 'monitor' as const, monitorId, target }])),
 	);
-	const requested = fresh.length - known.filter(({ resourceId }) => resourceId).length;
-	return { created: leads.length, deduplicated: drafts.length - skipped - requested, skipped };
 }
 
 /**

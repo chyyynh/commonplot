@@ -585,15 +585,7 @@ async function translateDurableBatch(
  * once, and one it still cannot translate stays in its source language. Undefined when nothing is translatable.
  */
 export async function translateContent(document: TranslationDocument, lang: ContentTranslationLang, env: CoreEnv, step: WorkflowStep) {
-	const { id: resourceId } = document;
 	const plan = planTranslation(document.tree, document.title, MAX_BATCH_CHARACTERS);
-	console.info({
-		tag: 'RESOURCE_TRANSLATION',
-		event: 'translation_planned',
-		batch_count: plan.batches.length,
-		resource_id: resourceId,
-		segment_count: plan.segments.length,
-	});
 	if (!plan.segments.length) return undefined;
 	// The first failure stops queued batches; in-flight ones drain before it is raised.
 	const limit = pLimit({ concurrency: TRANSLATION_CONCURRENCY, rejectOnClear: true });
@@ -617,13 +609,6 @@ export async function translateContent(document: TranslationDocument, lang: Cont
 		{},
 		...outcomes.map((outcome) => (outcome.status === 'fulfilled' ? outcome.value : {})),
 	);
-	console.info({
-		tag: 'RESOURCE_TRANSLATION',
-		event: 'translation_compiled',
-		resource_id: resourceId,
-		// What the model wrote, in segment text.
-		translated_characters: Object.values(translations).join('').length,
-	});
 	return {
 		title: plan.hasTitle ? translations[TITLE_SEGMENT_ID]?.trim() || null : null,
 		tree: compileTranslation(plan, translations),

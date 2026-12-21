@@ -705,7 +705,6 @@ export async function extractResourceEntities(
 	env: CoreEnv,
 	processingId: string,
 ): Promise<ResourceEntity[]> {
-	const startedAt = performance.now();
 	const text = `${resource.title ?? ''}\n${resource.content}`.trim().slice(0, ENTITY_TEXT_MAX_LENGTH);
 	if (!text) return [];
 	const chunks = await Promise.all(textChunks(text).map((chunk) => findNames(chunk, env)));
@@ -717,7 +716,6 @@ export async function extractResourceEntities(
 		tag: 'AI',
 		event: 'entities_completed',
 		processing_id: processingId,
-		latency_ms: Math.round(performance.now() - startedAt),
 		names: spans.size,
 		known_names: known,
 		questions: link.questions,

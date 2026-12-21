@@ -145,8 +145,6 @@ async function servedThumbnail(urls: readonly string[]): Promise<string | null> 
 }
 
 async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
-	console.info({ tag: 'YOUTUBE', msg: 'Fetching video', videoId });
-
 	const videoData = await fetchYouTubeApi('videos', videoId, 'snippet,contentDetails', youtubeApiKey, YouTubeVideosResponseSchema);
 
 	if (!videoData.items?.length) throw new NonRetryableError(`YouTube video ${videoId} was not found`);
@@ -163,8 +161,6 @@ async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
 		servedThumbnail(snippet.thumbnails),
 	]);
 	const channelTitle = snippet.channelTitle.trim();
-
-	console.info({ tag: 'YOUTUBE', msg: 'Video fetched', title: snippet.title });
 
 	return {
 		kind: 'video',

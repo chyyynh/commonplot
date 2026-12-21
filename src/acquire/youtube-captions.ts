@@ -217,7 +217,6 @@ export async function fetchYouTubeCaptions(videoId: string, audioLanguage: strin
 		});
 		if (decided?.result.status === 'fetched') {
 			const { cues, language } = decided.result;
-			console.info({ tag: 'YOUTUBE', msg: 'Captions fetched', videoId, attempt: decided.attempt, count: cues.length, language });
 			return { cues, language };
 		}
 		if (decided?.result.status === 'unavailable') {

@@ -31,7 +31,6 @@ const HackerNewsItemSchema = z.object({
  * never read.
  */
 async function scrapeHackerNews(itemId: string): Promise<PlatformResource | { redirect: string; extraKeys: readonly ExtraResourceKey[] }> {
-	console.info({ tag: 'HN', msg: 'Fetching item', itemId });
 	const item = await fetchJson(`${HN_ITEM_API}/${itemId}.json`, HackerNewsItemSchema.nullable(), {
 		label: 'Hacker News item',
 		timeoutMs: 15_000,

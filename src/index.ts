@@ -29,9 +29,7 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return new Response('Not found', { status: 404 });
 	}
 
-	override scheduled(event: ScheduledController): void {
-		console.info({ tag: 'CORE', msg: 'Scheduled', cron: event.cron });
-
+	override scheduled(_event: ScheduledController): void {
 		// Each monitor keeps its own next check, so one cron serves every kind.
 		const jobs = { runMonitors, sweepDerivations, reconcileRequests, matchEntities };
 		this.ctx.waitUntil(
