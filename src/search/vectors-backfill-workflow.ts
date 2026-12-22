@@ -8,7 +8,7 @@ const PAGE_SIZE = 100;
 const PAGE_INTERVAL = '30 seconds';
 const PAGE_STEP_OPTIONS = { retries: { limit: 5, delay: '10 seconds', backoff: 'exponential' }, timeout: '60 seconds' } as const;
 
-/** Queues every searchable Resource in UUID order, a page per step, for the sync queue's consumer to write its vectors. */
+/** Queues every searchable Resource in UUID order, a page per step, for the sync queue's consumer to write its vectors and words. */
 export class CorpusVectorsBackfillWorkflow extends WorkflowEntrypoint<CoreEnv> {
 	async run(_event: WorkflowEvent<unknown>, step: WorkflowStep) {
 		let cursor: string | null = null;

@@ -12,146 +12,161 @@
 
 </div>
 
-一個 Cloudflare Worker，把連結、訂閱來源和上傳的 PDF 變成可閱讀的
-Resource：抓取並解析內容，認出它是什麼（論文的 DOI、影片的頻道、貼文的作者），
-寫進 Postgres，再產生摘要、entity、翻譯和搜尋向量。
+一個 Cloudflare Worker，把連結、訂閱來源和上傳的檔案變成可閱讀的 Resource。
+它讀取來源，認出那是什麼（論文的 DOI、影片的頻道、貼文的作者），把內容以文件樹
+存進 Postgres，再產生以它為基礎的東西：entity、翻譯、搜尋向量和朗讀語音。
 
 這個 repo 也放了給 Claude 用的 [commonplot plugin](plugins/commonplot)。
 
 ## 來源
 
-| 輸入 | 怎麼取得 |
+| 輸入 | 怎麼讀 |
 | --- | --- |
-| 網頁 | 抓取、跟隨轉址，把正文轉成文件樹；回應是 PDF 就交給 PDF parser |
-| PDF（連結或上傳） | Mistral OCR 取出正文、表格、公式、圖框和參考文獻；小型 Cloudflare Container（pdf.js）畫出圖；第一頁的識別碼透過 OpenAlex 或 Crossref 確認 |
-| 論文 | DOI、arXiv 或 OpenAlex 識別碼 → OpenAlex 書目；全文來自 arXiv 的 PDF 或開放取用 PDF；參考文獻到 Crossref 查 |
-| X / Twitter | FxTwitter：貼文或長文、媒體，以及它分享的連結 |
-| YouTube | 影片資料、字幕與章節 |
-| Hacker News | 主文或留言本身的文字 |
-| LessWrong | 用 GraphQL 取得文章 Markdown |
-| RSS / Atom / JSON Feed | 每一則都當成一個連結進來 |
+| 網頁 | 抓取後用 Defuddle 取出正文；回應 403 或抓回來是空的，就改用無頭瀏覽器開 |
+| PDF（連結或上傳） | Mistral OCR 讀出正文、表格、公式和參考文獻；小型 container（pdf.js）畫出圖和封面 |
+| 論文 | 用 DOI、arXiv 或 OpenAlex 識別碼找到，或用 PDF、網頁上印的資訊去查；書目來自 OpenAlex，查不到就用 doi.org；內容讀自 PDF：手上那份、arXiv 的，或 OpenAlex 的 |
+| 上傳的圖片 | 由模型描述畫面，並抄下圖中的文字 |
+| X | 貼文或長文，連同媒體和引用的貼文，來自 FxTwitter |
+| YouTube | Data API 的影片資料、說明欄裡的章節，以及字幕 |
+| Hacker News | 分享連結的主題會讀它連到的網頁；純文字主題讀它自己的內容。底下的留言不讀 |
+| LessWrong | 用 GraphQL 取得文章的 Markdown |
+| Discourse | 主題的第一篇，不含回覆 |
+
+monitor 會自動帶進新內容，來源是 RSS、Atom、JSON Feed、YouTube 頻道和 X 帳號。
 
 ## 運作方式
 
 ```mermaid
-flowchart LR
-  subgraph entry["入口"]
-    cron["每 5 分鐘的 cron<br/>到期的 monitor：<br/>feed、YouTube、X"]
-    web["Web（service RPC）<br/>匯入連結或<br/>上傳的 PDF"]
-    resync["resyncResource"]
+flowchart TD
+  monitors["Monitor<br/>由 cron 檢查"] --> admit
+  web["App<br/>連結或上傳的檔案"] --> admit
+  resync["Resync<br/>已有的 Resource"] --> admit
+
+  admit["admitRequests<br/>同一個目標只跑一次"] --> acquire
+
+  subgraph run["ResourceProcessingV2Workflow"]
+    acquire["讀取來源"] --> judge["判斷內容、存好圖片"]
+    judge --> write["寫入 Resource<br/>和還沒做的工作"]
   end
 
-  admit["admitRequests<br/>每個要求一列 resource_requests；<br/>同一個目標只抓一次，<br/>其他要求等它"]
-
-  subgraph wf["ResourceProcessingV2Workflow"]
-    direction TB
-    acquire["抓取與辨識<br/>平台 adapter"]
-    commit["同一個 transaction：<br/>原文、識別碼、連結、<br/>待做的衍生資料"]
-    derive["摘要卡片與 entity"]
-    acquire --> commit --> derive
-  end
-
-  pg[("Postgres")]
-  queue["resource-search-sync<br/>Queue + DLQ"]
-  vec[("Vectorize<br/>bge-m3")]
-  tr["ResourceDerivationWorkflow"]
-  app["Web：替提出要求的<br/>使用者存好 Resource"]
-
-  sweep["同一個 cron：<br/>卡住的要求、<br/>到期的衍生資料、<br/>entity 比對"]
-  dw["ResourceDerivationWorkflow"]
-  reader["Web：讀者要求翻譯"]
-
-  cron --> admit
-  web --> admit
-  resync -.-> admit
-  admit --> wf
-  commit --> pg
-  derive --> pg
-  wf --> queue --> vec
-  wf --> tr
-  wf --> app
-  wf -. "連到的主題<br/>（貼文分享的文章）" .-> admit
-  reader --> tr
-  sweep --> wf
-  sweep --> dw --> pg
+  judge -. "monitor 帶來、<br/>品質太低的內容" .-> rejected["不收"]
+  write --> pg[("Postgres")]
+  write --> entities["Entity"]
+  write --> translations["翻譯"]
+  write --> queue["搜尋向量<br/>Queue → Vectorize"]
+  write --> file["App 替匯入的人<br/>存好"]
 ```
 
-- **只有一個收件口。** monitor、使用者匯入、resync 和連到的主題都經過
-  `admitRequests`。同一個目標的要求共用一次抓取；每個步驟會自己重試，
-  還是失敗就不再抓。
-- **先寫原文。** Workflow 在同一個 transaction 寫入原文和它需要的衍生資料，
-  所以寫好的 Resource 一定記著還有哪些待做。衍生資料失敗會記 `retry_at`，
-  cron 再用 `ResourceDerivationWorkflow` 補做。
-- **後續工作各自獨立。** 搜尋向量走 Queue，翻譯有自己的 Workflow，論文的參考文獻查
-  Crossref。其中一個失敗，不會影響 Resource 本身或其他工作。
-- 每次處理都會記一行 `ingest_run` log，包含結果和每一步的耗時。
+1. **收件。** 所有要求都經過 `admitRequests`，要同一個東西的要求共用一次處理。
+   每個步驟會自己重試；整次處理還是失敗，就不再重來。
+2. **讀取。** 由 `src/acquire/index.ts` 裡第一個認得網址的 extractor 讀取，都不認得就當成網頁。
+3. **判斷。** 只呼叫一次分類模型 Jev，問完所有選擇題：這是哪種頁面、什麼語言、
+   哪些段落是網站加在文章前後的；如果是 monitor 帶來的，再問值不值得留。
+4. **寫入。** 同一個 transaction 存好內容、識別碼、連結，並為每件要做的 entity 或翻譯
+   記一列，處理中途中斷也不會漏掉。
+5. **後續。** entity、翻譯、搜尋向量和存檔各自進行，其中一個失敗，不影響 Resource 和其他工作。
+
+貼文或 linkpost 分享的內容如果已經是 Resource，就會連過去；還不是的話，不會自動帶進來。
+
+**每五分鐘**，cron 會檢查到期的 monitor、重跑失敗或中斷的 entity 與翻譯（最多五次）、
+結束太久沒動靜的要求，並合併其實是同一個的 entity。
+
+**有人需要時**，app 透過 service RPC（`src/index.ts`）請 Core 翻譯 Resource、朗讀一段文字、
+搜尋，或找出與某個 Resource 或讀者興趣相近的內容。Core 不管方案和計費，
+誰可以用由 app 決定。
+
+翻譯支援繁體中文、英文和日文。只有 monitor 帶來的內容會自動翻譯，而且只翻成繁體中文。
+
+## 模型
+
+| 工作 | 模型 | 經由 |
+| --- | --- | --- |
+| 翻譯、讀圖 | DeepSeek Flash | AI Gateway 上的 OpenRouter |
+| 朗讀 | Grok Voice TTS | AI Gateway 上的 OpenRouter |
+| 選擇題 | Jev | AI Gateway |
+| 搜尋向量 | bge-m3 | Workers AI |
+| 找出名稱 | GLiNER 2.5 | Fastino |
+| PDF | Mistral OCR | Mistral |
+
+模型名稱寫在呼叫它的程式裡。門檻值是用特定版本量出來的，改 Jev 的問題或模型時要重新量；
+品質那一題可以用 `scripts/quality-eval.mjs` 量。
 
 ## 目錄
 
-`src/` 分層，每個目錄只 import 上面幾層。
-
 ```
 src/
-├── contracts/   schema 與純規則：resource 身分、kind、語言、Markdown
-├── services/    外部系統：AI Gateway、Jev、Crossref、Images、Mistral OCR、PDF 繪圖、YouTube 字幕
-├── judge/       問 Jev 的三件事：這份文件是什麼、什麼語言、品質如何
-├── adapters/    每個平台一個檔案，只負責抓取，不碰資料庫
-├── store/       所有 SQL：要求、resource、衍生資料、翻譯、實體、參考文獻、monitor
-├── workflows/   處理、衍生資料、翻譯、實體、參考文獻、論文首頁、收件
-├── monitors/    feed 和 X 的 monitor 與排程
-├── search/      corpus 向量、Queue consumer、檢索、回填
-└── index.ts     service RPC、cron 與 Queue 的進入點
+├── index.ts     app 能呼叫的功能、cron 和 Queue
+├── contracts/   schema 與純規則，app 的程式也會 import：kind、URL、Markdown、語言
+├── acquire/     每個來源一個檔案；paper/ 找出論文與書目，pdf/ 讀 PDF 和畫圖
+├── judge/       問 Jev 的問題
+├── ingest/      要求，以及把要求變成 Resource 的 Workflow
+├── derive/      entity、翻譯和朗讀
+├── monitors/    feed、YouTube 頻道和 X 帳號
+├── search/      向量、Queue consumer、檢索和回填
+├── store/       資料庫連線，以及 Resource 的寫入和查找
+└── lib/         模型呼叫、抓網頁、存圖片、有上限的 HTTP、步驟重試
+containers/
+└── pdf-render/  畫出 PDF 的圖和封面
+scripts/         對真的資料庫做檢查
 ```
 
-### 新增一個平台
+`contracts/` 不 import `src/` 的其他部分。
 
-1. 在 `src/adapters/` 寫一個 adapter，把平台的資料轉成共用的 acquired-resource 格式。
-2. 加上它的身分：URL 格式在 `src/contracts/resource-url.ts`，`kind` 和 `platform` 在
-   `src/contracts/resource-kinds.ts`，資料庫也加對應的 constraint。
-3. 如果新內容不是透過 feed 取得，再到 `src/monitors/` 加一個 monitor，並在
-   `src/contracts/monitors.ts` 加上它的 kind。
+### 新增一個來源
 
-Workflow、寫入和後續工作都不用改。
+1. 在 `src/acquire/` 寫一個 extractor，加進 `src/acquire/index.ts` 的 `URL_EXTRACTORS`。
+   它回傳 `types.ts` 裡的 `AcquiredResource` 或 `PlatformResource`。
+2. 如果來源的內容有自己的 id，把平台名稱加進 `src/contracts/resource-kinds.ts`，
+   網址格式加進 `src/contracts/resource-url.ts`，資料庫的 CHECK constraint 也要加上這個名稱。
+3. 如果新內容沒有 feed 可以訂閱，在 `src/monitors/` 加一個 monitor，
+   並在 `src/contracts/monitors.ts` 加上它的 kind。
+
+判斷、寫入和後續工作都不用改。
+
+### 開發
+
+- 用 `pnpm run typecheck` 檢查型別。`pnpm lint` 需要的共用設定只在 commonplot 自己的 repo 裡。
+- `scripts/check-sql-schema.mjs` 拿跑過 migration 的資料庫，檢查每一句 SQL 能不能執行；
+  `scripts/check-persist-replay.mjs` 確認寫兩次和寫一次的結果相同。兩個都要給 `DATABASE_URL`。
+- Workflow 重跑時，做完的步驟會直接用存下來的結果。步驟的回傳格式改了，
+  就把步驟名稱的版本加一（`…-v2` 改成 `…-v3`）。
+- 每次處理會記一行 `ingest_run` log，包含結果和每一步的耗時。
 
 ## 自架
 
-需要 Cloudflare 帳號、PostgreSQL，以及 Docker（部署時會建 PDF 繪圖的 container）。
-資料庫的 schema 和 migration 屬於 commonplot app，沒有公開。
+Core 是 commonplot 的一部分，不能單獨運作。資料庫的 schema、migration 和 app 都沒有公開，
+所以要自己補上：SQL 用到的資料表，以及一個有 `DomainRpc` entrypoint 的 Worker，
+裡面提供 `saveImportedResources(requestIds)`。
 
-1. **Hyperdrive** 指向你的資料庫，把 id 填進 `cloudflare.config.ts`。
-   ```bash
-   pnpm exec cf hyperdrive create --body '{"name":"commonplot-db","origin":{"scheme":"postgres","host":"…","port":5432,"database":"…","user":"…","password":"…"}}'
-   ```
-2. **Secrets**
+另外需要 Cloudflare 帳號、PostgreSQL 和 Docker（部署時用來建 container）。
+
+1. **建立 `cloudflare.config.ts` 用到的資源**，並換成你自己的名稱和 id：
+   - 指向你資料庫的 Hyperdrive
+     ```bash
+     pnpm exec cf hyperdrive create --body '{"name":"commonplot-db","origin":{"scheme":"postgres","host":"…","port":5432,"database":"…","user":"…","password":"…"}}'
+     ```
+   - R2 bucket，以及搜尋用的 Queue 和它的 dead-letter Queue
+   - 給 bge-m3 用的 Vectorize index（1024 維、cosine），並在寫入任何向量之前，先建好
+     `role`、`kind`、`published_at` 的 metadata index（[runbook](CORPUS_VECTORS_RUNBOOK.md)）
+   - 兩個 AI Gateway：`core-ingest`，以及存了你的 OpenRouter key 的 `product-ai`
+2. **設定 secret**
    ```bash
    pnpm exec cf workers secrets update <NAME> --worker newsence-core --type secret_text --text <value>
    ```
-3. **部署。** Workflow、Queue 和 container 都依 `cloudflare.config.ts` 建立。
+
+   | Secret | 用途 |
+   | --- | --- |
+   | `MISTRAL_API_KEY` | 讀 PDF，按頁計費 |
+   | `OPENALEX_API_KEY` | 論文的書目、參考文獻和 PDF |
+   | `YOUTUBE_API_KEY` | 影片資料 |
+   | `FASTINO_API_KEY` | 找出 entity 的名稱 |
+3. **部署**
    ```bash
    pnpm install
    pnpm exec cf deploy
    ```
 
-本機用 `pnpm dev` 執行，再用 `curl "localhost:8787/__scheduled?cron=*/5+*+*+*+*"` 手動跑一次 cron。
-
-| Secret | 用途 |
-| --- | --- |
-| `YOUTUBE_API_KEY` | YouTube 資料與頻道 monitor |
-| `OPENALEX_API_KEY` | 論文書目與開放取用全文 |
-| `MISTRAL_API_KEY` | 讀取每份 PDF（Mistral OCR，按頁計費） |
-| `FASTINO_API_KEY` | entity 擷取 |
-
-| Binding | 用途 |
-| --- | --- |
-| `HYPERDRIVE` | Postgres |
-| `R2` | 上傳的 PDF、解析結果與圖片裁切 |
-| `AI` | AI Gateway（摘要、翻譯）與 Workers AI embedding |
-| `IMAGES` | 預覽圖與頭像 |
-| `CORPUS_VECTORS` | 搜尋與相關 Resource 用的 Vectorize index（[runbook](CORPUS_VECTORS_RUNBOOK.md)） |
-| `RESOURCE_SEARCH_SYNC_QUEUE` | 每次寫入後同步向量 |
-| `APP` | commonplot app 的 `DomainRpc`，用來替使用者存好匯入的 Resource |
-
-改完用 `pnpm lint` 和 `pnpm run typecheck` 檢查。
+在本機執行用 `pnpm dev`。
 
 ## 在 Claude 或 ChatGPT 裡使用 commonplot
 

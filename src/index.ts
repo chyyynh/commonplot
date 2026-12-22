@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { ResourceImportDispatchSchema } from './contracts/processing-target';
+import type { ResourceKind } from './contracts/resource-kinds';
 import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
 import { MAX_CLIP_CHARACTERS, SPEECH_LANGUAGE, speechClipName } from './contracts/speech';
 import { matchEntities } from './derive/entities';
@@ -12,8 +13,8 @@ import type {} from './env';
 import { admitRequests, reconcileRequests } from './ingest/requests';
 import { deleteOwnedImages } from './lib/image-rehosting';
 import { runMonitors } from './monitors';
-import { nearCorpusResources, nearInterest, type PublicResourceSearchInput, searchPublicResources } from './search/search-index';
-import { consumeSearchSyncBatch } from './search/sync-consumer';
+import { consumeSearchSyncBatch } from './search/corpus-vectors';
+import { search, type SearchInput } from './search/search';
 import { withCoreDb } from './store/db';
 import { deleteResource, findResourcesByUrls } from './store/resources';
 
@@ -135,18 +136,36 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return speak(this.env, speechClipName(words, spoken), words, spoken);
 	}
 
-	/** Ranked corpus candidates with matched passages; the app Worker authoritatively filters and hydrates them. */
-	searchCorpus(input: PublicResourceSearchInput) {
-		return searchPublicResources(this.env, input);
+	/** The public corpus nearest some words (`text`) or some Resources (`like`); the app Worker filters and hydrates it. */
+	search(input: SearchInput) {
+		return search(this.env, input);
 	}
 
-	/** The corpus nearest a Resource in meaning, each with its similarity; the app Worker filters and ranks them. */
-	nearCorpusResources(resourceId: string) {
-		return nearCorpusResources(this.env, z.uuid().parse(resourceId));
+	// What Web called before `search`, in the shapes and score scales it expects. Core deploys first, so they stay for
+	// the release that adds `search`; delete them in the next one.
+
+	async searchCorpus({ query, limit, filters }: OldTextSearch) {
+		const hits = await search(this.env, { text: query, limit, kind: filters?.kinds?.[0], publishedAfter: filters?.publishedAfter });
+		return hits.map(({ id, passages }) => ({ id, passages }));
 	}
 
-	/** Recent corpus publications nearest a reader's weighted items, each with its similarity; Web owns whose items they are. */
-	nearInterest(input: Parameters<typeof nearInterest>[1]) {
-		return nearInterest(this.env, input);
+	async nearCorpusResources(resourceId: string) {
+		const hits = await search(this.env, { like: [{ id: resourceId, weight: 1 }], limit: 50 });
+		return hits.map(({ id, score }) => ({ id, similarity: score * 0.956 }));
+	}
+
+	async nearInterest({ items, limit = 50, publishedAfter, publishedBefore, maxClusters }: OldInterestSearch) {
+		const like = items.map(({ resourceId, weight }) => ({ id: resourceId, weight }));
+		const hits = await search(this.env, { like, limit, publishedAfter, publishedBefore, maxClusters });
+		return hits.map(({ id, score }) => ({ id, similarity: score * 0.872 }));
 	}
 }
+
+type OldTextSearch = { query: string; limit: number; filters?: { publishedAfter?: Date; kinds?: ResourceKind[] } };
+type OldInterestSearch = {
+	items: Array<{ resourceId: string; weight: number }>;
+	publishedAfter: Date;
+	publishedBefore?: Date;
+	maxClusters?: number;
+	limit?: number;
+};

@@ -1,23 +1,37 @@
+import { inArray, sql } from 'drizzle-orm';
+import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import type { Root } from 'mdast';
+import { visit } from 'unist-util-visit';
+import { z } from 'zod';
+import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
+import { stringifyMarkdown } from '../contracts/markdown';
 import { RESOURCE_KINDS, type ResourceKind } from '../contracts/resource-kinds';
 import { coreGatewayOptions } from '../lib/ai-model';
+import { errorMessage } from '../lib/response';
+import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
+import { type ResourceWords, writeResourceWords } from './words';
 
-export type SearchDocument = {
+type SearchDocument = {
 	id: string;
 	kind: ResourceKind;
 	original_lang: string;
 	published_at: string | null;
 	source: string | null;
 	translations: Array<{ lang: string; title: string | null; summary: string | null; content: string | null }>;
+	/** All of the original's text, unlike the opening `content` the vectors read. */
+	body: string;
 };
 
 export const vectorResourceId = (vectorId: string) => vectorId.slice(0, vectorId.indexOf(':'));
 
-// Postgres is canonical; CORPUS_VECTORS is its derived index. Every searchable Resource has one document vector
-// `<id>:d` (title, source, summaries) and its original text as chunk vectors `<id>:<n>`.
+// Postgres is canonical; CORPUS_VECTORS is its derived index, kept with the words in `words.ts`. Every searchable
+// Resource has one document vector `<id>:d` (title, source, summaries) and its original text as chunks `<id>:<n>`.
 const EMBEDDING_MODEL = '@cf/baai/bge-m3';
 const EMBEDDING_BATCH = 50;
 /** bge-m3 reads 512 tokens; a document vector's text and a chunk's stored passage stay inside that. */
 const VECTOR_TEXT_MAX_CHARS = 1_500;
+/** Past MAX_CHUNKS of English prose; CJK text fills them sooner. */
+const ORIGINAL_CONTENT_MAX_CHARS = 30_000;
 const CHUNK_TOKENS = 400;
 const CHUNK_OVERLAP_TOKENS = 40;
 /** About 30,000 characters of English prose; longer or CJK text keeps only its opening chunks. */
@@ -56,7 +70,7 @@ function chunkUnits(text: string): string[] {
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 /** A slice can end inside a surrogate pair, and Workers AI rejects text with a lone surrogate. */
-function clip(text: string, maxChars = VECTOR_TEXT_MAX_CHARS): string {
+export function clip(text: string, maxChars = VECTOR_TEXT_MAX_CHARS): string {
 	return text.slice(0, maxChars).replace(LONE_SURROGATE, '\uFFFD');
 }
 
@@ -92,7 +106,7 @@ export function documentVectorId(resourceId: string): string {
 
 type CorpusVector = { id: string; text: string; metadata: Record<string, VectorizeVectorMetadataValue> };
 
-function oneLine(text: string | null | undefined): string {
+export function oneLine(text: string | null | undefined): string {
 	return text?.replace(/\s+/g, ' ').trim() ?? '';
 }
 
@@ -158,7 +172,7 @@ async function inBatches<T>(items: readonly T[], size: number, call: (batch: T[]
 }
 
 /** These Resources' stored document vectors, every batch read at once; a Resource without one is absent. */
-async function storedDocumentVectors(env: CoreEnv, resourceIds: readonly string[]): Promise<VectorizeVector[]> {
+export async function storedDocumentVectors(env: CoreEnv, resourceIds: readonly string[]): Promise<VectorizeVector[]> {
 	const reads: Promise<VectorizeVector[]>[] = [];
 	for (let start = 0; start < resourceIds.length; start += READ_BATCH)
 		reads.push(env.CORPUS_VECTORS.getByIds(resourceIds.slice(start, start + READ_BATCH).map(documentVectorId)));
@@ -171,7 +185,7 @@ async function storedChunkCounts(env: CoreEnv, resourceIds: readonly string[]): 
 	return new Map(vectors.map((vector) => [vectorResourceId(vector.id), Number(vector.metadata?.chunks ?? 0)]));
 }
 
-async function embedTexts(env: CoreEnv, texts: readonly string[], feature: string): Promise<number[][]> {
+export async function embedTexts(env: CoreEnv, texts: readonly string[], feature: string): Promise<number[][]> {
 	const vectors: number[][] = [];
 	for (let start = 0; start < texts.length; start += EMBEDDING_BATCH) {
 		const batch = texts.slice(start, start + EMBEDDING_BATCH);
@@ -185,7 +199,7 @@ async function embedTexts(env: CoreEnv, texts: readonly string[], feature: strin
 }
 
 /** Upserts the current documents' vectors, drops chunks they no longer have, and deletes the rest. */
-export async function syncCorpusVectors(env: CoreEnv, documents: readonly SearchDocument[], deletedIds: readonly string[]): Promise<void> {
+async function syncCorpusVectors(env: CoreEnv, documents: readonly SearchDocument[], deletedIds: readonly string[]): Promise<void> {
 	const stored = await storedChunkCounts(env, [...documents.map((document) => document.id), ...deletedIds]);
 	const perDocument = documents.map(corpusVectors);
 	const vectors = perDocument.flat();
@@ -210,54 +224,111 @@ export async function syncCorpusVectors(env: CoreEnv, documents: readonly Search
 	await inBatches(stale, DELETE_BATCH, (batch) => env.CORPUS_VECTORS.deleteByIds(batch));
 }
 
-/** The stored document vectors of these Resources, by Resource id; one without a vector is absent. */
-export async function readDocumentVectors(env: CoreEnv, resourceIds: readonly string[]): Promise<Map<string, number[]>> {
-	const vectors = await storedDocumentVectors(env, resourceIds);
-	return new Map(vectors.map(({ id, values }) => [vectorResourceId(id), [...values]]));
-}
-
-/** A matched passage of a Resource's indexed text, trimmed for a model to judge relevance. */
-export type SearchPassage = { text: string; score: number };
-export type CorpusHit = { id: string; score: number; passages: SearchPassage[] };
-
-/** Vectorize returns at most 50 matches with metadata; one long Resource can fill several. */
-const QUERY_TOP_K = 50;
-export const PASSAGES_PER_RESULT = 3;
-const PASSAGE_MAX_CHARS = 500;
-
-/** A one-line post matches a name it repeats as well as an article about it does; the article ranks first. */
-function lengthWeight(chars: number): number {
-	if (chars < 200) return 0.85;
-	if (chars < 600) return 0.93;
-	return 1;
-}
-
-/** One hit per Resource at its best vector's weighted score, with its best-matching passages. */
-export async function queryCorpusVectors(
-	env: CoreEnv,
-	query: string,
-	filters: { kinds?: readonly string[]; publishedAfter?: Date },
-): Promise<CorpusHit[]> {
-	const [vector] = await embedTexts(env, [query], 'corpus-search');
-	const filter: VectorizeVectorMetadataFilter = {};
-	if (filters.kinds) filter.kind = { $in: [...filters.kinds] };
-	if (filters.publishedAfter) filter.published_at = { $gte: Math.floor(filters.publishedAfter.getTime() / 1000) };
-	const { matches } = await env.CORPUS_VECTORS.query(vector!, {
-		topK: QUERY_TOP_K,
-		returnMetadata: 'all',
-		filter,
+/** Every node's text, spaced so the last word of one block and the first of the next stay two. */
+function treeWords(tree: Root): string {
+	const texts: string[] = [];
+	visit(tree, (node) => {
+		if ('value' in node) texts.push(node.value);
 	});
-	const hits = new Map<string, CorpusHit>();
-	for (const match of matches) {
-		const id = vectorResourceId(match.id);
-		const metadata = match.metadata ?? {};
-		const score = match.score * lengthWeight(Number(metadata.chars ?? 0));
-		const hit = hits.get(id) ?? { id, score, passages: [] };
-		hit.score = Math.max(hit.score, score);
-		hits.set(id, hit);
-		// Matches come best first, so the first passages kept are the best.
-		const text = typeof metadata.text === 'string' ? oneLine(metadata.text) : '';
-		if (text && hit.passages.length < PASSAGES_PER_RESULT) hit.passages.push({ text: clip(text, PASSAGE_MAX_CHARS), score: match.score });
+	return texts.join(' ');
+}
+
+/** The titles and summaries in every language, each once, and the original's text. */
+function resourceWords({ id, translations, body }: SearchDocument): ResourceWords {
+	const joined = (texts: Array<string | null>) => [...new Set(texts.filter(Boolean))].join(' ');
+	return {
+		id,
+		title: joined(translations.map(({ title }) => title)),
+		summary: joined(translations.map(({ summary }) => summary)),
+		body,
+	};
+}
+
+async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly string[]): Promise<SearchDocument[]> {
+	if (!resourceIds.length) return [];
+	const result = await db.execute<Omit<SearchDocument, 'body'> & { tree: Root | null }>(sql`
+		SELECT resource.id::text,
+		       resource.kind,
+		       resource.original_lang,
+		       resource.published_date AS published_at,
+		       COALESCE(resource.source_name, 'File') AS source,
+		       COALESCE((
+		         SELECT jsonb_agg(
+		           jsonb_build_object(
+		             'lang', translation.lang,
+		             'title', translation.title,
+		             'summary', translation.summary,
+		             'content', NULL
+		           )
+		           ORDER BY (translation.lang = resource.original_lang) DESC, translation.lang
+		         )
+		         FROM (
+		           SELECT resource.original_lang AS lang, resource.title, resource.excerpt AS summary
+		           UNION ALL
+		           SELECT tr.lang, COALESCE(NULLIF(BTRIM(tr.title), ''), resource.title), tr.summary
+		           FROM resource_derivations tr
+		           WHERE tr.resource_id = resource.id AND tr.kind = 'translation' AND tr.status = 'done'
+		             AND tr.lang <> resource.original_lang AND ${inArray(sql`tr.lang`, CONTENT_TRANSLATION_LANGS)}
+		         ) translation
+		       ), '[]'::jsonb) AS translations,
+		       (SELECT body.tree FROM resource_content body WHERE body.resource_id = resource.id) AS tree
+		FROM resources resource
+		WHERE ${inArray(sql`resource.id`, resourceIds)}
+		  AND ${READABLE_ORIGINAL_SQL}
+	`);
+	// Only the original's entry carries the text, as Markdown.
+	return result.rows.map(({ tree, ...document }) => ({
+		...document,
+		body: tree ? treeWords(tree) : '',
+		translations: document.translations.map((translation) =>
+			translation.lang === document.original_lang && tree
+				? { ...translation, content: stringifyMarkdown(tree).slice(0, ORIGINAL_CONTENT_MAX_CHARS) }
+				: translation,
+		),
+	}));
+}
+
+/** Writes these Resources' words and vectors as Postgres has them now, deleting the vectors of any no longer searchable. */
+async function syncSearchDocuments(env: CoreEnv, db: NodePgDatabase, resourceIds: readonly string[]) {
+	const documents = await loadSearchDocuments(db, resourceIds);
+	const searchable = new Set(documents.map(({ id }) => id));
+	await writeResourceWords(db, documents.map(resourceWords));
+	await syncCorpusVectors(
+		env,
+		documents,
+		resourceIds.filter((id) => !searchable.has(id)),
+	);
+}
+
+const ResourceSearchSyncMessageSchema = z.object({ resourceId: z.uuid().toLowerCase() });
+
+/**
+ * Writes each queued Resource's words and vectors, or deletes the vectors of one that is gone. This is all that writes
+ * either, one batch at a time (`maxConcurrency`), and whatever changes a Resource queues it after its commit: the last
+ * sync reads its last state.
+ */
+export async function consumeSearchSyncBatch(env: CoreEnv, batch: MessageBatch<unknown>): Promise<void> {
+	const ids = new Set<string>();
+	for (const message of batch.messages) {
+		const input = ResourceSearchSyncMessageSchema.safeParse(message.body);
+		if (input.success) ids.add(input.data.resourceId);
+		else {
+			console.warn({ tag: 'CORPUS_VECTORS', msg: 'Invalid resource sync message', message_id: message.id });
+			message.ack();
+		}
 	}
-	return [...hits.values()].sort((left, right) => right.score - left.score);
+	if (!ids.size) return;
+	try {
+		await withCoreDb(env, (db) => syncSearchDocuments(env, db, [...ids]));
+	} catch (error) {
+		// One embedding call covers the batch, so a failure retries every Resource in it.
+		console.error({
+			tag: 'CORPUS_VECTORS',
+			msg: 'Resource sync failed',
+			resource_ids: [...ids],
+			attempt: Math.max(...batch.messages.map((message) => message.attempts)),
+			error: errorMessage(error),
+		});
+		batch.retryAll();
+	}
 }

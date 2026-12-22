@@ -12,156 +12,185 @@
 
 </div>
 
-A Cloudflare Worker that turns links, feeds and uploaded PDFs into readable
-Resources: it fetches and parses the source, resolves its identity (a paper's
-DOI, a video's channel, a post's author), writes it to Postgres, then derives
-summaries, entities, translations and search vectors.
+A Cloudflare Worker that turns links, feeds and uploads into readable
+Resources. It reads the source, works out what it is (a paper's DOI, a video's
+channel, a post's author), stores the text in Postgres as a document tree, and
+then makes what is built on it: entities, translations, a search index and
+audio.
 
 This repository also holds the [commonplot plugin](plugins/commonplot) for
 Claude.
 
 ## Sources
 
-| Input | How it is acquired |
+| Input | How it is read |
 | --- | --- |
-| Web page | Fetch, follow redirects, extract the article as its document tree; a PDF response goes to the PDF parser |
-| PDF (link or upload) | Mistral OCR for text, tables, formulas, figure boxes and bibliography; a small Cloudflare Container (pdf.js) draws the figures; first-page identifiers resolved through OpenAlex or Crossref |
-| Paper | DOI, arXiv or OpenAlex identity → OpenAlex metadata; full text from arXiv's PDF or an open-access PDF; references searched on Crossref |
-| X / Twitter | FxTwitter: post or article, media, and the link it shares |
-| YouTube | Video metadata, transcript and chapters |
-| Hacker News | A story's or comment's own text |
-| LessWrong | GraphQL post as Markdown |
-| RSS / Atom / JSON Feed | Each entry enters as a link |
+| Web page | Fetched, and its article extracted with Defuddle; a headless browser opens a page that answers 403 or comes back empty |
+| PDF, linked or uploaded | Mistral OCR reads the text, tables, formulas and references; a small container (pdf.js) draws the figures and the cover |
+| Paper | Found by its DOI, arXiv or OpenAlex id, or by what a PDF or page prints; described by OpenAlex, or doi.org when OpenAlex lacks it; read from its PDF: the one given, arXiv's, or OpenAlex's |
+| Uploaded image | A model says what it shows and transcribes the text in it |
+| X | A post or an Article, with its media and the post it quotes, from FxTwitter |
+| YouTube | Details from the Data API, chapters from the description, and captions |
+| Hacker News | A link submission is the page it links to; a text post is its own words. Comments under it are not read |
+| LessWrong | The post's Markdown, from GraphQL |
+| Discourse | A topic's first post, without the replies |
+
+Monitors bring in new entries on their own from RSS, Atom and JSON feeds,
+YouTube channels and X accounts.
 
 ## How it works
 
 ```mermaid
-flowchart LR
-  subgraph Entry
-    cron["cron every 5 min<br/>due monitors:<br/>feeds, YouTube, X"]
-    web["Web (service RPC)<br/>import a link or<br/>an uploaded PDF"]
-    resync["resyncResource"]
+flowchart TD
+  monitors["Monitors<br/>checked by cron"] --> admit
+  web["App<br/>a link or an upload"] --> admit
+  resync["Resync<br/>an existing Resource"] --> admit
+
+  admit["admitRequests<br/>one run per target"] --> acquire
+
+  subgraph run["ResourceProcessingV2Workflow"]
+    acquire["Read the source"] --> judge["Judge it, host its pictures"]
+    judge --> write["Write the Resource<br/>and the work still to do"]
   end
 
-  admit["admitRequests<br/>one row per request in<br/>resource_requests;<br/>one acquisition per target,<br/>the rest wait for it"]
-
-  subgraph wf["ResourceProcessingV2Workflow"]
-    direction TB
-    acquire["acquire and resolve<br/>platform adapter"]
-    commit["one transaction:<br/>original, identifiers, links,<br/>pending derivations"]
-    derive["summary cards and entities"]
-    acquire --> commit --> derive
-  end
-
-  pg[("Postgres")]
-  queue["resource-search-sync<br/>Queue + DLQ"]
-  vec[("Vectorize<br/>bge-m3")]
-  tr["ResourceDerivationWorkflow"]
-  app["Web: file the Resource<br/>for the user who asked"]
-
-  sweep["same cron:<br/>stalled requests,<br/>due derivations,<br/>entity matching"]
-  dw["ResourceDerivationWorkflow"]
-  reader["Web: a reader asks<br/>for a translation"]
-
-  cron --> admit
-  web --> admit
-  resync -.-> admit
-  admit --> wf
-  commit --> pg
-  derive --> pg
-  wf --> queue --> vec
-  wf --> tr
-  wf --> app
-  wf -. "linked subject<br/>(the article a post shares)" .-> admit
-  reader --> tr
-  sweep --> wf
-  sweep --> dw --> pg
+  judge -. "a monitor's entry<br/>of low quality" .-> rejected["Rejected"]
+  write --> pg[("Postgres")]
+  write --> entities["Entities"]
+  write --> translations["Translations"]
+  write --> queue["Search index<br/>Queue → Vectorize and Postgres"]
+  write --> file["App files it for<br/>whoever imported it"]
 ```
 
-- **One intake.** Monitors, user imports, resyncs and linked subjects all go
-  through `admitRequests`. Requests for the same target share one acquisition;
-  a run retries its own steps, and a request that still fails is final.
-- **The original first.** The Workflow writes the original and the
-  derivations it needs in one transaction, so a written Resource always has its
-  pending work recorded. A derivation that fails records `retry_at`; the cron
-  sweep restarts it in `ResourceDerivationWorkflow`.
-- **Follow-ups run independently.** Search vectors go through a Queue,
-  translations through their own Workflow, and paper references through
-  Crossref. One failing does not undo the Resource or the others.
-- Every run logs one `ingest_run` line with its outcome and each step's time.
+1. **Admit.** Every request goes through `admitRequests`. Requests for the same
+   thing share one run. A run's steps retry; a run that still fails is final.
+2. **Read.** The first extractor in `src/acquire/index.ts` that knows the
+   address reads it. Any other address is a web page.
+3. **Judge.** One call to Jev, a classifier, answers every closed question: what
+   kind of page it is, its language, which blocks the site added around the
+   article, and, for a monitor's entry, whether it is worth keeping.
+4. **Write.** One transaction stores the text, its identifiers and links, and a
+   row for each entity or translation run it needs, so nothing is forgotten if
+   the run dies.
+5. **Follow up.** Entities, translations, the search index and filing run apart:
+   one failing leaves the Resource and the others as they are.
+
+What a post or a linkpost shares is linked to it when it is already a Resource;
+it is not brought in for it.
+
+**Every five minutes** a cron checks the monitors that are due, starts entity
+and translation runs that failed or died (five attempts at most), settles
+requests whose run went quiet, and merges entities that turn out to be the same.
+
+**On request**, the app asks Core over service RPC (`src/index.ts`) to translate
+a Resource, read a passage aloud, search, or find what is near a Resource or a
+reader's interests. Core knows nothing of plans or billing; the app
+decides who may ask.
+
+Translations are into Traditional Chinese, English and Japanese. Only what a
+monitor found is translated without anyone asking, into Traditional Chinese.
+
+## Models
+
+| Work | Model | Through |
+| --- | --- | --- |
+| Translation, image reading | DeepSeek Flash | OpenRouter, on AI Gateway |
+| Reading aloud | Grok Voice TTS | OpenRouter, on AI Gateway |
+| Closed questions | Jev | AI Gateway |
+| Search vectors | bge-m3 | Workers AI |
+| Finding names | GLiNER 2.5 | Fastino |
+| PDFs | Mistral OCR | Mistral |
+
+Each is named in the code that calls it. Thresholds were measured on one
+version, so measure again when changing Jev's questions or model;
+`scripts/quality-eval.mjs` does it for the quality question.
 
 ## Layout
 
-`src/` is grouped by what the code does to a Resource. `contracts/` imports
-nothing outside itself, which is what lets other Workers read it.
-
 ```
 src/
-├── contracts/   schemas and pure rules: resource identity, kinds, languages, Markdown
-├── lib/         shared clients and limits: AI Gateway, Jev, page fetching, image hosting, bounded HTTP, Workflow steps
-├── acquire/     one file per platform; `paper/` reads PDFs (Mistral OCR, the PDF renderer) and resolves references (Crossref)
-├── judge/       what Jev is asked about a document: what it is, its language, its quality, what its site added
-├── derive/      what is made from a stored original: summaries, entities, translations, and the Workflow that runs them
-├── ingest/      request intake and the processing Workflow
-├── store/       persistence: requests, resources, derivations, entities, references, monitors
-├── monitors/    feed and X monitors and their runner
-├── search/      corpus vectors, the Queue consumer, retrieval, backfill
-└── index.ts     service RPC, cron and Queue entrypoints
+├── index.ts     what the app can call, the cron and the Queue
+├── contracts/   schemas and pure rules the app's code imports too: kinds, URLs, Markdown, languages
+├── acquire/     a file per source; paper/ finds and describes works, pdf/ reads and draws PDFs
+├── judge/       what Jev is asked about a document
+├── ingest/      requests, and the Workflow that turns one into a Resource
+├── derive/      entities, translations and speech
+├── monitors/    feeds, YouTube channels and X accounts
+├── search/      vectors and words, the Queue consumer, retrieval and backfill
+├── store/       the database connection, and writing and finding Resources
+└── lib/         model calls, page fetching, image hosting, bounded HTTP, step retries
+containers/
+└── pdf-render/  draws a PDF's figures and cover
+scripts/         checks against a real database
 ```
 
-### Adding a platform
+`contracts/` imports nothing from the rest of `src/`.
 
-1. An adapter in `src/acquire/`, called from `src/acquire/index.ts`, that
-   turns the provider's data into the shared acquired-resource contract.
-2. Its identity: the URL pattern in `src/contracts/resource-url.ts`, its `kind`
-   and `platform` in `src/contracts/resource-kinds.ts`, with a matching
-   database constraint.
-3. Optionally a monitor in `src/monitors/` and its kind in
-   `src/contracts/monitors.ts`, if new entries are not already in a feed.
+### Adding a source
 
-The Workflow, persistence and follow-ups need no change.
+1. Write its extractor in `src/acquire/` and list it in `URL_EXTRACTORS` in
+   `src/acquire/index.ts`. It returns an `AcquiredResource` or `PlatformResource`
+   (`types.ts`).
+2. If its items have ids of their own, add the platform's name in
+   `src/contracts/resource-kinds.ts`, its URL pattern in
+   `src/contracts/resource-url.ts`, and the name to the database's CHECK
+   constraints.
+3. If its new entries are in no feed, add a monitor in `src/monitors/` and its
+   kind in `src/contracts/monitors.ts`.
+
+Judging, writing and the follow-ups need no change.
+
+### Working on it
+
+- `pnpm run typecheck` checks the types. `pnpm lint` needs a shared config that
+  is only in commonplot's own repository.
+- `scripts/check-sql-schema.mjs` plans every SQL statement against a migrated
+  database, and `scripts/check-persist-replay.mjs` checks that writing twice
+  equals writing once. Both take `DATABASE_URL`.
+- Workflows replay finished steps from their stored results. When a step's
+  result changes shape, raise the version in its name (`…-v2` to `…-v3`).
+- Each run logs one `ingest_run` line with its outcome and how long each step
+  took.
 
 ## Self-hosting
 
-Requirements: a Cloudflare account, PostgreSQL, and Docker (the PDF
-renderer's container is built on deploy). The database schema and migrations are part of
-the commonplot app, which is not published.
+Core is one part of commonplot, not a product that runs alone. The database
+schema, its migrations and the app are not published, so running it means
+writing your own: the tables its SQL uses, and a Worker with a `DomainRpc`
+entrypoint that has `saveImportedResources(requestIds)`.
 
-1. **Hyperdrive** pointing at your database; put its id in `cloudflare.config.ts`.
-   ```bash
-   pnpm exec cf hyperdrive create --body '{"name":"commonplot-db","origin":{"scheme":"postgres","host":"…","port":5432,"database":"…","user":"…","password":"…"}}'
-   ```
-2. **Secrets**
+You also need a Cloudflare account, PostgreSQL and Docker, which builds the
+container on deploy.
+
+1. **Create what `cloudflare.config.ts` names**, and put your own names and ids
+   in it:
+   - a Hyperdrive for your database
+     ```bash
+     pnpm exec cf hyperdrive create --body '{"name":"commonplot-db","origin":{"scheme":"postgres","host":"…","port":5432,"database":"…","user":"…","password":"…"}}'
+     ```
+   - an R2 bucket, and the search Queue with its dead-letter Queue
+   - a Vectorize index for bge-m3 (1024 dimensions, cosine) with metadata
+     indexes on `role`, `kind` and `published_at`, made before any vector is
+     written ([runbook](CORPUS_VECTORS_RUNBOOK.md))
+   - two AI Gateways: `core-ingest`, and `product-ai` with your OpenRouter key
+     stored on it
+2. **Set the secrets**
    ```bash
    pnpm exec cf workers secrets update <NAME> --worker newsence-core --type secret_text --text <value>
    ```
-3. **Deploy.** Workflows, the Queue and the container are created from
-   `cloudflare.config.ts`.
+
+   | Secret | Used for |
+   | --- | --- |
+   | `MISTRAL_API_KEY` | Reading PDFs, billed by the page |
+   | `OPENALEX_API_KEY` | Papers: their records, references and PDFs |
+   | `YOUTUBE_API_KEY` | A video's details |
+   | `FASTINO_API_KEY` | Finding names for entities |
+3. **Deploy**
    ```bash
    pnpm install
    pnpm exec cf deploy
    ```
 
-Run locally with `pnpm dev`, then `curl "localhost:8787/__scheduled?cron=*/5+*+*+*+*"` to run the cron once.
-
-| Secret | Used for |
-| --- | --- |
-| `YOUTUBE_API_KEY` | YouTube metadata and channel monitors |
-| `OPENALEX_API_KEY` | Paper metadata and open-access full text |
-| `MISTRAL_API_KEY` | Reading every PDF (Mistral OCR, billed per page) |
-| `FASTINO_API_KEY` | Entity extraction |
-
-| Binding | Purpose |
-| --- | --- |
-| `HYPERDRIVE` | Postgres |
-| `R2` | Uploaded and fetched PDFs and their parsed documents |
-| `AI` | AI Gateway (summaries, translations) and Workers AI embeddings |
-| `IMAGES` | Hosted previews and avatars |
-| `CORPUS_VECTORS` | Vectorize index for search and related Resources ([runbook](CORPUS_VECTORS_RUNBOOK.md)) |
-| `RESOURCE_SEARCH_SYNC_QUEUE` | Vector sync after each write |
-| `APP` | The commonplot app's `DomainRpc`, to file imported Resources |
-
-Check changes with `pnpm lint` and `pnpm run typecheck`.
+To run it locally, use `pnpm dev`.
 
 ## Using commonplot from Claude or ChatGPT
 
