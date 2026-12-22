@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { RESOURCE_KIND_NAMES, type ResourceKind } from '../contracts/resource-kinds';
 import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
 import { clip, documentVectorId, embedTexts, oneLine, storedDocumentVectors, vectorResourceId } from './corpus-vectors';
+import { matchResourceWords } from './words';
 
 const FILTERS = {
 	kind: z.enum(RESOURCE_KIND_NAMES as [ResourceKind, ...ResourceKind[]]).optional(),
@@ -40,22 +41,44 @@ type SearchHit = { id: string; score: number; passages: SearchPassage[] };
 
 /**
  * The public corpus nearest some words or some Resources, best first. For `like`, `score` is the cosine similarity and
- * there are no passages; for `text` it only orders the results. A carrier (link post, repost) counts for the Resource
+ * there are no passages; for `text` it only orders the results, and one found by its words alone has none. A carrier (link post, repost) counts for the Resource
  * it discusses, and neither `like` nor what it discusses is listed. Web filters and hydrates the ids from Postgres.
  */
 export async function search(env: CoreEnv, input: SearchInput): Promise<SearchHit[]> {
 	const parsed = SearchInputSchema.parse(input);
-	if ('text' in parsed) {
-		if (!parsed.text) return [];
-		const hits = await nearestText(env, parsed);
-		return (await collapseCarriers(env, hits, parsed.kind)).slice(0, parsed.limit);
-	}
-	return collapseCarriers(
+	if ('text' in parsed) return parsed.text ? (await searchText(env, parsed)).slice(0, parsed.limit) : [];
+	const like = parsed.like.map(({ id }) => id);
+	const hits = await nearestLike(env, parsed);
+	const subjectOf = await carrierSubjects(env, [...hits.map(({ id }) => id), ...like], parsed.kind);
+	return collapseCarriers(hits, subjectOf, new Set(like.flatMap((id) => [id, subjectOf(id)])));
+}
+
+/** What the vectors find by meaning and what PostgreSQL finds by words, as one list. */
+async function searchText(env: CoreEnv, input: z.output<typeof TextSearchSchema>): Promise<SearchHit[]> {
+	const [near, matching] = await Promise.all([nearestText(env, input), withCoreDb(env, (db) => matchResourceWords(db, input.text, input))]);
+	const worded = matching.map((id) => ({ id, score: 0, passages: [] }));
+	const subjectOf = await carrierSubjects(
 		env,
-		await nearestLike(env, parsed),
-		parsed.kind,
-		parsed.like.map(({ id }) => id),
+		[...near, ...worded].map(({ id }) => id),
+		input.kind,
 	);
+	return fuseRanks([collapseCarriers(near, subjectOf), collapseCarriers(worded, subjectOf)]);
+}
+
+/** Reciprocal rank fusion's usual constant: how little the very first places count above the next ones. */
+const RANK_OFFSET = 60;
+
+/** The lists as one by reciprocal rank fusion, which reads only places, since their scores have no common scale. */
+function fuseRanks(lists: readonly SearchHit[][]): SearchHit[] {
+	const fused = new Map<string, SearchHit>();
+	for (const list of lists) {
+		for (const [place, { id, passages }] of list.entries()) {
+			const hit = fused.get(id) ?? { id, score: 0, passages };
+			hit.score += 1 / (RANK_OFFSET + place + 1);
+			fused.set(id, hit);
+		}
+	}
+	return [...fused.values()].sort((left, right) => right.score - left.score);
 }
 
 const unixSeconds = (date: Date) => Math.floor(date.getTime() / 1000);
@@ -69,33 +92,33 @@ function vectorFilter({ kind, from, to }: { kind?: ResourceKind; from?: number; 
 	};
 }
 
-/** Each Resource once, at its best-ranked position, with a carrier giving way to what it discusses; without the `excluded`. */
-async function collapseCarriers(
-	env: CoreEnv,
-	hits: readonly SearchHit[],
-	kind: ResourceKind | undefined,
-	excluded: readonly string[] = [],
-): Promise<SearchHit[]> {
-	if (!hits.length) return [];
-	const ids = [...new Set([...hits.map(({ id }) => id), ...excluded])];
-	// A subject stands in only if it is readable and of the kind asked for.
+/** Finds the Resource each of `ids` stands for: what a carrier discusses, if readable and of the kind asked for, or itself. */
+async function carrierSubjects(env: CoreEnv, ids: readonly string[], kind: ResourceKind | undefined): Promise<(id: string) => string> {
+	if (!ids.length) return (id) => id;
 	const { rows } = await withCoreDb(env, (db) =>
 		db.execute<{ id: string; subject_id: string }>(sql`
 			SELECT carrier.id::text, resource.id::text AS subject_id
 			FROM resources carrier
 			JOIN resources resource ON resource.id = carrier.subject_resource_id
-			WHERE ${inArray(sql`carrier.id`, ids)}
+			WHERE ${inArray(sql`carrier.id`, [...new Set(ids)])}
 			  AND ${READABLE_ORIGINAL_SQL}
 			  ${kind ? sql`AND resource.kind = ${kind}` : sql``}
 		`),
 	);
 	const subjects = new Map(rows.map((row) => [row.id, row.subject_id]));
-	const subjectOf = (id: string) => subjects.get(id) ?? id;
-	const skip = new Set(excluded.flatMap((id) => [id, subjectOf(id)]));
+	return (id) => subjects.get(id) ?? id;
+}
+
+/** Each Resource once, at its best-ranked position, with a carrier giving way to what it discusses; without the `skipped`. */
+function collapseCarriers(
+	hits: readonly SearchHit[],
+	subjectOf: (id: string) => string,
+	skipped: ReadonlySet<string> = new Set(),
+): SearchHit[] {
 	const collapsed = new Map<string, SearchHit>();
 	for (const hit of hits) {
 		const id = subjectOf(hit.id);
-		if (skip.has(id)) continue;
+		if (skipped.has(id)) continue;
 		// A carrier's passages quote the carrier, not its subject, so only the subject's own text counts.
 		const own = id === hit.id ? hit.passages : [];
 		const existing = collapsed.get(id);

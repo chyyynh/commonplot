@@ -1,6 +1,7 @@
 import { inArray, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
+import { visit } from 'unist-util-visit';
 import { z } from 'zod';
 import { CONTENT_TRANSLATION_LANGS } from '../contracts/languages';
 import { stringifyMarkdown } from '../contracts/markdown';
@@ -8,6 +9,7 @@ import { RESOURCE_KINDS, type ResourceKind } from '../contracts/resource-kinds';
 import { coreGatewayOptions } from '../lib/ai-model';
 import { errorMessage } from '../lib/response';
 import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
+import { deleteResourceWords, type ResourceWords, writeResourceWords } from './words';
 
 type SearchDocument = {
 	id: string;
@@ -16,12 +18,14 @@ type SearchDocument = {
 	published_at: string | null;
 	source: string | null;
 	translations: Array<{ lang: string; title: string | null; summary: string | null; content: string | null }>;
+	/** All of the original's text, unlike the opening `content` the vectors read. */
+	body: string;
 };
 
 export const vectorResourceId = (vectorId: string) => vectorId.slice(0, vectorId.indexOf(':'));
 
-// Postgres is canonical; CORPUS_VECTORS is its derived index. Every searchable Resource has one document vector
-// `<id>:d` (title, source, summaries) and its original text as chunk vectors `<id>:<n>`.
+// Postgres is canonical; CORPUS_VECTORS is its derived index, kept with the words in `words.ts`. Every searchable
+// Resource has one document vector `<id>:d` (title, source, summaries) and its original text as chunks `<id>:<n>`.
 const EMBEDDING_MODEL = '@cf/baai/bge-m3';
 const EMBEDDING_BATCH = 50;
 /** bge-m3 reads 512 tokens; a document vector's text and a chunk's stored passage stay inside that. */
@@ -220,9 +224,29 @@ async function syncCorpusVectors(env: CoreEnv, documents: readonly SearchDocumen
 	await inBatches(stale, DELETE_BATCH, (batch) => env.CORPUS_VECTORS.deleteByIds(batch));
 }
 
+/** Every node's text, spaced so the last word of one block and the first of the next stay two. */
+function treeWords(tree: Root): string {
+	const texts: string[] = [];
+	visit(tree, (node) => {
+		if ('value' in node) texts.push(node.value);
+	});
+	return texts.join(' ');
+}
+
+/** The titles and summaries in every language, each once, and the original's text. */
+function resourceWords({ id, translations, body }: SearchDocument): ResourceWords {
+	const joined = (texts: Array<string | null>) => [...new Set(texts.filter(Boolean))].join(' ');
+	return {
+		id,
+		title: joined(translations.map(({ title }) => title)),
+		summary: joined(translations.map(({ summary }) => summary)),
+		body,
+	};
+}
+
 async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly string[]): Promise<SearchDocument[]> {
 	if (!resourceIds.length) return [];
-	const result = await db.execute<SearchDocument & { tree: Root | null }>(sql`
+	const result = await db.execute<Omit<SearchDocument, 'body'> & { tree: Root | null }>(sql`
 		SELECT resource.id::text,
 		       resource.kind,
 		       resource.original_lang,
@@ -255,6 +279,7 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 	// Only the original's entry carries the text, as Markdown.
 	return result.rows.map(({ tree, ...document }) => ({
 		...document,
+		body: tree ? treeWords(tree) : '',
 		translations: document.translations.map((translation) =>
 			translation.lang === document.original_lang && tree
 				? { ...translation, content: stringifyMarkdown(tree).slice(0, ORIGINAL_CONTENT_MAX_CHARS) }
@@ -263,21 +288,20 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 	}));
 }
 
-/** Writes these Resources' vectors as Postgres has them now, deleting those of any no longer searchable. */
+/** Writes these Resources' words and vectors as Postgres has them now, deleting those of any no longer searchable. */
 async function syncSearchDocuments(env: CoreEnv, db: NodePgDatabase, resourceIds: readonly string[]) {
 	const documents = await loadSearchDocuments(db, resourceIds);
 	const searchable = new Set(documents.map(({ id }) => id));
-	await syncCorpusVectors(
-		env,
-		documents,
-		resourceIds.filter((id) => !searchable.has(id)),
-	);
+	const gone = resourceIds.filter((id) => !searchable.has(id));
+	await writeResourceWords(db, documents.map(resourceWords));
+	await deleteResourceWords(db, gone);
+	await syncCorpusVectors(env, documents, gone);
 }
 
 const ResourceSearchSyncMessageSchema = z.object({ resourceId: z.uuid().toLowerCase() });
 
 /**
- * Writes or deletes each queued Resource's vectors. This is all that writes the index, one batch at a time
+ * Writes or deletes each queued Resource's words and vectors. This is all that writes either index, one batch at a time
  * (`maxConcurrency`), and whatever changes a Resource queues it after its commit: the last sync reads its last state.
  */
 export async function consumeSearchSyncBatch(env: CoreEnv, batch: MessageBatch<unknown>): Promise<void> {

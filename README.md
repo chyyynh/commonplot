@@ -15,7 +15,7 @@
 A Cloudflare Worker that turns links, feeds and uploads into readable
 Resources. It reads the source, works out what it is (a paper's DOI, a video's
 channel, a post's author), stores the text in Postgres as a document tree, and
-then makes what is built on it: entities, translations, search vectors and
+then makes what is built on it: entities, translations, a search index and
 audio.
 
 This repository also holds the [commonplot plugin](plugins/commonplot) for
@@ -57,7 +57,7 @@ flowchart TD
   write --> pg[("Postgres")]
   write --> entities["Entities"]
   write --> translations["Translations"]
-  write --> queue["Search vectors<br/>Queue → Vectorize"]
+  write --> queue["Search index<br/>Queue → Vectorize and Postgres"]
   write --> file["App files it for<br/>whoever imported it"]
 ```
 
@@ -71,7 +71,7 @@ flowchart TD
 4. **Write.** One transaction stores the text, its identifiers and links, and a
    row for each entity or translation run it needs, so nothing is forgotten if
    the run dies.
-5. **Follow up.** Entities, translations, search vectors and filing run apart:
+5. **Follow up.** Entities, translations, the search index and filing run apart:
    one failing leaves the Resource and the others as they are.
 
 What a post or a linkpost shares is linked to it when it is already a Resource;
@@ -115,7 +115,7 @@ src/
 ├── ingest/      requests, and the Workflow that turns one into a Resource
 ├── derive/      entities, translations and speech
 ├── monitors/    feeds, YouTube channels and X accounts
-├── search/      vectors, the Queue consumer, retrieval and backfill
+├── search/      vectors and words, the Queue consumer, retrieval and backfill
 ├── store/       the database connection, and writing and finding Resources
 └── lib/         model calls, page fetching, image hosting, bounded HTTP, step retries
 containers/
