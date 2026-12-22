@@ -369,7 +369,7 @@ export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
 			SELECT due.resource_id, due.kind, due.lang
 			FROM resource_derivations due
 			JOIN resources resource ON resource.id = due.resource_id AND resource.revision = due.revision
-			WHERE due.status <> 'done' AND due.kind <> 'summary' AND due.retry_at <= NOW() AND due.attempts < ${MAX_DERIVATION_ATTEMPTS}
+			WHERE due.status <> 'done' AND due.retry_at <= NOW() AND due.attempts < ${MAX_DERIVATION_ATTEMPTS}
 			ORDER BY due.retry_at
 			LIMIT ${DERIVATION_SWEEP_BATCH}
 			FOR UPDATE OF due SKIP LOCKED
