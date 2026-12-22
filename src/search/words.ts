@@ -7,8 +7,11 @@ import type { ResourceKind } from '../contracts/resource-kinds';
 /** What a Resource is found by, from the words that count most to those that count least. */
 export type ResourceWords = { id: string; title: string; summary: string; body: string };
 
-/** Keeps a book's words inside the 1 MB one `tsvector` takes. */
-const BODY_MAX_CHARS = 400_000;
+/**
+ * Keeps a book's words inside the 1 MB one `tsvector` takes, in UTF-8 bytes: every word is kept with its places, and a
+ * web address or hyphenated word also in parts. English fits about 300,000 characters, Chinese about 43,000.
+ */
+const BODY_MAX_BYTES = 300_000;
 /** A pasted paragraph searches by its opening words. */
 const MAX_TERMS = 64;
 /** How many Resources matching by words are ranked against those matching by meaning. */
@@ -25,6 +28,12 @@ function spaced(text: string): string {
 	});
 }
 
+/** The opening of `text` that fits in `maxBytes` of UTF-8; a character cut in half becomes U+FFFD. */
+function clipBytes(text: string, maxBytes: number): string {
+	const bytes = new TextEncoder().encode(text);
+	return bytes.length <= maxBytes ? text : new TextDecoder().decode(bytes.subarray(0, maxBytes));
+}
+
 /** Writes these Resources' words over the ones they had. */
 export async function writeResourceWords(db: NodePgDatabase, resources: readonly ResourceWords[]): Promise<void> {
 	if (!resources.length) return;
@@ -32,10 +41,7 @@ export async function writeResourceWords(db: NodePgDatabase, resources: readonly
 		id,
 		title: spaced(title),
 		summary: spaced(summary),
-		// The cut can fall inside a surrogate pair, and PostgreSQL refuses half of one.
-		body: spaced(body)
-			.slice(0, BODY_MAX_CHARS)
-			.replace(/[\uD800-\uDBFF]$/, ''),
+		body: clipBytes(spaced(body), BODY_MAX_BYTES),
 	}));
 	await db.execute(sql`
 		INSERT INTO resource_search_words (resource_id, words)
