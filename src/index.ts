@@ -56,18 +56,6 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	// Service-binding RPC for engine capabilities. Product-domain writes live on
 	// the app Worker's DomainRpc binding.
 
-	/** Batch identity lookup only: acquisition stays durable and user saves remain app-owned. */
-	async resolveResourceUrls(urls: string[]) {
-		const parsed = z.array(ResourceUrlSchema.max(2_048)).max(20).parse(urls);
-		if (!parsed.length) return [];
-		return withCoreDb(this.env, (db) =>
-			findResourcesByUrls(
-				db,
-				parsed.map((url) => resolveResourceUrl(url)!),
-			),
-		);
-	}
-
 	/**
 	 * Records a user's import as a request named by the handle's UUID and starts its acquisition; dispatching it again
 	 * records nothing new. Web dispatches only committed uploads, and the Workflow rechecks ownership and the latest
@@ -126,16 +114,6 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return requestContentTranslation(this.env, id, z.enum(CONTENT_TRANSLATION_LANGS).parse(lang));
 	}
 
-	/**
-	 * A passage read aloud: its stored clip, made first if nobody has heard it. The app Worker decides what a
-	 * Resource's passages are and bills a clip that was made.
-	 */
-	speakPassage(text: string, language: string) {
-		const words = z.string().trim().min(1).max(MAX_CLIP_CHARACTERS).parse(text);
-		const spoken = z.string().regex(SPEECH_LANGUAGE).parse(language);
-		return speak(this.env, speechClipName(words, spoken), words, spoken);
-	}
-
 	/** The public corpus nearest some words (`text`) or some Resources (`like`); the app Worker filters and hydrates it. */
 	search(input: SearchInput) {
 		return search(this.env, input);
@@ -158,6 +136,26 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		const like = items.map(({ resourceId, weight }) => ({ id: resourceId, weight }));
 		const hits = await search(this.env, { like, limit, publishedAfter, publishedBefore, maxClusters });
 		return hits.map(({ id, score }) => ({ id, similarity: score * 0.872 }));
+	}
+
+	// What Web does itself since 1.8.37. Core deploys first, so they stay for that release; in the next one, delete them
+	// with `derive/speech.ts`, and move `contracts/speech.ts` to Web.
+
+	async resolveResourceUrls(urls: string[]) {
+		const parsed = z.array(ResourceUrlSchema.max(2_048)).max(20).parse(urls);
+		if (!parsed.length) return [];
+		return withCoreDb(this.env, (db) =>
+			findResourcesByUrls(
+				db,
+				parsed.map((url) => resolveResourceUrl(url)!),
+			),
+		);
+	}
+
+	speakPassage(text: string, language: string) {
+		const words = z.string().trim().min(1).max(MAX_CLIP_CHARACTERS).parse(text);
+		const spoken = z.string().regex(SPEECH_LANGUAGE).parse(language);
+		return speak(this.env, speechClipName(words, spoken), words, spoken);
 	}
 }
 
