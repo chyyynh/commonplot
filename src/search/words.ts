@@ -1,8 +1,8 @@
-import { inArray, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { ResourceKind } from '../contracts/resource-kinds';
 
-// PostgreSQL's full text, beside the vectors: `resource_search_words` holds the words of every searchable Resource.
+// PostgreSQL's full text, beside the vectors: `resource_content.search_words` holds the words of every searchable Resource.
 
 /** What a Resource is found by, from the words that count most to those that count least. */
 export type ResourceWords = { id: string; title: string; summary: string; body: string };
@@ -44,16 +44,12 @@ export async function writeResourceWords(db: NodePgDatabase, resources: readonly
 		body: clipBytes(spaced(body), BODY_MAX_BYTES),
 	}));
 	await db.execute(sql`
-		INSERT INTO resource_search_words (resource_id, words)
-		SELECT id, setweight(to_tsvector('english', title), 'A') || setweight(to_tsvector('english', summary), 'B') || to_tsvector('english', body)
+		UPDATE resource_content content
+		SET search_words = setweight(to_tsvector('english', entry.title), 'A') || setweight(to_tsvector('english', entry.summary), 'B')
+			|| to_tsvector('english', entry.body)
 		FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS entry(id uuid, title text, summary text, body text)
-		ON CONFLICT (resource_id) DO UPDATE SET words = EXCLUDED.words
+		WHERE content.resource_id = entry.id
 	`);
-}
-
-export async function deleteResourceWords(db: NodePgDatabase, resourceIds: readonly string[]): Promise<void> {
-	if (!resourceIds.length) return;
-	await db.execute(sql`DELETE FROM resource_search_words WHERE ${inArray(sql`resource_id`, resourceIds)}`);
 }
 
 type WordFilters = { kind?: ResourceKind; publishedAfter?: Date; publishedBefore?: Date };
@@ -72,21 +68,21 @@ export async function matchResourceWords(
 			FROM (SELECT phraseto_tsquery('english', word) AS term FROM unnest(${sql.param(terms)}::text[]) word) terms
 			WHERE term::text <> ''
 		)
-		SELECT entry.resource_id::text AS id
-		FROM resource_search_words entry, query
-		WHERE entry.words @@ query.words
+		SELECT content.resource_id::text AS id
+		FROM resource_content content, query
+		WHERE content.search_words @@ query.words
 		${
 			filtered
 				? sql`AND EXISTS (
 					SELECT 1 FROM resources resource
-					WHERE resource.id = entry.resource_id
+					WHERE resource.id = content.resource_id
 					  ${kind ? sql`AND resource.kind = ${kind}` : sql``}
 					  ${publishedAfter ? sql`AND resource.published_date >= ${publishedAfter.toISOString()}::timestamptz` : sql``}
 					  ${publishedBefore ? sql`AND resource.published_date < ${publishedBefore.toISOString()}::timestamptz` : sql``}
 				)`
 				: sql``
 		}
-		ORDER BY ts_rank('{0.2, 0.4, 0.6, 1}', entry.words, query.words, 1) DESC, entry.resource_id
+		ORDER BY ts_rank('{0.2, 0.4, 0.6, 1}', content.search_words, query.words, 1) DESC, content.resource_id
 		LIMIT ${WORD_MATCHES}
 	`);
 	return rows.map(({ id }) => id);

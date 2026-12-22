@@ -9,7 +9,7 @@ import { RESOURCE_KINDS, type ResourceKind } from '../contracts/resource-kinds';
 import { coreGatewayOptions } from '../lib/ai-model';
 import { errorMessage } from '../lib/response';
 import { READABLE_ORIGINAL_SQL, withCoreDb } from '../store/db';
-import { deleteResourceWords, type ResourceWords, writeResourceWords } from './words';
+import { type ResourceWords, writeResourceWords } from './words';
 
 type SearchDocument = {
 	id: string;
@@ -288,21 +288,24 @@ async function loadSearchDocuments(db: NodePgDatabase, resourceIds: readonly str
 	}));
 }
 
-/** Writes these Resources' words and vectors as Postgres has them now, deleting those of any no longer searchable. */
+/** Writes these Resources' words and vectors as Postgres has them now, deleting the vectors of any no longer searchable. */
 async function syncSearchDocuments(env: CoreEnv, db: NodePgDatabase, resourceIds: readonly string[]) {
 	const documents = await loadSearchDocuments(db, resourceIds);
 	const searchable = new Set(documents.map(({ id }) => id));
-	const gone = resourceIds.filter((id) => !searchable.has(id));
 	await writeResourceWords(db, documents.map(resourceWords));
-	await deleteResourceWords(db, gone);
-	await syncCorpusVectors(env, documents, gone);
+	await syncCorpusVectors(
+		env,
+		documents,
+		resourceIds.filter((id) => !searchable.has(id)),
+	);
 }
 
 const ResourceSearchSyncMessageSchema = z.object({ resourceId: z.uuid().toLowerCase() });
 
 /**
- * Writes or deletes each queued Resource's words and vectors. This is all that writes either index, one batch at a time
- * (`maxConcurrency`), and whatever changes a Resource queues it after its commit: the last sync reads its last state.
+ * Writes each queued Resource's words and vectors, or deletes the vectors of one that is gone. This is all that writes
+ * either, one batch at a time (`maxConcurrency`), and whatever changes a Resource queues it after its commit: the last
+ * sync reads its last state.
  */
 export async function consumeSearchSyncBatch(env: CoreEnv, batch: MessageBatch<unknown>): Promise<void> {
 	const ids = new Set<string>();
