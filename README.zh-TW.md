@@ -71,9 +71,15 @@ flowchart TD
 **每五分鐘**，cron 會檢查到期的 monitor、重跑失敗或中斷的 entity 與翻譯（最多五次）、
 結束太久沒動靜的要求，並合併其實是同一個的 entity。
 
-**有人需要時**，app 透過 service RPC（`src/index.ts`）請 Core 翻譯 Resource、
-搜尋，或找出與某個 Resource 或讀者興趣相近的內容。Core 不管方案和計費，
-誰可以用由 app 決定。
+**有人需要時**，app 透過 service RPC（`src/index.ts`）呼叫四個方法。Core 不管帳號、
+方案和計費，誰可以用由 app 決定。
+
+| 方法 | 做什麼 |
+| --- | --- |
+| `acquire` | 讀一個連結，或重讀一個 Resource。app 可以帶自己的要求 id，之後用它查進度。 |
+| `derive` | 翻譯一個 Resource，或重找它的 entity。 |
+| `remove` | 刪除一個 Resource，連同它的圖片和向量。 |
+| `search` | 找出和一段文字，或和其他 Resource 相近的內容。 |
 
 翻譯支援繁體中文、英文和日文。只有 monitor 帶來的內容會自動翻譯，而且只翻成繁體中文。
 

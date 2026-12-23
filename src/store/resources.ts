@@ -30,13 +30,13 @@ import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGIN
 
 /**
  * In the transaction that wrote or kept the Resource: locks the lead's key so no joiner races this settle, settles
- * every request waiting on that key, and returns the user imports among them. The lead's says whether this write `created`
+ * every request waiting on that key, and returns those the app asked for. The lead's says whether this write `created`
  * the Resource.
  */
 async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, created: boolean) {
 	const key = await lockLeadKey(tx, requestId);
 	if (!key) return [];
-	const { rows } = await tx.execute<{ imports: string[] }>(sql`
+	const { rows } = await tx.execute<{ asked: string[] }>(sql`
 		WITH alias_key AS (
 			-- The URL asked for finds this Resource next time, even when it redirected to another one.
 			INSERT INTO resource_keys (resource_id, scheme, value, preferred)
@@ -51,11 +51,11 @@ async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId
 				status = 'fulfilled',
 				error = NULL
 			WHERE target_key = ${key} AND status = 'pending'
-			RETURNING id::text, requester
+			RETURNING id::text, monitor_id
 		)
-		SELECT COALESCE(jsonb_agg(id) FILTER (WHERE requester = 'user'), '[]'::jsonb) AS imports FROM fulfilled
+		SELECT COALESCE(jsonb_agg(id) FILTER (WHERE monitor_id IS NULL), '[]'::jsonb) AS asked FROM fulfilled
 	`);
-	return rows[0]?.imports ?? [];
+	return rows[0]?.asked ?? [];
 }
 
 /** What persistence writes: the normalized Resource, its hosted images, and its quality score (null when not judged). */
@@ -403,7 +403,7 @@ export async function persistResolvedResource(
 				-- A redirect's origin key belongs to the target Resource, no longer as its own preferred id.
 				ON CONFLICT (scheme, value) DO UPDATE SET preferred = false WHERE stored.resource_id = EXCLUDED.resource_id
 			`);
-		const imports = await fulfillRequests(tx, requestId, claim.resourceId, claim.root === null);
+		const asked = await fulfillRequests(tx, requestId, claim.resourceId, claim.root === null);
 		const ownId = target.id;
 		await tx.execute(sql`
 			UPDATE stored_objects SET updated_at = NOW(),
@@ -423,7 +423,7 @@ export async function persistResolvedResource(
 			...stored,
 			outcome: claim.outcome,
 			...synced,
-			imports,
+			asked,
 		};
 	});
 	// Detecting a host's default OG image updates unrelated rows of the same host, so it runs after the write commits.
@@ -454,7 +454,7 @@ async function committedPersistence(tx: NodePgDatabase, requestId: string, runId
 		SELECT settled.id::text
 		FROM resource_requests lead
 		JOIN resource_requests settled ON settled.target_key = lead.target_key AND settled.updated_at = lead.updated_at
-		WHERE lead.id = ${requestId}::uuid AND settled.status = 'fulfilled' AND settled.requester = 'user'
+		WHERE lead.id = ${requestId}::uuid AND settled.status = 'fulfilled' AND settled.monitor_id IS NULL
 	`);
 	const open = await pendingDerivations(tx, stored.id, stored.revision, outcome === 'written');
 	console.info({ tag: 'PERSIST', msg: 'Replayed a committed write', resource_id: stored.id, run_id: runId, outcome });
@@ -462,7 +462,7 @@ async function committedPersistence(tx: NodePgDatabase, requestId: string, runId
 		...stored,
 		outcome,
 		...open,
-		imports: settled.rows.map(({ id }) => id),
+		asked: settled.rows.map(({ id }) => id),
 	};
 }
 

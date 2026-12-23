@@ -1,12 +1,11 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { z } from 'zod';
 import { resourceImageOwner } from './contracts/image-mapping';
-import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
-import { ResourceImportDispatchSchema } from './contracts/processing-target';
+import type { ContentTranslationLang } from './contracts/languages';
 import { matchEntities } from './derive/entities';
-import { rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
+import { DeriveSchema, requestDerivation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
-import { admitRequests, reconcileRequests } from './ingest/requests';
+import { AcquireSchema, admitRequests, reconcileRequests } from './ingest/requests';
 import { deleteOwnedImages } from './lib/image-rehosting';
 import { runMonitors } from './monitors';
 import { consumeSearchSyncBatch } from './search/corpus-vectors';
@@ -49,48 +48,25 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return consumeSearchSyncBatch(this.env, batch);
 	}
 
-	// Service-binding RPC for engine capabilities. Product-domain writes are
-	// the app Worker's own.
+	// What the app asks of Core, over its service binding.
 
 	/**
-	 * Records a user's import as a request named by the handle's UUID and starts its acquisition; dispatching it again
-	 * records nothing new. Web dispatches only committed uploads, and the Workflow rechecks ownership and the latest
-	 * attempt before provider execution. Web keeps the import itself, reads its progress from the request and files its Resource.
+	 * Reads a link, or a stored Resource again from where it came, and starts its Workflow: its id, or null when one
+	 * already reading the same thing was joined. The app may name the request by `requestId`, to follow it in
+	 * `resource_requests` and be told when it is fulfilled (`EVENTS`). For a Resource read again, a much shorter text
+	 * keeps the stored one unless `force` is set, `rederive` makes its entities and translations again even when the text
+	 * is unchanged, and an uploaded image's caption is written in `lang`.
 	 */
-	async dispatchResourceImport(input: z.input<typeof ResourceImportDispatchSchema>): Promise<void> {
-		const { requestId, payload } = ResourceImportDispatchSchema.parse(input);
-		await withCoreDb(this.env, (db) => admitRequests(db, [{ requester: 'user', id: requestId, target: payload }]));
+	async acquire(input: z.input<typeof AcquireSchema>): Promise<string | null> {
+		const { requestId: id, ...asked } = AcquireSchema.parse(input);
+		const target = 'url' in asked ? { kind: 'draft' as const, ...asked } : { kind: 'reacquire' as const, ...asked };
+		const leads = await withCoreDb(this.env, (db) => admitRequests(db, [{ id, target }]));
+		return leads[0]?.workflowId ?? null;
 	}
 
-	/**
-	 * Reacquire a URL-backed resource through the enrichment workflow. A much shorter result keeps
-	 * the stored original unless `force` is set, e.g. when the source itself was cut down; `rederive`
-	 * derives its cards and translations again even when the text is unchanged. A resync already in
-	 * flight for the Resource is joined rather than repeated. `entities` alone reacquires nothing: it
-	 * derives only the Resource's entities again from the text it has, after a change to how they are found. An uploaded
-	 * image's caption is written in `lang`.
-	 */
-	async resyncResource(resourceId: string, options: { force?: boolean; rederive?: boolean; entities?: boolean; lang?: string } = {}) {
-		const id = z.uuid().parse(resourceId);
-		const { force, rederive, entities, lang } = z
-			.strictObject({
-				force: z.boolean().optional(),
-				rederive: z.boolean().optional(),
-				entities: z.boolean().optional(),
-				lang: z.string().max(35).optional(),
-			})
-			.refine((given) => !given.entities || !(given.force || given.rederive || given.lang), '`entities` is used alone')
-			.parse(options);
-		if (entities) return rederiveEntities(this.env, id);
-		const leads = await withCoreDb(this.env, (db) =>
-			admitRequests(db, [
-				{
-					requester: 'resync',
-					target: { kind: 'reacquire', resourceId: id, force, rederive, lang },
-				},
-			]),
-		);
-		return leads[0]?.workflowId ?? null;
+	/** Translates a stored Resource, or finds its entities again (`requestDerivation`). The app decides who may ask, and bills it. */
+	derive(resourceId: string, derivation: z.input<typeof DeriveSchema>) {
+		return requestDerivation(this.env, z.uuid().parse(resourceId), DeriveSchema.parse(derivation));
 	}
 
 	/**
@@ -99,7 +75,7 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	 * Called again for one already gone, it finishes what an earlier call left. Nothing
 	 * remembers the removal, so a monitor or a reader may bring the same page in again.
 	 */
-	async removeResource(resourceId: string) {
+	async remove(resourceId: string) {
 		const id = z.uuid().parse(resourceId);
 		const deleted = await withCoreDb(this.env, (db) => deleteResource(db, id));
 		const images = await deleteOwnedImages(this.env.IMAGES, resourceImageOwner(id).creator);
@@ -109,15 +85,38 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return { deleted, images };
 	}
 
-	/**
-	 * A reader's full translation into `lang`. The app Worker checks entitlement and bills an admitted request. */
-	requestResourceTranslation(resourceId: string, lang: string) {
-		const id = z.uuid().parse(resourceId);
-		return requestContentTranslation(this.env, id, z.enum(CONTENT_TRANSLATION_LANGS).parse(lang));
-	}
-
-	/** The public corpus nearest some words (`text`) or some Resources (`like`); the app Worker filters and hydrates it. */
+	/** The public corpus nearest some words (`text`) or some Resources (`like`); the app filters and hydrates it. */
 	search(input: SearchInput) {
 		return search(this.env, input);
+	}
+
+	// What Web called before 1.8.41, for the minutes a deploy has the new Core beside the old Web. Gone in the release after.
+
+	async dispatchResourceImport({
+		requestId,
+		payload,
+	}: {
+		requestId: string;
+		payload: { kind: 'draft'; url: string } | { kind: 'reacquire'; resourceId: string };
+	}): Promise<void> {
+		await this.acquire({ requestId, ...(payload.kind === 'draft' ? { url: payload.url } : { resourceId: payload.resourceId }) });
+	}
+
+	async resyncResource(
+		resourceId: string,
+		{ entities, ...options }: { force?: boolean; rederive?: boolean; entities?: boolean; lang?: string } = {},
+	) {
+		if (!entities) return this.acquire({ resourceId, ...options });
+		const derived = await this.derive(resourceId, { kind: 'entities' });
+		return derived.status === 'running' ? derived.workflowId : null;
+	}
+
+	async requestResourceTranslation(resourceId: string, lang: ContentTranslationLang) {
+		const derived = await this.derive(resourceId, { kind: 'translation', lang });
+		return derived.status === 'running' ? { status: derived.status, admitted: derived.workflowId !== null } : derived;
+	}
+
+	removeResource(resourceId: string) {
+		return this.remove(resourceId);
 	}
 }

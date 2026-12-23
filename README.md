@@ -80,9 +80,16 @@ it is not brought in for it.
 and translation runs that failed or died (five attempts at most), settles
 requests whose run went quiet, and merges entities that turn out to be the same.
 
-**On request**, the app asks Core over service RPC (`src/index.ts`) to translate
-a Resource, search, or find what is near a Resource or a reader's interests. Core knows nothing of plans or billing; the app
+**On request**, the app calls one of four methods over service RPC
+(`src/index.ts`). Core knows nothing of accounts, plans or billing; the app
 decides who may ask.
+
+| Method | What it does |
+| --- | --- |
+| `acquire` | Reads a link, or a Resource again. The app may give its own request id and follow the request by it. |
+| `derive` | Translates a Resource, or finds its entities again. |
+| `remove` | Deletes a Resource with its images and vectors. |
+| `search` | Finds the Resources nearest some words, or nearest other Resources. |
 
 Translations are into Traditional Chinese, English and Japanese. Only what a
 monitor found is translated without anyone asking, into Traditional Chinese.

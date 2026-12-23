@@ -2,34 +2,66 @@
 // settles timed-out leads and promotes orphaned waiters. A failed request is final: a run's own steps already retried.
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import {
-	type RequestTarget,
-	type ResourceProcessingTarget,
-	SourceResourceDraftSchema,
-	type SourceResourceDraft,
-} from '../contracts/processing-target';
-import { resolveResourceUrl } from '../contracts/resource-url';
+import { z } from 'zod';
+import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { coreExports, createInstances } from '../exports.ts';
 import { lockKeys, lockLeadKey, REQUEST_LOCK } from '../store/db';
 import { findResourcesByUrls } from '../store/resources';
 
-/**
- * Who asked for a Resource. A monitor asks once per URL; a user's import names its own request
- * id. Who asked, where it is filed and what the inbox shows are Web's own record of the import, which reads
- * its progress from this row.
- */
-type Requester =
-	| Readonly<{ requester: 'monitor'; monitorId: string }>
-	| Readonly<{ requester: 'user'; id: string }>
-	| Readonly<{ requester: 'resync' }>;
+const DraftTargetSchema = z.strictObject({
+	kind: z.literal('draft'),
+	url: ResourceUrlSchema.max(2_048),
+	sourceHints: z.strictObject({ publishedDate: z.iso.datetime().optional() }).optional(),
+});
 
-type ResourceRequest = Requester & Readonly<{ target: RequestTarget }>;
+const ReacquireTargetSchema = z.strictObject({
+	kind: z.literal('reacquire'),
+	/** Replace the stored original even when the new one is less complete or much shorter. */
+	force: z.boolean().optional(),
+	/** Derive the entities and translations again even when the text is unchanged, e.g. after their prompts changed. */
+	rederive: z.boolean().optional(),
+	/** The language an uploaded image's caption is written in. */
+	lang: z.string().max(35).optional(),
+	resourceId: z.uuid(),
+});
+
+/** What a request asks Core to acquire: a link, or a stored Resource read again. */
+type RequestTarget = z.infer<typeof DraftTargetSchema> | z.infer<typeof ReacquireTargetSchema>;
+
+const lead = {
+	requestId: z.uuid(),
+	/** Whether a monitor found it. */
+	monitored: z.boolean().optional(),
+	/** What runs started before 1.8.41 say instead; gone in the release after. */
+	requester: z.string().optional(),
+};
+
+/** A workflow acquires for the request it leads, and settles every request waiting on the same key. */
+export const ResourceProcessingTargetSchema = z.discriminatedUnion('kind', [
+	ReacquireTargetSchema.extend(lead),
+	DraftTargetSchema.extend(lead),
+]);
+export type ResourceProcessingTarget = z.infer<typeof ResourceProcessingTargetSchema>;
+
+/** The caller's own id for the request, to follow it by. Asking again under one id records nothing new. */
+const requestId = z.uuid().optional();
+/** What the app asks `acquire` for: a link, or a Resource it names. */
+export const AcquireSchema = z.union([
+	DraftTargetSchema.pick({ url: true }).extend({ requestId }),
+	ReacquireTargetSchema.omit({ kind: true }).extend({ requestId }),
+]);
+
+const SourceResourceDraftSchema = DraftTargetSchema.pick({ url: true, sourceHints: true });
+export type SourceResourceDraft = z.infer<typeof SourceResourceDraftSchema>;
+
+/** A monitor asks once per URL; the app may name its own request by `id`. Who asked it, and why, is the app's to know. */
+type ResourceRequest = Readonly<{ target: RequestTarget; id?: string; monitorId?: string }>;
 
 /** Waiting for an acquisition another request leads is joining it; a request that leads one runs it. */
 type RequestRow = Readonly<{
 	id: string;
 	targetKey: string;
-	requester: Requester['requester'];
+	monitored: boolean;
 	url: string | null;
 	resourceId: string | null;
 	hints: Record<string, unknown> | null;
@@ -45,7 +77,7 @@ const HARD_STALE_REQUEST = sql`interval '60 minutes'`;
 /** Waiting requests without a lead take over once this quiet. */
 const STALE_ORPHAN = sql`interval '1 minute'`;
 const LIVE_WORKFLOW_STATUSES = new Set<InstanceStatus['status']>(['queued', 'running', 'waiting', 'waitingForPause', 'paused']);
-const REQUEST_COLUMNS = sql`id::text, target_key AS "targetKey", requester, url, resource_id::text AS "resourceId", hints,
+const REQUEST_COLUMNS = sql`id::text, target_key AS "targetKey", monitor_id IS NOT NULL AS monitored, url, resource_id::text AS "resourceId", hints,
 	workflow_id AS "workflowId", status`;
 
 const SWEEP_BATCH = 20;
@@ -86,12 +118,11 @@ async function insertRequests(
 					: null;
 		return {
 			ord,
-			id: request.requester === 'user' ? request.id : crypto.randomUUID(),
+			id: request.id ?? crypto.randomUUID(),
 			target_key: request.key,
 			url: target.kind === 'draft' ? target.url : null,
 			hints,
-			requester: request.requester,
-			monitor_id: request.requester === 'monitor' ? request.monitorId : null,
+			monitor_id: request.monitorId ?? null,
 			resource_id: target.kind === 'reacquire' ? target.resourceId : null,
 		};
 	});
@@ -101,23 +132,23 @@ async function insertRequests(
 			SELECT row.*, row_number() OVER (PARTITION BY row.target_key ORDER BY row.ord) AS rn
 			FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS row(
 				ord int, id uuid, target_key text, url text, hints jsonb,
-				requester text, monitor_id uuid, resource_id uuid
+				monitor_id uuid, resource_id uuid
 			)
 		), active AS (
 			SELECT DISTINCT target_key FROM resource_requests
 			WHERE target_key = ANY(${sql.param(keys)}::text[]) AND status = 'pending' AND workflow_id IS NOT NULL
 		)
 		INSERT INTO resource_requests
-			(id, target_key, url, hints, requester, monitor_id, resource_id, workflow_id)
+			(id, target_key, url, hints, monitor_id, resource_id, workflow_id)
 		SELECT
 			incoming.id, incoming.target_key, incoming.url, incoming.hints,
-			incoming.requester, incoming.monitor_id, incoming.resource_id,
+			incoming.monitor_id, incoming.resource_id,
 			CASE WHEN incoming.rn = 1 AND incoming.target_key NOT IN (SELECT target_key FROM active)
 				THEN 'rq-' || incoming.id::text || '-a0' END
 		FROM incoming
 		${
 			monitor
-				? sql`ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO NOTHING`
+				? sql`ON CONFLICT (monitor_id, target_key) WHERE monitor_id IS NOT NULL DO NOTHING`
 				: sql`ON CONFLICT (id) DO UPDATE SET
 						workflow_id = COALESCE(resource_requests.workflow_id, EXCLUDED.workflow_id)
 						WHERE resource_requests.status = 'pending'`
@@ -129,9 +160,9 @@ async function insertRequests(
 
 /** A lead and what its workflow acquires: a link, or a Resource read again; none when that Resource was deleted meanwhile. */
 function toLead(row: RequestRow): RequestLead {
-	const { id, requester, url, resourceId, hints } = row;
+	const { id, monitored, url, resourceId, hints } = row;
 	const params: ResourceProcessingTarget | null = url
-		? { kind: 'draft', url, ...(hints ? { sourceHints: hints } : {}), requestId: id, requester }
+		? { kind: 'draft', url, ...(hints ? { sourceHints: hints } : {}), requestId: id, monitored }
 		: resourceId
 			? {
 					kind: 'reacquire',
@@ -140,7 +171,7 @@ function toLead(row: RequestRow): RequestLead {
 					...(hints?.rederive ? { rederive: true } : {}),
 					...(typeof hints?.lang === 'string' ? { lang: hints.lang } : {}),
 					requestId: id,
-					requester,
+					monitored,
 				}
 			: null;
 	return { id, workflowId: row.workflowId!, params };
@@ -162,8 +193,8 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
 			REQUEST_LOCK,
 			keyed.map(({ key }) => key),
 		);
-		const monitor = keyed.filter(({ requester }) => requester === 'monitor');
-		const direct = keyed.filter(({ requester }) => requester !== 'monitor');
+		const monitor = keyed.filter(({ monitorId }) => monitorId);
+		const direct = keyed.filter(({ monitorId }) => !monitorId);
 		const leads = [...(await insertRequests(tx, direct, false)), ...(await insertRequests(tx, monitor, true))];
 		return leads.map(toLead);
 	});
@@ -192,7 +223,7 @@ export async function failRequests(db: NodePgDatabase, requestId: string, error:
 
 /**
  * Rejects the entry the lead asked for, under its key's lock so none joins meanwhile, when only monitors wait for it: a
- * monitor never asks for a rejected URL again. A user or a resync waiting too keeps it. Returns whether it is rejected,
+ * monitor never asks for a rejected URL again. The app waiting too keeps it. Returns whether it is rejected,
  * also when an earlier try of the same step already did.
  */
 export async function rejectMonitorRequests(db: NodePgDatabase, requestId: string, quality: number): Promise<boolean> {
@@ -206,7 +237,7 @@ export async function rejectMonitorRequests(db: NodePgDatabase, requestId: strin
 				WHERE target_key = ${key} AND status = 'pending'
 				  AND NOT EXISTS (
 					SELECT 1 FROM resource_requests other
-					WHERE other.target_key = ${key} AND other.status = 'pending' AND other.requester <> 'monitor'
+					WHERE other.target_key = ${key} AND other.status = 'pending' AND other.monitor_id IS NULL
 				  )
 				RETURNING 1
 			)
@@ -343,7 +374,7 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 				(
 					await db.execute<{ key: string }>(sql`
 						SELECT target_key AS key FROM resource_requests
-						WHERE requester = 'monitor' AND monitor_id = ${monitorId}::uuid AND target_key = ANY(${sql.param(keys)}::text[])
+						WHERE monitor_id = ${monitorId}::uuid AND target_key = ANY(${sql.param(keys)}::text[])
 					`)
 				).rows.map(({ key }) => key),
 			)
@@ -360,15 +391,15 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 	});
 	if (fulfilled.length)
 		await db.execute(sql`
-			INSERT INTO resource_requests (target_key, url, requester, monitor_id, resource_id, status)
-			SELECT incoming.key, incoming.url, 'monitor', ${monitorId}::uuid, incoming.resource_id, 'fulfilled'
+			INSERT INTO resource_requests (target_key, url, monitor_id, resource_id, status)
+			SELECT incoming.key, incoming.url, ${monitorId}::uuid, incoming.resource_id, 'fulfilled'
 			FROM jsonb_to_recordset(${JSON.stringify(fulfilled)}::jsonb)
 				AS incoming(key text, url text, resource_id uuid)
-			ON CONFLICT (monitor_id, target_key) WHERE requester = 'monitor' DO NOTHING
+			ON CONFLICT (monitor_id, target_key) WHERE monitor_id IS NOT NULL DO NOTHING
 		`);
 	await admitRequests(
 		db,
-		fresh.flatMap(({ target }, index) => (known[index]!.resourceId ? [] : [{ requester: 'monitor' as const, monitorId, target }])),
+		fresh.flatMap(({ target }, index) => (known[index]!.resourceId ? [] : [{ monitorId, target }])),
 	);
 }
 

@@ -5,7 +5,8 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloud
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { Root } from 'mdast';
-import type { ContentTranslationLang } from '../contracts/languages';
+import { z } from 'zod';
+import { CONTENT_TRANSLATION_LANGS, type ContentTranslationLang } from '../contracts/languages';
 import { excerptOf, stringifyMarkdown } from '../contracts/markdown';
 import { RESOURCE_KIND_NAMES, type ResourceKind } from '../contracts/resource-kinds';
 import {
@@ -45,7 +46,7 @@ const KEEP_TEXT_OF_SAME_REVISION_SQL = sql`title = CASE WHEN current.revision = 
 const AUTOMATIC_CONTENT_TRANSLATION_SQL = sql`(
 	EXISTS (
 		SELECT 1 FROM resource_requests discovery
-		WHERE discovery.requester = 'monitor' AND discovery.status = 'fulfilled'
+		WHERE discovery.monitor_id IS NOT NULL AND discovery.status = 'fulfilled'
 		  AND discovery.resource_id = resource.id
 	)
 	AND COALESCE(original.characters, 0) <= ${MAX_AUTOMATIC_CONTENT_CHARACTERS}
@@ -332,29 +333,6 @@ export class ResourceDerivationWorkflow extends WorkflowEntrypoint<CoreEnv, Reso
 	}
 }
 
-/** Starts a run that derives a Resource's entities again from its stored text; its id, or null when one already runs. */
-export async function rederiveEntities(env: CoreEnv, resourceId: string) {
-	const run = await withCoreDb(env, async (db) => {
-		const { rows } = await db.execute<DerivationRun>(sql`
-			INSERT INTO resource_derivations AS derivation (resource_id, kind, lang, revision, status, attempts, retry_at, error, updated_at)
-			SELECT resource.id, 'entities', '', resource.revision, 'pending', 1, NOW() + ${DERIVATION_LEASE}, NULL, NOW()
-			FROM resources resource
-			WHERE resource.id = ${resourceId}::uuid AND ${READABLE_ORIGINAL_SQL}
-			ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
-				(status, retry_at, error, updated_at) = ('pending', NOW() + ${DERIVATION_LEASE}, NULL, NOW()),
-				attempts = CASE WHEN derivation.revision = EXCLUDED.revision THEN derivation.attempts + 1 ELSE 1 END
-			WHERE derivation.revision = EXCLUDED.revision
-			  AND NOT (derivation.status = 'pending' AND derivation.retry_at > NOW())
-			RETURNING ${RUN_COLUMNS}
-		`);
-		return rows[0] ?? null;
-	});
-	if (!run) return null;
-	const instance = derivationInstance(run);
-	await createInstances(coreExports.ResourceDerivationWorkflow, [instance]);
-	return instance.id;
-}
-
 const DERIVATION_SWEEP_BATCH = 200;
 
 /**
@@ -395,9 +373,19 @@ export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
 	console.info({ tag: 'DERIVATION', msg: 'Derivation sweep', started: due.length });
 }
 
-/** A reader's request for a stored Resource's content in `lang`; the app Worker bills it when `admitted`. */
-export async function requestContentTranslation(env: CoreEnv, resourceId: string, lang: ContentTranslationLang) {
-	const started = performance.now();
+/** What the app asks `derive` for: a translation into a language, or the entities found again from the stored text. */
+export const DeriveSchema = z.discriminatedUnion('kind', [
+	z.strictObject({ kind: z.literal('translation'), lang: z.enum(CONTENT_TRANSLATION_LANGS) }),
+	z.strictObject({ kind: z.literal('entities') }),
+]);
+
+/**
+ * Starts a derivation of a stored Resource now. `running` names the Workflow this call started, or none when one was
+ * already on its way. A translation already there is `complete`; entities are found again.
+ */
+export async function requestDerivation(env: CoreEnv, resourceId: string, asked: z.infer<typeof DeriveSchema>) {
+	const derivation: Derivation = asked.kind === 'translation' ? asked : { ...asked, lang: '' };
+	const { kind, lang } = derivation;
 	return withCoreDb(env, async (db) => {
 		const { rows } = await db.execute<{
 			kind: ResourceKind;
@@ -405,31 +393,36 @@ export async function requestContentTranslation(env: CoreEnv, resourceId: string
 			revision: number;
 			characters: number;
 			status: string | null;
-			translationRevision: number | null;
+			derivedRevision: number | null;
 			hasContent: boolean;
+			derivable: boolean;
 			claimedAttempts: number | null;
 		}>(sql`
 			WITH candidate AS (
 				SELECT resource.id, resource.revision, resource.kind, resource.original_lang AS "originalLang",
 				       COALESCE(original.characters, 0) AS characters,
-				       translation.status,
-				       translation.revision AS "translationRevision",
-				       translation.tree IS NOT NULL AS "hasContent"
+				       derived.status,
+				       derived.revision AS "derivedRevision",
+				       derived.tree IS NOT NULL AS "hasContent",
+				       CASE WHEN ${kind}::text = 'entities' THEN ${READABLE_ORIGINAL_SQL}
+				            ELSE COALESCE(original.characters, 0) > 0
+				             AND resource.kind = ANY(${sql.param(TRANSLATABLE_KINDS)}::text[])
+				             AND resource.original_lang <> ${lang}
+				             AND resource.original_lang NOT LIKE ${`${lang}-%`}
+				             AND NOT COALESCE(derived.status = 'done' AND derived.tree IS NOT NULL, false)
+				       END AS derivable
 				FROM resources resource
 				LEFT JOIN resource_content original ON original.resource_id = resource.id
-				LEFT JOIN resource_derivations translation
-				  ON translation.resource_id = resource.id AND translation.kind = 'translation' AND translation.lang = ${lang}
+				LEFT JOIN resource_derivations derived
+				  ON derived.resource_id = resource.id AND derived.kind = ${kind} AND derived.lang = ${lang}
 				WHERE resource.id = ${resourceId}::uuid
 			), claimed AS (
 				INSERT INTO resource_derivations AS current
 					(resource_id, kind, lang, revision, status, attempts, retry_at, error, updated_at)
-				SELECT candidate.id, 'translation', ${lang}, candidate.revision, 'pending', 1, NOW() + ${TRANSLATION_LEASE}, NULL, NOW()
+				SELECT candidate.id, ${kind}, ${lang}, candidate.revision, 'pending', 1,
+				       NOW() + CASE WHEN ${kind}::text = 'translation' THEN ${TRANSLATION_LEASE} ELSE ${DERIVATION_LEASE} END, NULL, NOW()
 				FROM candidate
-				WHERE candidate.characters > 0
-				  AND candidate.kind = ANY(${sql.param(TRANSLATABLE_KINDS)}::text[])
-				  AND candidate."originalLang" <> ${lang}
-				  AND candidate."originalLang" NOT LIKE ${`${lang}-%`}
-				  AND NOT COALESCE(candidate.status = 'done' AND candidate."hasContent", false)
+				WHERE candidate.derivable
 				ON CONFLICT (resource_id, kind, lang) DO UPDATE SET
 					(revision, status, retry_at, error, updated_at) =
 					(EXCLUDED.revision, 'pending', EXCLUDED.retry_at, NULL, NOW()),
@@ -437,32 +430,28 @@ export async function requestContentTranslation(env: CoreEnv, resourceId: string
 					${KEEP_TEXT_OF_SAME_REVISION_SQL}
 				WHERE current.revision <> EXCLUDED.revision
 				   OR current.status = 'failed'
+				   OR (current.status = 'done' AND current.kind = 'entities')
 				   OR (current.status = 'pending' AND (current.retry_at IS NULL OR current.retry_at <= NOW()))
 				RETURNING attempts
 			)
 			SELECT candidate.kind, candidate."originalLang", candidate.revision, candidate.characters,
-			       candidate.status, candidate."translationRevision", candidate."hasContent",
+			       candidate.status, candidate."derivedRevision", candidate."hasContent", candidate.derivable,
 			       claimed.attempts AS "claimedAttempts"
 			FROM candidate LEFT JOIN claimed ON true
 		`);
 		const row = rows[0];
 		if (!row) return { status: 'unavailable' as const };
-		const state = contentTranslationState(row, { status: row.status, revision: row.translationRevision, hasContent: row.hasContent }, lang);
-		if (state === 'none') return { status: 'unavailable' as const };
-		if (state === 'ready') return { status: 'complete' as const };
-		if (row.claimedAttempts === null) return { status: 'running' as const, admitted: false };
-		const claimedAt = performance.now();
-		await createInstances(coreExports.ResourceDerivationWorkflow, [
-			derivationInstance({ resourceId, kind: 'translation', lang, revision: row.revision, attempts: row.claimedAttempts }),
-		]);
-		console.info({
-			tag: 'RESOURCE_TRANSLATION',
-			event: 'translation_admitted',
-			resource_id: resourceId,
-			claim_ms: Math.round(claimedAt - started),
-			create_ms: Math.round(performance.now() - claimedAt),
-		});
-		return { status: 'running' as const, admitted: true };
+		if (derivation.kind === 'translation') {
+			const translation = { status: row.status, revision: row.derivedRevision, hasContent: row.hasContent };
+			const state = contentTranslationState(row, translation, derivation.lang);
+			if (state === 'none') return { status: 'unavailable' as const };
+			if (state === 'ready') return { status: 'complete' as const };
+		} else if (!row.derivable) return { status: 'unavailable' as const };
+		if (row.claimedAttempts === null) return { status: 'running' as const, workflowId: null };
+		const instance = derivationInstance({ ...derivation, resourceId, revision: row.revision, attempts: row.claimedAttempts });
+		await createInstances(coreExports.ResourceDerivationWorkflow, [instance]);
+		console.info({ tag: 'DERIVATION', event: 'derivation_admitted', kind, lang, resource_id: resourceId });
+		return { status: 'running' as const, workflowId: instance.id };
 	});
 }
 

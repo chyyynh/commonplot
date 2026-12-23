@@ -1,8 +1,8 @@
 import { parseFeed } from 'feedsmith';
 import { z } from 'zod';
 import type { MonitorAdapter } from '.';
-import type { SourceResourceDraft } from '../contracts/processing-target';
 import { isTrackingParameter, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
+import type { SourceResourceDraft } from '../ingest/requests';
 import { BROWSER_USER_AGENT, fetchOk, readBoundedResponseText } from '../lib/response';
 
 const MAX_FEED_BYTES = 8 * 1024 * 1024;
