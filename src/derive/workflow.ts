@@ -357,9 +357,17 @@ export async function rederiveEntities(env: CoreEnv, resourceId: string) {
 
 const DERIVATION_SWEEP_BATCH = 200;
 
-/** Cron sweep: leases each due derivation (failed, queued, or whose previous lease expired) and starts its run. */
+/**
+ * Cron sweep: leases each due derivation (failed, queued, or whose previous lease expired) and starts its run. One whose
+ * last attempt died without settling is failed instead, so nothing stays pending that no run will settle.
+ */
 export async function sweepDerivations(db: NodePgDatabase): Promise<void> {
 	const { rows: due } = await db.execute<DerivationRun>(sql`
+		WITH spent AS (
+			UPDATE resource_derivations SET
+				status = 'failed', error = 'The last attempt ended without a result', retry_at = NULL, updated_at = NOW()
+			WHERE status = 'pending' AND retry_at <= NOW() AND attempts >= ${MAX_DERIVATION_ATTEMPTS}
+		)
 		UPDATE resource_derivations derivation SET
 			status = 'pending',
 			attempts = derivation.attempts + 1,
