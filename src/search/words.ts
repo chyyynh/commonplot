@@ -16,6 +16,8 @@ const BODY_MAX_BYTES = 300_000;
 const MAX_TERMS = 64;
 /** How many Resources matching by words are ranked against those matching by meaning. */
 const WORD_MATCHES = 100;
+/** A word in more Resources than this finds none by itself: ranking reads every match's words, seconds for a third of the corpus. */
+const COMMON_WORD = 3_000;
 
 const UNSPACED = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}ー]+/gu;
 
@@ -54,7 +56,10 @@ export async function writeResourceWords(db: NodePgDatabase, resources: readonly
 
 type WordFilters = { kind?: ResourceKind; publishedAfter?: Date; publishedBefore?: Date };
 
-/** The Resources with any of the words in `text`, best first; a hyphenated or dotted name matches only whole. */
+/**
+ * The Resources with any of the less common words in `text`, or with all of its words where every one is common, ranked by
+ * all of them, best first; a hyphenated or dotted name matches only whole.
+ */
 export async function matchResourceWords(
 	db: NodePgDatabase,
 	text: string,
@@ -63,14 +68,19 @@ export async function matchResourceWords(
 	const terms = [...new Set(spaced(text).trim().split(/\s+/))].slice(0, MAX_TERMS);
 	const filtered = kind || publishedAfter || publishedBefore;
 	const { rows } = await db.execute<{ id: string }>(sql`
-		WITH query AS (
-			SELECT string_agg('(' || term::text || ')', ' | ')::tsquery AS words
+		WITH terms AS (
+			SELECT '(' || term::text || ')' AS term, (SELECT count(*) FROM resource_content WHERE search_words @@ term) AS found
 			FROM (SELECT phraseto_tsquery('english', word) AS term FROM unnest(${sql.param(terms)}::text[]) word) terms
 			WHERE term::text <> ''
+		), query AS (
+			SELECT string_agg(term, ' | ')::tsquery AS words,
+				coalesce(string_agg(term, ' | ') FILTER (WHERE found <= ${COMMON_WORD}), string_agg(term, ' & '))::tsquery AS finding
+			FROM terms
+			WHERE found > 0
 		)
 		SELECT content.resource_id::text AS id
 		FROM resource_content content, query
-		WHERE content.search_words @@ query.words
+		WHERE content.search_words @@ query.finding
 		${
 			filtered
 				? sql`AND EXISTS (
