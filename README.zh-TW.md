@@ -14,7 +14,7 @@
 
 一個 Cloudflare Worker，把連結、訂閱來源和上傳的檔案變成可閱讀的 Resource。
 它讀取來源，認出那是什麼（論文的 DOI、影片的頻道、貼文的作者），把內容以文件樹
-存進 Postgres，再產生以它為基礎的東西：entity、翻譯、搜尋向量和朗讀語音。
+存進 Postgres，再產生以它為基礎的東西：entity、翻譯和搜尋索引。
 
 這個 repo 也放了給 Claude 用的 [commonplot plugin](plugins/commonplot)。
 
@@ -71,9 +71,15 @@ flowchart TD
 **每五分鐘**，cron 會檢查到期的 monitor、重跑失敗或中斷的 entity 與翻譯（最多五次）、
 結束太久沒動靜的要求，並合併其實是同一個的 entity。
 
-**有人需要時**，app 透過 service RPC（`src/index.ts`）請 Core 翻譯 Resource、朗讀一段文字、
-搜尋，或找出與某個 Resource 或讀者興趣相近的內容。Core 不管方案和計費，
-誰可以用由 app 決定。
+**有人需要時**，app 透過 service RPC（`src/index.ts`）呼叫四個方法。Core 不管帳號、
+方案和計費，誰可以用由 app 決定。
+
+| 方法 | 做什麼 |
+| --- | --- |
+| `acquire` | 讀一個連結，或重讀一個 Resource。app 可以帶自己的要求 id，之後用它查進度。 |
+| `derive` | 翻譯一個 Resource，或重找它的 entity。 |
+| `remove` | 刪除一個 Resource，連同它的圖片和向量。 |
+| `search` | 找出和一段文字，或和其他 Resource 相近的內容。 |
 
 翻譯支援繁體中文、英文和日文。只有 monitor 帶來的內容會自動翻譯，而且只翻成繁體中文。
 
@@ -82,7 +88,6 @@ flowchart TD
 | 工作 | 模型 | 經由 |
 | --- | --- | --- |
 | 翻譯、讀圖 | DeepSeek Flash | AI Gateway 上的 OpenRouter |
-| 朗讀 | Grok Voice TTS | AI Gateway 上的 OpenRouter |
 | 選擇題 | Jev | AI Gateway |
 | 搜尋向量 | bge-m3 | Workers AI |
 | 找出名稱 | GLiNER 2.5 | Fastino |
@@ -100,7 +105,7 @@ src/
 ├── acquire/     每個來源一個檔案；paper/ 找出論文與書目，pdf/ 讀 PDF 和畫圖
 ├── judge/       問 Jev 的問題
 ├── ingest/      要求，以及把要求變成 Resource 的 Workflow
-├── derive/      entity、翻譯和朗讀
+├── derive/      entity 和翻譯
 ├── monitors/    feed、YouTube 頻道和 X 帳號
 ├── search/      向量、Queue consumer、檢索和回填
 ├── store/       資料庫連線，以及 Resource 的寫入和查找

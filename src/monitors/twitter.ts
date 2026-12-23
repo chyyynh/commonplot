@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { MonitorAdapter } from '.';
-import type { SourceResourceDraft } from '../contracts/processing-target';
+import type { SourceResourceDraft } from '../ingest/requests';
 import { crawlerUserAgent, errorMessage, fetchJson } from '../lib/response';
 
 /**

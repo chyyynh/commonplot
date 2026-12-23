@@ -6,7 +6,6 @@ import type { AcquisitionInput } from '../acquire/types';
 import { resourceImageOwner, resourceImageSources, withHostedImages } from '../contracts/image-mapping';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { QUALITY_MIN } from '../contracts/monitors';
-import { ResourceProcessingTargetSchema, type ResourceProcessingTarget } from '../contracts/processing-target';
 import { deriveEntities, startAutomaticTranslations } from '../derive/workflow';
 import { stageJudge } from '../judge';
 import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
@@ -14,9 +13,7 @@ import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
 import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type RunResource } from '../store/resources';
-import { failRequests, rejectMonitorRequests } from './requests';
-
-/** A cold PDF container, then one render; it is tried twice, and the paper stays a text card if both fail. */
+import { failRequests, rejectMonitorRequests, type ResourceProcessingTarget, ResourceProcessingTargetSchema } from './requests';
 
 /** The published Resource, or a run that quality rejected. */
 type ResourceProcessingOutput = { outcome: 'ready'; resourceId: string; revision: number } | { outcome: 'rejected'; quality: number };
@@ -46,6 +43,9 @@ type IngestRun = {
 	writtenAt?: number;
 };
 
+/** Whether a monitor found what this run acquires. */
+const isMonitored = (target: ResourceProcessingTarget) => target.monitored ?? target.requester === 'monitor';
+
 /** Logs one `ingest_run` line, the run's last act, so a replay of the earlier steps never logs it twice. */
 function logIngestRun(
 	event: WorkflowEvent<ResourceProcessingTarget>,
@@ -59,7 +59,7 @@ function logIngestRun(
 		tag: 'INGEST',
 		event: 'ingest_run',
 		workflow_id: event.instanceId,
-		requester: target.requester,
+		monitored: isMonitored(target),
 		target_kind: target.kind,
 		outcome,
 		resource_kind: run.resourceKind ?? null,
@@ -128,9 +128,9 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 
 		const resource = await this.runResource(step, target);
 		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, resource.id, instanceId);
-		// A monitor's entry is judged before its pictures are hosted, so a rejected one stores none. Whoever else asked chose
-		// it already, and waits for it: its pictures are hosted beside the judgement, which takes none out of the tree.
-		const monitored = target.requester === 'monitor';
+		// A monitor's entry is judged before its pictures are hosted, so a rejected one stores none. What the app asked for
+		// someone chose already, and waits for: its pictures are hosted beside the judgement, which takes none out of the tree.
+		const monitored = isMonitored(target);
 		// Both settle before either failure is raised, so the rollback finds every picture hosted.
 		const [judgement, early] = await Promise.allSettled([
 			stageJudge(this.env, step, raw, { identify: unidentified, quality: monitored }, instanceId),
@@ -221,7 +221,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		instanceId: string,
 		run: IngestRun,
 	) {
-		const persistence = await step.do('persist-resolved-resource-v16', STORAGE_STEP, () =>
+		const persistence = await step.do('persist-resolved-resource-v17', STORAGE_STEP, () =>
 			withCoreDb(this.env, async (db) => {
 				const committed = await persistResolvedResource(db, hosted, target, requestId, instanceId);
 				return { ...committed, writtenAt: Date.now() };
@@ -237,7 +237,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 
 	/** Best-effort post-publish fan-out: one failing does not fail the already-published Resource. */
 	private async followUp(step: WorkflowStep, instanceId: string, hosted: PublishedSource, persistence: Persistence) {
-		const { id: resourceId, revision, imports } = persistence;
+		const { id: resourceId, revision, asked } = persistence;
 		const followUps: Array<{ name: string; when: boolean; run: () => Promise<unknown> }> = [
 			{
 				name: 'entities',
@@ -254,10 +254,10 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			},
 			{
 				name: 'tell-app',
-				when: imports.length > 0,
+				when: asked.length > 0,
 				run: () =>
 					step.do('tell-requests-fulfilled-v1', STORAGE_STEP, async () => {
-						await this.env.EVENTS?.requestsFulfilled(imports);
+						await this.env.EVENTS?.requestsFulfilled(asked);
 					}),
 			},
 			{

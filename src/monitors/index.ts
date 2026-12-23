@@ -3,8 +3,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
 import type { z } from 'zod';
 import type { MonitorKind } from '../contracts/monitors';
-import type { SourceResourceDraft } from '../contracts/processing-target';
-import { enqueueMonitorDrafts } from '../ingest/requests';
+import { enqueueMonitorDrafts, type SourceResourceDraft } from '../ingest/requests';
 import { errorMessage } from '../lib/response';
 import { feedMonitor, youtubeMonitor } from './feed';
 import { twitterMonitor } from './twitter';
@@ -36,7 +35,7 @@ function cadenceSql({ min, max }: MonitorInterval) {
 	return sql`LEAST(GREATEST(
 		604800.0 / 4 / GREATEST((
 			SELECT count(*) FROM resource_requests listed
-			WHERE listed.requester = 'monitor' AND listed.monitor_id = monitors.id AND listed.status <> 'rejected'
+			WHERE listed.monitor_id = monitors.id AND listed.status <> 'rejected'
 			  AND listed.created_at > NOW() - interval '7 days'
 		), 1),
 		${min}::float8), ${max}::float8)`;
