@@ -113,7 +113,7 @@ src/
 ├── acquire/     a file per source; paper/ finds and describes works, pdf/ reads and draws PDFs
 ├── judge/       what Jev is asked about a document
 ├── ingest/      requests, and the Workflow that turns one into a Resource
-├── derive/      entities, translations and speech
+├── derive/      entities and translations
 ├── monitors/    feeds, YouTube channels and X accounts
 ├── search/      vectors and words, the Queue consumer, retrieval and backfill
 ├── store/       the database connection, and writing and finding Resources

@@ -3,10 +3,7 @@ import { z } from 'zod';
 import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { ResourceImportDispatchSchema } from './contracts/processing-target';
-import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
-import { MAX_CLIP_CHARACTERS, SPEECH_LANGUAGE, speechClipName } from './contracts/speech';
 import { matchEntities } from './derive/entities';
-import { speak } from './derive/speech';
 import { rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
 import { admitRequests, reconcileRequests } from './ingest/requests';
@@ -15,7 +12,7 @@ import { runMonitors } from './monitors';
 import { consumeSearchSyncBatch } from './search/corpus-vectors';
 import { search, type SearchInput } from './search/search';
 import { withCoreDb } from './store/db';
-import { deleteResource, findResourcesByUrls } from './store/resources';
+import { deleteResource } from './store/resources';
 
 export { PdfRender } from './acquire/pdf';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
@@ -116,25 +113,5 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	/** The public corpus nearest some words (`text`) or some Resources (`like`); the app Worker filters and hydrates it. */
 	search(input: SearchInput) {
 		return search(this.env, input);
-	}
-
-	// What Web does itself since 1.8.37. Core deploys first, so they stay for that release; in the next one, delete them
-	// with `derive/speech.ts`, and move `contracts/speech.ts` to Web.
-
-	async resolveResourceUrls(urls: string[]) {
-		const parsed = z.array(ResourceUrlSchema.max(2_048)).max(20).parse(urls);
-		if (!parsed.length) return [];
-		return withCoreDb(this.env, (db) =>
-			findResourcesByUrls(
-				db,
-				parsed.map((url) => resolveResourceUrl(url)!),
-			),
-		);
-	}
-
-	speakPassage(text: string, language: string) {
-		const words = z.string().trim().min(1).max(MAX_CLIP_CHARACTERS).parse(text);
-		const spoken = z.string().regex(SPEECH_LANGUAGE).parse(language);
-		return speak(this.env, speechClipName(words, spoken), words, spoken);
 	}
 }
