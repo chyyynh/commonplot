@@ -135,8 +135,12 @@ scripts/         對真的資料庫做檢查
 ## 自架
 
 Core 是 commonplot 的一部分，不能單獨運作。資料庫的 schema、migration 和 app 都沒有公開，
-所以要自己補上：SQL 用到的資料表，以及一個有 `DomainRpc` entrypoint 的 Worker，
-裡面提供 `saveImportedResources(requestIds)`。
+所以要自己補上 SQL 用到的資料表。Core 不認得使用者：誰要求了什麼由你的 app 記錄，
+每個請求的 id 也由它取名。
+
+想在請求完成時收到通知，就在你的 app 開一個有 `requestsFulfilled(requestIds)` 的
+Worker entrypoint，綁定成 `EVENTS`。不需要的話，把 `cloudflare.config.ts` 裡的這個綁定拿掉，
+改成自己讀 `resource_requests`。
 
 另外需要 Cloudflare 帳號、PostgreSQL 和 Docker（部署時用來建 container）。
 

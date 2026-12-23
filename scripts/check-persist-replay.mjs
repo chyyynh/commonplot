@@ -35,11 +35,6 @@ const { persistResolvedResource } = await import('../src/store/resources.ts');
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, types: nodePgRawTextTypes });
 const db = drizzle({ client: pool });
 const tag = `rp${crypto.randomUUID().slice(0, 6)}`;
-const users = [`${tag}-a`, `${tag}-b`];
-for (const id of users)
-	await db.execute(
-		sql`INSERT INTO "user" (id, name, email, username, "emailVerified") VALUES (${id}, 'U', ${`${id}@example.test`}, ${id}, true)`,
-	);
 const url = `https://example.com/${tag}`;
 // A link in every body: writing a Resource again replaces its links, which must not collide with the ones it had.
 const body = (text) => ({
@@ -80,7 +75,7 @@ const check = (name, ok, detail) => {
 const importA = crypto.randomUUID();
 // The id a run chooses before it hosts the draft's images.
 const draftA = { id: crypto.randomUUID(), resolves: true };
-const [leadA] = await recordRequests(db, [{ requester: 'user', id: importA, userId: users[0], target: { kind: 'draft', url } }]);
+const [leadA] = await recordRequests(db, [{ requester: 'user', id: importA, target: { kind: 'draft', url } }]);
 const first = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId, blob);
 const again = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId, blob);
 check('draft: first run writes', first.outcome === 'written' && first.imports[0] === importA && first.deriveEntities, view(first));
@@ -90,7 +85,7 @@ check('draft: replay answers the same', same(first, again), { first: view(first)
 // 2. Another user's import of the same URL keeps the original; its replay names only that import.
 const importB = crypto.randomUUID();
 const draftB = { id: crypto.randomUUID(), resolves: true };
-const [leadB] = await recordRequests(db, [{ requester: 'user', id: importB, userId: users[1], target: { kind: 'draft', url } }]);
+const [leadB] = await recordRequests(db, [{ requester: 'user', id: importB, target: { kind: 'draft', url } }]);
 const kept = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId, blob);
 const keptAgain = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId, blob);
 check(
@@ -134,7 +129,7 @@ check(
 );
 check('same-text resync: replay answers the same', same(minor, minorAgain), { minor: view(minor), minorAgain: view(minorAgain) });
 
+await db.execute(sql`DELETE FROM resource_requests WHERE resource_id = ${first.id}::uuid`);
 await db.execute(sql`DELETE FROM resources WHERE id = ${first.id}::uuid`);
-await db.execute(sql`DELETE FROM "user" WHERE id = ANY(${sql.param(users)}::text[])`);
 await pool.end();
 process.exit(failed ? 1 : 0);
