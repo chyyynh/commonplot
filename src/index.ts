@@ -49,8 +49,8 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 		return consumeSearchSyncBatch(this.env, batch);
 	}
 
-	// Service-binding RPC for engine capabilities. Product-domain writes live on
-	// the app Worker's DomainRpc binding.
+	// Service-binding RPC for engine capabilities. Product-domain writes are
+	// the app Worker's own.
 
 	/**
 	 * Records a user's import as a request named by the handle's UUID and starts its acquisition; dispatching it again
@@ -58,8 +58,8 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	 * attempt before provider execution. Web keeps the import itself, reads its progress from the request and files its Resource.
 	 */
 	async dispatchResourceImport(input: z.input<typeof ResourceImportDispatchSchema>): Promise<void> {
-		const { requestId, userId, payload } = ResourceImportDispatchSchema.parse(input);
-		await withCoreDb(this.env, (db) => admitRequests(db, [{ requester: 'user', id: requestId, userId, target: payload }]));
+		const { requestId, payload } = ResourceImportDispatchSchema.parse(input);
+		await withCoreDb(this.env, (db) => admitRequests(db, [{ requester: 'user', id: requestId, target: payload }]));
 	}
 
 	/**

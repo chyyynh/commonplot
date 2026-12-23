@@ -15,12 +15,12 @@ import { findResourcesByUrls } from '../store/resources';
 
 /**
  * Who asked for a Resource. A monitor asks once per URL; a user's import names its own request
- * id and records who asked. Where it is filed and what the inbox shows are Web's own record of the import, which reads
+ * id. Who asked, where it is filed and what the inbox shows are Web's own record of the import, which reads
  * its progress from this row.
  */
 type Requester =
 	| Readonly<{ requester: 'monitor'; monitorId: string }>
-	| Readonly<{ requester: 'user'; id: string; userId: string }>
+	| Readonly<{ requester: 'user'; id: string }>
 	| Readonly<{ requester: 'resync' }>;
 
 type ResourceRequest = Requester & Readonly<{ target: RequestTarget }>;
@@ -93,7 +93,6 @@ async function insertRequests(
 			requester: request.requester,
 			monitor_id: request.requester === 'monitor' ? request.monitorId : null,
 			resource_id: target.kind === 'reacquire' ? target.resourceId : null,
-			user_id: request.requester === 'user' ? request.userId : null,
 		};
 	});
 	const keys = [...new Set(rows.map(({ target_key }) => target_key))];
@@ -102,17 +101,17 @@ async function insertRequests(
 			SELECT row.*, row_number() OVER (PARTITION BY row.target_key ORDER BY row.ord) AS rn
 			FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS row(
 				ord int, id uuid, target_key text, url text, hints jsonb,
-				requester text, monitor_id uuid, resource_id uuid, user_id text
+				requester text, monitor_id uuid, resource_id uuid
 			)
 		), active AS (
 			SELECT DISTINCT target_key FROM resource_requests
 			WHERE target_key = ANY(${sql.param(keys)}::text[]) AND status = 'pending' AND workflow_id IS NOT NULL
 		)
 		INSERT INTO resource_requests
-			(id, target_key, url, hints, requester, monitor_id, resource_id, user_id, workflow_id)
+			(id, target_key, url, hints, requester, monitor_id, resource_id, workflow_id)
 		SELECT
 			incoming.id, incoming.target_key, incoming.url, incoming.hints,
-			incoming.requester, incoming.monitor_id, incoming.resource_id, incoming.user_id,
+			incoming.requester, incoming.monitor_id, incoming.resource_id,
 			CASE WHEN incoming.rn = 1 AND incoming.target_key NOT IN (SELECT target_key FROM active)
 				THEN 'rq-' || incoming.id::text || '-a0' END
 		FROM incoming

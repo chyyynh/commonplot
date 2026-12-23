@@ -6,17 +6,14 @@ type CoreMain = InferMainModule<CoreConfig>;
 type CoreBindings = InferEnv<CoreConfig>;
 
 declare global {
-	/** What Core calls on Web's `DomainRpc` binding; Web's `DomainRpc` implements this to keep signatures locked. */
-	interface CoreAppRpc {
-		saveImportedResources(requestIds: string[]): Promise<void>;
-	}
-	/** What Core will call on Web's `CoreEvents` once it is deployed, in place of `CoreAppRpc`; Web's class implements this. */
+	/** What Core tells the app, when one is bound as `EVENTS`; Web's `CoreEvents` implements this to keep signatures locked. */
 	interface CoreEventsRpc {
 		requestsFulfilled(requestIds: string[]): Promise<void>;
 	}
 	/** Inferred from Core's config, not `Cloudflare.Env`: Web's program also type-checks this code. */
-	type CoreEnv = Omit<CoreBindings, 'APP' | 'CORPUS_VECTORS'> & {
-		APP: CoreBindings['APP'] & Rpc.Provider<CoreAppRpc>;
+	type CoreEnv = Omit<CoreBindings, 'EVENTS' | 'CORPUS_VECTORS'> & {
+		/** Without the binding nobody is told, and the app reads `resource_requests` for itself. */
+		EVENTS?: CoreBindings['EVENTS'] & Rpc.Provider<CoreEventsRpc>;
 		/** The config types every Vectorize binding as the legacy index; this one is a V2 index. */
 		CORPUS_VECTORS: Vectorize;
 	};

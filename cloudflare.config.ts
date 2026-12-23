@@ -90,9 +90,10 @@ export const coreWorker = defineWorker(() => ({
 		RESOURCE_SEARCH_SYNC_QUEUE: bindings.queue({ name: 'resource-search-sync' }),
 		/** The public corpus as bge-m3 vectors: one per Resource (`<id>:d`) plus its text's chunks (`<id>:<n>`). */
 		CORPUS_VECTORS: bindings.vectorize({ name: 'newsence-corpus-vectors-v1' }),
-		APP: bindings.worker({
+		/** The app's entrypoint that hears of fulfilled requests; Core runs without it. */
+		EVENTS: bindings.worker({
 			worker: 'newsence-web-tanstack',
-			exportName: 'DomainRpc',
+			exportName: 'CoreEvents',
 		}),
 	},
 	exports: {

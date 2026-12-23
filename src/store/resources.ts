@@ -33,12 +33,7 @@ import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGIN
  * every request waiting on that key, and returns the user imports among them. The lead's says whether this write `created`
  * the Resource.
  */
-async function fulfillRequests(
-	tx: NodePgDatabase,
-	requestId: string,
-	resourceId: string,
-	{ created, qualityScore }: Readonly<{ created: boolean; qualityScore: number | null }>,
-) {
+async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, created: boolean) {
 	const key = await lockLeadKey(tx, requestId);
 	if (!key) return [];
 	const { rows } = await tx.execute<{ imports: string[] }>(sql`
@@ -52,7 +47,6 @@ async function fulfillRequests(
 			UPDATE resource_requests SET
 				resource_id = ${resourceId}::uuid,
 				created = ${created}::boolean AND id = ${requestId}::uuid,
-				quality_score = COALESCE(${qualityScore}::real, quality_score),
 				updated_at = NOW(),
 				status = 'fulfilled',
 				error = NULL
@@ -167,23 +161,6 @@ async function lockResourceIfAny(db: NodePgDatabase, resourceId: string, include
 /** The lock namespace an account's entity is made under: `<platform>:<id>`. */
 const ACCOUNT_LOCK = 'entity-account:';
 
-/** The account a monitor's entries are credited to. */
-const CURATOR_USERNAME = 'curator';
-
-/**
- * Who a new Resource is credited to, from the request that leads its write: the curator for a monitor's entry, or the
- * user who imported a link or uploaded the file a paper was read from.
- */
-function addedBySql(requestId: string) {
-	return sql`(
-		SELECT CASE
-			WHEN request.requester = 'monitor' THEN (SELECT curator.id FROM "user" curator WHERE curator.username = ${CURATOR_USERNAME})
-			WHEN request.requester = 'user' THEN request.user_id
-		END
-		FROM resource_requests request WHERE request.id = ${requestId}::uuid
-	)`;
-}
-
 async function writeCanonicalResource(
 	db: NodePgDatabase,
 	resourceId: string,
@@ -192,7 +169,6 @@ async function writeCanonicalResource(
 	root: LockedRoot | null,
 	rederive: boolean,
 	subjectResourceId: string | null,
-	requestId: string,
 ): Promise<StoredResource> {
 	const existing = root !== null;
 	const translatableLangs = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(resource, lang));
@@ -315,8 +291,8 @@ async function writeCanonicalResource(
 		), written_resource AS (
 			${
 				!existing
-					? sql`INSERT INTO resources (id, added_by_user_id, ${columns})
-					      VALUES (${resourceId}::uuid, ${addedBySql(requestId)}, ${values})`
+					? sql`INSERT INTO resources (id, ${columns})
+					      VALUES (${resourceId}::uuid, ${values})`
 					: sql`UPDATE resources SET (${columns}) = (${values})
 					      WHERE id = ${resourceId}::uuid`
 			}
@@ -418,7 +394,7 @@ export async function persistResolvedResource(
 		const replayed = await committedPersistence(tx, requestId, runId);
 		if (replayed) return replayed;
 		const claim = await claimRow(tx, resource, content.length, target);
-		const written = await writeOriginal(tx, resource, content, target, claim, requestId);
+		const written = await writeOriginal(tx, resource, content, target, claim);
 		if (!written && resource.extraKeys.length)
 			await tx.execute(sql`
 				INSERT INTO resource_keys AS stored (resource_id, scheme, value)
@@ -427,10 +403,7 @@ export async function persistResolvedResource(
 				-- A redirect's origin key belongs to the target Resource, no longer as its own preferred id.
 				ON CONFLICT (scheme, value) DO UPDATE SET preferred = false WHERE stored.resource_id = EXCLUDED.resource_id
 			`);
-		const imports = await fulfillRequests(tx, requestId, claim.resourceId, {
-			created: claim.root === null,
-			qualityScore: resource.qualityScore,
-		});
+		const imports = await fulfillRequests(tx, requestId, claim.resourceId, claim.root === null);
 		const ownId = target.id;
 		await tx.execute(sql`
 			UPDATE stored_objects SET updated_at = NOW(),
@@ -555,11 +528,9 @@ async function writeOriginal(
 	content: string,
 	target: RunResource,
 	claim: RowClaim,
-	requestId: string,
 ): Promise<StoredResource | null> {
 	const { resourceId, root, outcome, subjectResourceId } = claim;
-	if (outcome === 'written')
-		return writeCanonicalResource(tx, resourceId, resource, content, root, !!target.rederive, subjectResourceId, requestId);
+	if (outcome === 'written') return writeCanonicalResource(tx, resourceId, resource, content, root, !!target.rederive, subjectResourceId);
 	if (!target.resolves)
 		console.warn({ tag: 'PERSIST', msg: 'Reacquired original is much shorter; kept the stored one', resource_id: resourceId });
 	if (root && kindHas(root.kind, 'pdf') && resource.kind === 'document') {
@@ -579,7 +550,7 @@ async function writeOriginal(
 
 /**
  * What a reacquisition starts from: an uploaded image's or PDF's stored bytes, read again, or else the external URL and
- * identifiers. An image's caption is written in `lang`, or else in the language of whoever added it.
+ * identifiers. An image's caption is written in `lang`, or else in the one it has.
  */
 export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: string, lang?: string): Promise<AcquisitionInput> {
 	const { rows } = await db.execute<{
@@ -590,12 +561,12 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 		upload: boolean;
 		contentHash: string | null;
 		fileName: string | null;
-		addedLang: string | null;
+		captionLang: string | null;
 	}>(sql`
 		SELECT resource.url, resource.kind, resource.file_type AS "fileType",
 			object.origin = 'upload' AS upload,
 			object.content_hash AS "contentHash", object.file_name AS "fileName",
-			(SELECT adder.locale FROM "user" adder WHERE adder.id = resource.added_by_user_id) AS "addedLang",
+			NULLIF(resource.original_lang, 'und') AS "captionLang",
 			COALESCE((
 				SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
 					ORDER BY scheme, preferred DESC, value)
@@ -609,7 +580,7 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	const stored = rows[0];
 	if (!stored) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
 	if (stored.kind === 'image' && stored.upload && stored.fileType)
-		return { kind: 'storedImage', image: { mediaType: stored.fileType, lang: lang ?? stored.addedLang } };
+		return { kind: 'storedImage', image: { mediaType: stored.fileType, lang: lang ?? stored.captionLang } };
 	// Any other Resource's file is a PDF: an upload's own, or one Core fetched, which is read again rather than fetched.
 	const pdf = stored.kind !== 'image' && stored.contentHash ? { contentHash: stored.contentHash, fileName: stored.fileName } : null;
 	if (stored.upload && pdf) return { kind: 'storedPdf', pdf };
@@ -633,8 +604,8 @@ export async function beginFetchedPdf(
 	pdf: Readonly<{ fileName: string | null; byteSize: number; contentHash: string }>,
 ) {
 	const { rowCount } = await db.execute<Record<string, never>>(sql`
-		INSERT INTO stored_objects AS object (id, user_id, origin, status, file_name, media_type, byte_size, content_hash)
-		VALUES (${id}::uuid, NULL, 'fetched', 'pending', ${pdf.fileName}, ${PDF_MIME}, ${pdf.byteSize}, ${pdf.contentHash})
+		INSERT INTO stored_objects AS object (id, origin, status, file_name, media_type, byte_size, content_hash)
+		VALUES (${id}::uuid, 'fetched', 'pending', ${pdf.fileName}, ${PDF_MIME}, ${pdf.byteSize}, ${pdf.contentHash})
 		ON CONFLICT (id) DO UPDATE SET file_name = EXCLUDED.file_name, byte_size = EXCLUDED.byte_size,
 			content_hash = EXCLUDED.content_hash, updated_at = NOW()
 		WHERE object.status = 'pending'

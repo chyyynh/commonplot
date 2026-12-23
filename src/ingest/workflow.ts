@@ -253,11 +253,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					),
 			},
 			{
-				name: 'save-imports',
+				name: 'tell-app',
 				when: imports.length > 0,
 				run: () =>
-					step.do('save-imported-resources-v1', STORAGE_STEP, async () => {
-						await this.env.APP.saveImportedResources(imports);
+					step.do('tell-requests-fulfilled-v1', STORAGE_STEP, async () => {
+						await this.env.EVENTS?.requestsFulfilled(imports);
 					}),
 			},
 			{

@@ -155,8 +155,12 @@ Judging, writing and the follow-ups need no change.
 
 Core is one part of commonplot, not a product that runs alone. The database
 schema, its migrations and the app are not published, so running it means
-writing your own: the tables its SQL uses, and a Worker with a `DomainRpc`
-entrypoint that has `saveImportedResources(requestIds)`.
+writing your own: the tables its SQL uses. Core knows no users: your app keeps
+who asked for what, and names each request it makes.
+
+To hear when a request is done, give your app a Worker entrypoint with
+`requestsFulfilled(requestIds)` and bind it as `EVENTS`. Without one, take the
+binding out of `cloudflare.config.ts` and read `resource_requests` instead.
 
 You also need a Cloudflare account, PostgreSQL and Docker, which builds the
 container on deploy.
