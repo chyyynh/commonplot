@@ -10,6 +10,10 @@ declare global {
 	interface CoreAppRpc {
 		saveImportedResources(requestIds: string[]): Promise<void>;
 	}
+	/** What Core will call on Web's `CoreEvents` once it is deployed, in place of `CoreAppRpc`; Web's class implements this. */
+	interface CoreEventsRpc {
+		requestsFulfilled(requestIds: string[]): Promise<void>;
+	}
 	/** Inferred from Core's config, not `Cloudflare.Env`: Web's program also type-checks this code. */
 	type CoreEnv = Omit<CoreBindings, 'APP' | 'CORPUS_VECTORS'> & {
 		APP: CoreBindings['APP'] & Rpc.Provider<CoreAppRpc>;

@@ -176,7 +176,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 				return { kind: 'url', url: target.url, ...(target.sourceHints ? { sourceHints: target.sourceHints } : {}) };
 			case 'reacquire':
 				return step.do('load-resource-reacquisition-source-v8', STORAGE_STEP, () =>
-					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId)),
+					withCoreDb(this.env, (db) => loadReacquisitionSource(db, target.resourceId, target.lang)),
 				);
 		}
 	}

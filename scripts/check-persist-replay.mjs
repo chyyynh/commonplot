@@ -99,6 +99,8 @@ check(
 	view(kept),
 );
 check('kept: replay answers the same', same(kept, keptAgain), { kept: view(kept), keptAgain: view(keptAgain) });
+const { rows: made } = await db.execute(sql`SELECT id::text FROM resource_requests WHERE resource_id = ${first.id}::uuid AND created`);
+check('created: only the request that made the row says so', made.length === 1 && made[0].id === importA, made);
 
 // 3. A resync that replaces the text, then the same step again.
 const [leadC] = await recordRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: first.id, force: true } }]);

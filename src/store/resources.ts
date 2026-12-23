@@ -30,9 +30,15 @@ import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGIN
 
 /**
  * In the transaction that wrote or kept the Resource: locks the lead's key so no joiner races this settle, settles
- * every request waiting on that key, and returns the user imports among them.
+ * every request waiting on that key, and returns the user imports among them. The lead's says whether this write `created`
+ * the Resource.
  */
-async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, qualityScore: number | null) {
+async function fulfillRequests(
+	tx: NodePgDatabase,
+	requestId: string,
+	resourceId: string,
+	{ created, qualityScore }: Readonly<{ created: boolean; qualityScore: number | null }>,
+) {
 	const key = await lockLeadKey(tx, requestId);
 	if (!key) return [];
 	const { rows } = await tx.execute<{ imports: string[] }>(sql`
@@ -45,6 +51,7 @@ async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId
 		), fulfilled AS (
 			UPDATE resource_requests SET
 				resource_id = ${resourceId}::uuid,
+				created = ${created}::boolean AND id = ${requestId}::uuid,
 				quality_score = COALESCE(${qualityScore}::real, quality_score),
 				updated_at = NOW(),
 				status = 'fulfilled',
@@ -420,7 +427,10 @@ export async function persistResolvedResource(
 				-- A redirect's origin key belongs to the target Resource, no longer as its own preferred id.
 				ON CONFLICT (scheme, value) DO UPDATE SET preferred = false WHERE stored.resource_id = EXCLUDED.resource_id
 			`);
-		const imports = await fulfillRequests(tx, requestId, claim.resourceId, resource.qualityScore);
+		const imports = await fulfillRequests(tx, requestId, claim.resourceId, {
+			created: claim.root === null,
+			qualityScore: resource.qualityScore,
+		});
 		const ownId = target.id;
 		await tx.execute(sql`
 			UPDATE stored_objects SET updated_at = NOW(),
@@ -569,9 +579,9 @@ async function writeOriginal(
 
 /**
  * What a reacquisition starts from: an uploaded image's or PDF's stored bytes, read again, or else the external URL and
- * identifiers. An image's caption is written in the language of whoever added it.
+ * identifiers. An image's caption is written in `lang`, or else in the language of whoever added it.
  */
-export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: string): Promise<AcquisitionInput> {
+export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: string, lang?: string): Promise<AcquisitionInput> {
 	const { rows } = await db.execute<{
 		url: string | null;
 		identifiers: unknown;
@@ -599,7 +609,7 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 	const stored = rows[0];
 	if (!stored) throw new NonRetryableError(`Failed to fetch resource ${resourceId}: not found`);
 	if (stored.kind === 'image' && stored.upload && stored.fileType)
-		return { kind: 'storedImage', image: { mediaType: stored.fileType, lang: stored.addedLang } };
+		return { kind: 'storedImage', image: { mediaType: stored.fileType, lang: lang ?? stored.addedLang } };
 	// Any other Resource's file is a PDF: an upload's own, or one Core fetched, which is read again rather than fetched.
 	const pdf = stored.kind !== 'image' && stored.contentHash ? { contentHash: stored.contentHash, fileName: stored.fileName } : null;
 	if (stored.upload && pdf) return { kind: 'storedPdf', pdf };
