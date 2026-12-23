@@ -15,8 +15,7 @@
 A Cloudflare Worker that turns links, feeds and uploads into readable
 Resources. It reads the source, works out what it is (a paper's DOI, a video's
 channel, a post's author), stores the text in Postgres as a document tree, and
-then makes what is built on it: entities, translations, a search index and
-audio.
+then makes what is built on it: entities, translations and a search index.
 
 This repository also holds the [commonplot plugin](plugins/commonplot) for
 Claude.
@@ -82,8 +81,7 @@ and translation runs that failed or died (five attempts at most), settles
 requests whose run went quiet, and merges entities that turn out to be the same.
 
 **On request**, the app asks Core over service RPC (`src/index.ts`) to translate
-a Resource, read a passage aloud, search, or find what is near a Resource or a
-reader's interests. Core knows nothing of plans or billing; the app
+a Resource, search, or find what is near a Resource or a reader's interests. Core knows nothing of plans or billing; the app
 decides who may ask.
 
 Translations are into Traditional Chinese, English and Japanese. Only what a
@@ -94,7 +92,6 @@ monitor found is translated without anyone asking, into Traditional Chinese.
 | Work | Model | Through |
 | --- | --- | --- |
 | Translation, image reading | DeepSeek Flash | OpenRouter, on AI Gateway |
-| Reading aloud | Grok Voice TTS | OpenRouter, on AI Gateway |
 | Closed questions | Jev | AI Gateway |
 | Search vectors | bge-m3 | Workers AI |
 | Finding names | GLiNER 2.5 | Fastino |
