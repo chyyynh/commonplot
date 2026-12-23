@@ -25,14 +25,14 @@ registerHooks({
 		return next(specifier, context);
 	},
 });
-const { drizzle } = await import('drizzle-orm/node-postgres');
+const { drizzle, nodePgRawTextTypes } = await import('drizzle-orm/node-postgres');
 const { sql } = await import('drizzle-orm');
 const pg = (await import('pg')).default;
 const { normalizeAcquiredResource } = await import('../src/acquire/normalize.ts');
 const { recordRequests } = await import('../src/ingest/requests.ts');
 const { persistResolvedResource } = await import('../src/store/resources.ts');
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, types: nodePgRawTextTypes });
 const db = drizzle({ client: pool });
 const tag = `rp${crypto.randomUUID().slice(0, 6)}`;
 const users = [`${tag}-a`, `${tag}-b`];
@@ -99,6 +99,8 @@ check(
 	view(kept),
 );
 check('kept: replay answers the same', same(kept, keptAgain), { kept: view(kept), keptAgain: view(keptAgain) });
+const { rows: made } = await db.execute(sql`SELECT id::text FROM resource_requests WHERE resource_id = ${first.id}::uuid AND created`);
+check('created: only the request that made the row says so', made.length === 1 && made[0].id === importA, made);
 
 // 3. A resync that replaces the text, then the same step again.
 const [leadC] = await recordRequests(db, [{ requester: 'resync', target: { kind: 'reacquire', resourceId: first.id, force: true } }]);

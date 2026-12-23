@@ -11,14 +11,4 @@ export function structuredPdfDocumentKey(resourceId: string): string {
 	return `${objectKey(resourceId)}.structured-document.json`;
 }
 
-/** A passage read aloud, by its clip's name (`speechClipName`). Nothing owns a clip: it is its words in one voice. */
-export function speechKey(name: string): string {
-	return `speech/${name}.mp3`;
-}
-
-/** When the clip `name` says each of its characters (`SpeechTiming`). */
-export function speechTimingKey(name: string): string {
-	return `speech/${name}.json`;
-}
-
 export const PDF_MIME = 'application/pdf';

@@ -77,8 +77,12 @@ async function insertRequests(
 		const hints =
 			target.kind === 'draft'
 				? (target.sourceHints ?? null)
-				: target.kind === 'reacquire' && (target.force || target.rederive)
-					? { ...(target.force ? { force: true } : {}), ...(target.rederive ? { rederive: true } : {}) }
+				: target.force || target.rederive || target.lang
+					? {
+							...(target.force ? { force: true } : {}),
+							...(target.rederive ? { rederive: true } : {}),
+							...(target.lang ? { lang: target.lang } : {}),
+						}
 					: null;
 		return {
 			ord,
@@ -135,6 +139,7 @@ function toLead(row: RequestRow): RequestLead {
 					resourceId,
 					...(hints?.force ? { force: true } : {}),
 					...(hints?.rederive ? { rederive: true } : {}),
+					...(typeof hints?.lang === 'string' ? { lang: hints.lang } : {}),
 					requestId: id,
 					requester,
 				}

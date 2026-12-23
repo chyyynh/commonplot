@@ -1,5 +1,5 @@
 import { type SQL, sql } from 'drizzle-orm';
-import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { drizzle, type NodePgDatabase, nodePgRawTextTypes } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import { type ResourceKindRule, resourceKindsWhere } from '../contracts/resource-kinds';
 
@@ -11,6 +11,9 @@ import { type ResourceKindRule, resourceKindsWhere } from '../contracts/resource
 export async function withCoreDb<T>(env: CoreEnv, work: (db: NodePgDatabase) => Promise<T>): Promise<T> {
 	const pool = new Pool({
 		connectionString: env.HYPERDRIVE.connectionString,
+		// A raw `execute` reads timestamps, dates and intervals as PostgreSQL text, as Drizzle's own queries do; pg
+		// alone would make them `Date`s and drop the microseconds.
+		types: nodePgRawTextTypes,
 		// A Worker invocation has at most six connections waiting at once; keep one free for its fetches.
 		max: 5,
 		connectionTimeoutMillis: 5_000,

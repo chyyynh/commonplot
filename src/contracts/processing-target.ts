@@ -14,6 +14,8 @@ const ReacquireTargetSchema = z.strictObject({
 	force: z.boolean().optional(),
 	/** Derive the cards and translations again even when the text is unchanged, e.g. after their prompts changed. */
 	rederive: z.boolean().optional(),
+	/** The language an uploaded image's caption is written in. */
+	lang: z.string().max(35).optional(),
 	resourceId: z.uuid(),
 });
 

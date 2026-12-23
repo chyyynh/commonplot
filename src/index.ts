@@ -3,10 +3,7 @@ import { z } from 'zod';
 import { resourceImageOwner } from './contracts/image-mapping';
 import { CONTENT_TRANSLATION_LANGS } from './contracts/languages';
 import { ResourceImportDispatchSchema } from './contracts/processing-target';
-import { resolveResourceUrl, ResourceUrlSchema } from './contracts/resource-url';
-import { MAX_CLIP_CHARACTERS, SPEECH_LANGUAGE, speechClipName } from './contracts/speech';
 import { matchEntities } from './derive/entities';
-import { speak } from './derive/speech';
 import { rederiveEntities, requestContentTranslation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
 import { admitRequests, reconcileRequests } from './ingest/requests';
@@ -15,7 +12,7 @@ import { runMonitors } from './monitors';
 import { consumeSearchSyncBatch } from './search/corpus-vectors';
 import { search, type SearchInput } from './search/search';
 import { withCoreDb } from './store/db';
-import { deleteResource, findResourcesByUrls } from './store/resources';
+import { deleteResource } from './store/resources';
 
 export { PdfRender } from './acquire/pdf';
 export { CorpusVectorsBackfillWorkflow } from './search/vectors-backfill-workflow';
@@ -70,20 +67,26 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	 * the stored original unless `force` is set, e.g. when the source itself was cut down; `rederive`
 	 * derives its cards and translations again even when the text is unchanged. A resync already in
 	 * flight for the Resource is joined rather than repeated. `entities` alone reacquires nothing: it
-	 * derives only the Resource's entities again from the text it has, after a change to how they are found.
+	 * derives only the Resource's entities again from the text it has, after a change to how they are found. An uploaded
+	 * image's caption is written in `lang`.
 	 */
-	async resyncResource(resourceId: string, options: { force?: boolean; rederive?: boolean; entities?: boolean } = {}) {
+	async resyncResource(resourceId: string, options: { force?: boolean; rederive?: boolean; entities?: boolean; lang?: string } = {}) {
 		const id = z.uuid().parse(resourceId);
-		const { force, rederive, entities } = z
-			.strictObject({ force: z.boolean().optional(), rederive: z.boolean().optional(), entities: z.boolean().optional() })
-			.refine((given) => !given.entities || !(given.force || given.rederive), '`entities` is used alone')
+		const { force, rederive, entities, lang } = z
+			.strictObject({
+				force: z.boolean().optional(),
+				rederive: z.boolean().optional(),
+				entities: z.boolean().optional(),
+				lang: z.string().max(35).optional(),
+			})
+			.refine((given) => !given.entities || !(given.force || given.rederive || given.lang), '`entities` is used alone')
 			.parse(options);
 		if (entities) return rederiveEntities(this.env, id);
 		const leads = await withCoreDb(this.env, (db) =>
 			admitRequests(db, [
 				{
 					requester: 'resync',
-					target: { kind: 'reacquire', resourceId: id, ...(force ? { force: true } : {}), ...(rederive ? { rederive: true } : {}) },
+					target: { kind: 'reacquire', resourceId: id, force, rederive, lang },
 				},
 			]),
 		);
@@ -116,25 +119,5 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	/** The public corpus nearest some words (`text`) or some Resources (`like`); the app Worker filters and hydrates it. */
 	search(input: SearchInput) {
 		return search(this.env, input);
-	}
-
-	// What Web does itself since 1.8.37. Core deploys first, so they stay for that release; in the next one, delete them
-	// with `derive/speech.ts`, and move `contracts/speech.ts` to Web.
-
-	async resolveResourceUrls(urls: string[]) {
-		const parsed = z.array(ResourceUrlSchema.max(2_048)).max(20).parse(urls);
-		if (!parsed.length) return [];
-		return withCoreDb(this.env, (db) =>
-			findResourcesByUrls(
-				db,
-				parsed.map((url) => resolveResourceUrl(url)!),
-			),
-		);
-	}
-
-	speakPassage(text: string, language: string) {
-		const words = z.string().trim().min(1).max(MAX_CLIP_CHARACTERS).parse(text);
-		const spoken = z.string().regex(SPEECH_LANGUAGE).parse(language);
-		return speak(this.env, speechClipName(words, spoken), words, spoken);
 	}
 }
