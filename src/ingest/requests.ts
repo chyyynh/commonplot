@@ -31,9 +31,7 @@ type RequestTarget = z.infer<typeof DraftTargetSchema> | z.infer<typeof Reacquir
 const lead = {
 	requestId: z.uuid(),
 	/** Whether a monitor found it. */
-	monitored: z.boolean().optional(),
-	/** What runs started before 1.8.41 say instead; gone in the release after. */
-	requester: z.string().optional(),
+	monitored: z.boolean(),
 };
 
 /** A workflow acquires for the request it leads, and settles every request waiting on the same key. */

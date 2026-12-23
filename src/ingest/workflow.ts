@@ -43,9 +43,6 @@ type IngestRun = {
 	writtenAt?: number;
 };
 
-/** Whether a monitor found what this run acquires. */
-const isMonitored = (target: ResourceProcessingTarget) => target.monitored ?? target.requester === 'monitor';
-
 /** Logs one `ingest_run` line, the run's last act, so a replay of the earlier steps never logs it twice. */
 function logIngestRun(
 	event: WorkflowEvent<ResourceProcessingTarget>,
@@ -59,7 +56,7 @@ function logIngestRun(
 		tag: 'INGEST',
 		event: 'ingest_run',
 		workflow_id: event.instanceId,
-		monitored: isMonitored(target),
+		monitored: target.monitored,
 		target_kind: target.kind,
 		outcome,
 		resource_kind: run.resourceKind ?? null,
@@ -130,7 +127,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, resource.id, instanceId);
 		// A monitor's entry is judged before its pictures are hosted, so a rejected one stores none. What the app asked for
 		// someone chose already, and waits for: its pictures are hosted beside the judgement, which takes none out of the tree.
-		const monitored = isMonitored(target);
+		const { monitored } = target;
 		// Both settle before either failure is raised, so the rollback finds every picture hosted.
 		const [judgement, early] = await Promise.allSettled([
 			stageJudge(this.env, step, raw, { identify: unidentified, quality: monitored }, instanceId),
