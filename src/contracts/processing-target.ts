@@ -40,8 +40,6 @@ export type ResourceProcessingTarget = z.infer<typeof ResourceProcessingTargetSc
 export const ResourceImportDispatchSchema = z.strictObject({
 	/** The import's request UUID, which Web also uses to track its progress. */
 	requestId: z.uuid(),
-	/** Ignored: Web 1.8.38, live while this deploys, still sends who asked. Goes in the next release. */
-	userId: z.string().optional(),
 	/** A link to fetch, or an upload's Resource, which Web made with the upload, to read from its file. */
 	payload: z.discriminatedUnion('kind', [
 		ResourceDraftTargetSchema.pick({ kind: true, url: true }),
