@@ -178,7 +178,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		}
 	}
 
-	/** The Resource a run reads for: the one read again, or for a link a new id, chosen once. */
+	/** The Resource a run reads for: the one read again, or for a link the new id it was started with. */
 	private async runResource(step: WorkflowStep, target: ResourceProcessingTarget): Promise<RunResource> {
 		switch (target.kind) {
 			case 'reacquire':
@@ -189,7 +189,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					...(target.rederive ? { rederive: true } : {}),
 				};
 			case 'draft':
-				return { id: await step.do('choose-resource-id-v1', async () => crypto.randomUUID()), resolves: true };
+				return {
+					// The step is for runs started before 1.8.42; gone in the release after.
+					id: target.newResourceId ?? (await step.do('choose-resource-id-v1', async () => crypto.randomUUID())),
+					resolves: true,
+				};
 		}
 	}
 

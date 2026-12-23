@@ -37,7 +37,11 @@ const lead = {
 /** A workflow acquires for the request it leads, and settles every request waiting on the same key. */
 export const ResourceProcessingTargetSchema = z.discriminatedUnion('kind', [
 	ReacquireTargetSchema.extend(lead),
-	DraftTargetSchema.extend(lead),
+	DraftTargetSchema.extend({
+		...lead,
+		/** The id a new Resource takes, and its pictures and PDF before it is written. Runs started before 1.8.42 have none. */
+		newResourceId: z.uuid().optional(),
+	}),
 ]);
 export type ResourceProcessingTarget = z.infer<typeof ResourceProcessingTargetSchema>;
 
@@ -156,11 +160,15 @@ async function insertRequests(
 	return written.filter((row) => row.status === 'pending' && row.workflowId);
 }
 
-/** A lead and what its workflow acquires: a link, or a Resource read again; none when that Resource was deleted meanwhile. */
+/**
+ * A lead and what its workflow acquires: a link, or a Resource read again; none when that Resource was deleted meanwhile.
+ * Each attempt at a link takes a new id: an earlier one's PDF may be swept already. Started again, a workflow keeps its
+ * first parameters.
+ */
 function toLead(row: RequestRow): RequestLead {
 	const { id, monitored, url, resourceId, hints } = row;
 	const params: ResourceProcessingTarget | null = url
-		? { kind: 'draft', url, ...(hints ? { sourceHints: hints } : {}), requestId: id, monitored }
+		? { kind: 'draft', url, ...(hints ? { sourceHints: hints } : {}), requestId: id, monitored, newResourceId: crypto.randomUUID() }
 		: resourceId
 			? {
 					kind: 'reacquire',
