@@ -508,7 +508,9 @@ async function claimRow(tx: NodePgDatabase, resource: HostedResource, contentLen
 	if (kindHas(resource.kind, 'pdf')) {
 		// A PDF is swept only once it is `deleting`, which the sweep, or an account purge for an upload, sets under this
 		// row lock.
-		const pdf = await tx.execute(sql`SELECT id FROM stored_objects WHERE id = ${ownId}::uuid AND status <> 'deleting' FOR UPDATE`);
+		const pdf = await tx.execute<{ id: string }>(
+			sql`SELECT id FROM stored_objects WHERE id = ${ownId}::uuid AND status <> 'deleting' FOR UPDATE`,
+		);
 		if (!pdf.rows.length) throw new NonRetryableError('Stored PDF was purged before its Resource committed');
 	}
 	// A link is the Resource its identity names, if one is here already. A Resource read again is the row it is.
@@ -620,7 +622,7 @@ export async function beginFetchedPdf(
 	id: string,
 	pdf: Readonly<{ fileName: string | null; byteSize: number; contentHash: string }>,
 ) {
-	const { rowCount } = await db.execute(sql`
+	const { rowCount } = await db.execute<Record<string, never>>(sql`
 		INSERT INTO stored_objects AS object (id, user_id, origin, status, file_name, media_type, byte_size, content_hash)
 		VALUES (${id}::uuid, NULL, 'fetched', 'pending', ${pdf.fileName}, ${PDF_MIME}, ${pdf.byteSize}, ${pdf.contentHash})
 		ON CONFLICT (id) DO UPDATE SET file_name = EXCLUDED.file_name, byte_size = EXCLUDED.byte_size,
@@ -713,6 +715,6 @@ async function trackSiteDefaultPreview(db: NodePgDatabase, resourceId: string, r
 
 /** Deletes the Resource, whose rows in every table that names it go with it; false when it was already gone. */
 export async function deleteResource(db: NodePgDatabase, resourceId: string): Promise<boolean> {
-	const { rowCount } = await db.execute(sql`DELETE FROM resources WHERE id = ${resourceId}::uuid`);
+	const { rowCount } = await db.execute<Record<string, never>>(sql`DELETE FROM resources WHERE id = ${resourceId}::uuid`);
 	return Boolean(rowCount);
 }

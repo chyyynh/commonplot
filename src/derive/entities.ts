@@ -115,7 +115,9 @@ async function mergeEntities(db: NodePgDatabase, loserId: string, winnerId: stri
 	const loser = sql`${loserId}::uuid`;
 	const winner = sql`${winnerId}::uuid`;
 	return db.transaction(async (tx) => {
-		const { rows } = await tx.execute(sql`SELECT id FROM entities WHERE id IN (${loser}, ${winner}) ORDER BY id FOR UPDATE`);
+		const { rows } = await tx.execute<{ id: string }>(
+			sql`SELECT id FROM entities WHERE id IN (${loser}, ${winner}) ORDER BY id FOR UPDATE`,
+		);
 		if (rows.length < 2) return false;
 		// Move every child reference in one CTE before deleting `loser` in its own statement so `ON DELETE CASCADE` sees
 		// only the remaining unmoved duplicates on `loser`.
@@ -878,7 +880,7 @@ async function matchNamedEntity(env: CoreEnv, db: NodePgDatabase, entity: Unmatc
  */
 export async function matchEntities(env: CoreEnv, db: NodePgDatabase) {
 	// Remove entities nothing holds any more (older than a day so active writers are left alone).
-	const { rowCount: removed } = await db.execute(sql`
+	const { rowCount: removed } = await db.execute<Record<string, never>>(sql`
 		DELETE FROM entities WHERE id IN (
 			SELECT e.id FROM entities e
 			WHERE e.created_at < NOW() - interval '1 day'

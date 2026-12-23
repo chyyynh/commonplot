@@ -25,14 +25,14 @@ registerHooks({
 		return next(specifier, context);
 	},
 });
-const { drizzle } = await import('drizzle-orm/node-postgres');
+const { drizzle, nodePgRawTextTypes } = await import('drizzle-orm/node-postgres');
 const { sql } = await import('drizzle-orm');
 const pg = (await import('pg')).default;
 const { normalizeAcquiredResource } = await import('../src/acquire/normalize.ts');
 const { recordRequests } = await import('../src/ingest/requests.ts');
 const { persistResolvedResource } = await import('../src/store/resources.ts');
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, types: nodePgRawTextTypes });
 const db = drizzle({ client: pool });
 const tag = `rp${crypto.randomUUID().slice(0, 6)}`;
 const users = [`${tag}-a`, `${tag}-b`];
