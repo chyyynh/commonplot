@@ -5,7 +5,7 @@ import { z } from 'zod';
  * the same lists in CHECK constraints, and `scripts/check-sql-schema.mjs` fails when the two differ.
  */
 
-export const RESOURCE_CREATOR_ROLES = ['author', 'submitter', 'channel'] as const;
+export const RESOURCE_CREATOR_ROLES = ['author', 'channel'] as const;
 type ResourceCreatorRole = (typeof RESOURCE_CREATOR_ROLES)[number];
 /** One credited name in `resources.byline`, and the platform account it was published from when there is one. */
 export type ResourceBylineEntry = Readonly<{ role: ResourceCreatorRole; name: string; account?: ResourceCreator['account'] }>;
@@ -152,7 +152,7 @@ export function kindHas<R extends ResourceKindRule>(kind: ResourceKind, rule: R)
 }
 
 /** Platforms a Resource can belong to (independent of its `kind`). */
-export const RESOURCE_PLATFORM_NAMES = ['lesswrong', 'hackernews', 'twitter', 'youtube'] as const;
+export const RESOURCE_PLATFORM_NAMES = ['lesswrong', 'twitter', 'youtube'] as const;
 export type ResourcePlatform = (typeof RESOURCE_PLATFORM_NAMES)[number];
 
 export const ResourceCreatorsSchema = z.array(ResourceCreatorSchema);

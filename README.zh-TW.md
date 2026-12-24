@@ -28,7 +28,6 @@
 | 上傳的圖片 | 由模型描述畫面，並抄下圖中的文字 |
 | X | 貼文或長文，連同媒體和引用的貼文，來自 FxTwitter |
 | YouTube | Data API 的影片資料、說明欄裡的章節，以及字幕 |
-| Hacker News | 分享連結的主題會讀它連到的網頁；純文字主題讀它自己的內容。底下的留言不讀 |
 | LessWrong | 用 GraphQL 取得文章的 Markdown |
 | Discourse | 主題的第一篇，不含回覆 |
 

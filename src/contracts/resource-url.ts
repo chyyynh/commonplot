@@ -17,11 +17,6 @@ export const RESOURCE_PLATFORMS = {
 				: undefined,
 		url: (id) => `https://lesswrong.com/posts/${id}`,
 	},
-	hackernews: {
-		identifier: z.string().regex(/^[1-9]\d*$/),
-		identify: (host, url) => (host === 'news.ycombinator.com' && url.pathname === '/item' ? url.searchParams.get('id') : undefined),
-		url: (id) => `https://news.ycombinator.com/item?id=${id}`,
-	},
 	twitter: {
 		identifier: z.string().regex(/^\d+$/),
 		// Embed mirrors serve the same `/:user/status/:id` paths; `/i/web/status/:id` is X's own share form.

@@ -6,22 +6,13 @@ import type { ResourcePlatform } from '../contracts/resource-kinds';
 import { RESOURCE_PLATFORMS, type ResolvedResourceUrl, resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { isPageSite, stageIdentify } from '../judge/identify';
-import { stageHackerNewsAcquisition } from './hackernews';
 import { stageStoredImage } from './image';
 import { stageLessWrongAcquisition } from './lesswrong';
 import { normalizeAcquiredResource } from './normalize';
 import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
 import { stagePdfDocument, storedPdfSource } from './pdf';
 import { stageTwitterAcquisition } from './twitter';
-import type {
-	AcquiredResource,
-	AcquisitionInput,
-	ExtraResourceKey,
-	ExtractionResult,
-	PlatformResource,
-	ReadDocument,
-	StoredPdf,
-} from './types';
+import type { AcquiredResource, AcquisitionInput, ExtractionResult, PlatformResource, ReadDocument, StoredPdf } from './types';
 import { stageWebAcquisition } from './web';
 import { stageYouTubeAcquisition } from './youtube';
 
@@ -43,17 +34,13 @@ type UrlExtractor = (context: UrlContext) => Promise<ExtractionResult | null>;
 /** Wraps an extractor backed by a registered `ResourcePlatform`, stamping its canonical identity onto the output. */
 function platformExtractor(
 	platform: ResourcePlatform,
-	run: (
-		env: CoreEnv,
-		step: WorkflowStep,
-		id: string,
-	) => Promise<PlatformResource | { redirect: string; extraKeys?: readonly ExtraResourceKey[] }>,
+	run: (env: CoreEnv, step: WorkflowStep, id: string) => Promise<PlatformResource | { redirect: string }>,
 ): UrlExtractor {
 	return async ({ env, step, detected }) => {
 		if (detected.resourcePlatform !== platform) return null;
 		const id = detected.identifiers[0]!.value;
 		const acquired = await run(env, step, id);
-		if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect, extraKeys: acquired.extraKeys };
+		if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect };
 		return {
 			outcome: 'resource',
 			resource: {
@@ -71,7 +58,6 @@ function platformExtractor(
  * `ResourcePlatform` identity plug in right alongside platform extractors.
  */
 const URL_EXTRACTORS: readonly UrlExtractor[] = [
-	platformExtractor('hackernews', (_env, step, id) => stageHackerNewsAcquisition(step, id)),
 	platformExtractor('lesswrong', (_env, step, id) => stageLessWrongAcquisition(step, id)),
 	platformExtractor('twitter', (_env, step, id) => stageTwitterAcquisition(step, id)),
 	platformExtractor('youtube', stageYouTubeAcquisition),
@@ -127,7 +113,6 @@ async function stageUrlAcquisition(
 	let current = input.url;
 	let identifiers = input.identifiers ?? [];
 	let storedPdf = input.storedPdf;
-	const extraKeys: ExtraResourceKey[] = [];
 
 	for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
 		const detected = resolveResourceUrl(current);
@@ -148,7 +133,6 @@ async function stageUrlAcquisition(
 		}
 		if (!result) throw new NonRetryableError(`No extractor matched ${detected.url}`);
 		if (result.outcome === 'redirect') {
-			if (result.extraKeys) extraKeys.push(...result.extraKeys);
 			current = result.url;
 			identifiers = [];
 			storedPdf = undefined;
@@ -169,10 +153,7 @@ async function stageUrlAcquisition(
 				resource = await stageDocument(env, step, result.document, input.resourceId, input.processingId);
 			}
 		}
-		return {
-			resource: extraKeys.length ? { ...resource, extraKeys: [...(resource.extraKeys ?? []), ...extraKeys] } : resource,
-			unidentified,
-		};
+		return { resource, unidentified };
 	}
 	throw new NonRetryableError(`Resource ${input.url} redirects more than ${MAX_REDIRECTS} times`);
 }
