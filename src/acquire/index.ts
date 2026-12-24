@@ -34,17 +34,15 @@ type UrlExtractor = (context: UrlContext) => Promise<ExtractionResult | null>;
 /** Wraps an extractor backed by a registered `ResourcePlatform`, stamping its canonical identity onto the output. */
 function platformExtractor(
 	platform: ResourcePlatform,
-	run: (env: CoreEnv, step: WorkflowStep, id: string) => Promise<PlatformResource | { redirect: string }>,
+	run: (env: CoreEnv, step: WorkflowStep, id: string) => Promise<PlatformResource>,
 ): UrlExtractor {
 	return async ({ env, step, detected }) => {
 		if (detected.resourcePlatform !== platform) return null;
 		const id = detected.identifiers[0]!.value;
-		const acquired = await run(env, step, id);
-		if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect };
 		return {
 			outcome: 'resource',
 			resource: {
-				...acquired,
+				...(await run(env, step, id)),
 				resourcePlatform: platform,
 				resourceIdentifiers: detected.identifiers,
 				url: RESOURCE_PLATFORMS[platform].url(id),

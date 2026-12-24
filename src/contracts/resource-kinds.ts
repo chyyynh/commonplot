@@ -5,6 +5,10 @@ import { z } from 'zod';
  * the same lists in CHECK constraints, and `scripts/check-sql-schema.mjs` fails when the two differ.
  */
 
+/** Platforms a Resource can belong to, and whose accounts are entities (byline accounts and X/YouTube monitors). */
+export const RESOURCE_PLATFORM_NAMES = ['lesswrong', 'twitter', 'youtube'] as const;
+export type ResourcePlatform = (typeof RESOURCE_PLATFORM_NAMES)[number];
+
 export const RESOURCE_CREATOR_ROLES = ['author', 'channel'] as const;
 type ResourceCreatorRole = (typeof RESOURCE_CREATOR_ROLES)[number];
 /** One credited name in `resources.byline`, and the platform account it was published from when there is one. */
@@ -40,9 +44,7 @@ const ResourceCreatorSchema = z.strictObject({
 	profileUrl: optionalHttpUrl.optional(),
 	verified: z.boolean().optional(),
 	/** The platform account behind the byline, by the id the platform never reassigns. */
-	get account() {
-		return z.strictObject({ platform: z.enum(ENTITY_IDENTITY_SOURCES), id: z.string().trim().min(1) }).optional();
-	},
+	account: z.strictObject({ platform: z.enum(RESOURCE_PLATFORM_NAMES), id: z.string().trim().min(1) }).optional(),
 });
 
 export type ResourceCreator = Readonly<z.infer<typeof ResourceCreatorSchema>>;
@@ -151,10 +153,6 @@ export function kindHas<R extends ResourceKindRule>(kind: ResourceKind, rule: R)
 	return RESOURCE_KINDS[kind][rule];
 }
 
-/** Platforms a Resource can belong to (independent of its `kind`). */
-export const RESOURCE_PLATFORM_NAMES = ['lesswrong', 'twitter', 'youtube'] as const;
-export type ResourcePlatform = (typeof RESOURCE_PLATFORM_NAMES)[number];
-
 export const ResourceCreatorsSchema = z.array(ResourceCreatorSchema);
 export type ResourceMediaAttachment = Readonly<z.infer<typeof ResourceMediaAttachmentSchema>>;
 
@@ -165,9 +163,6 @@ export const RESOURCE_KEY_SCHEMES = ['url', ...PAPER_IDENTIFIER_SCHEMES, ...RESO
 export const ENTITY_TYPES = ['person', 'organization', 'product', 'work', 'event'] as const;
 export type EntityType = (typeof ENTITY_TYPES)[number];
 
-/** The platforms whose accounts are entities: a byline's account, and what an X or YouTube monitor follows. */
-export const ENTITY_IDENTITY_SOURCES = ['lesswrong', 'twitter', 'youtube'] as const satisfies readonly ResourcePlatform[];
-export type EntityIdentitySource = (typeof ENTITY_IDENTITY_SOURCES)[number];
 /** What an account shows, as its latest Resource had it; its name is its entity's and each byline's. */
 export type EntityIdentityProfile = Readonly<{ handle?: string; avatarUrl?: string; profileUrl?: string; verified?: boolean }>;
 
