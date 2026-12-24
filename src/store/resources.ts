@@ -323,20 +323,25 @@ async function writeCanonicalResource(
 			FROM creator_accounts account
 			WHERE NOT EXISTS (SELECT 1 FROM entity_identities known WHERE known.source = account.scheme AND known.external_id = account.value)
 			RETURNING id
-		), named_entities AS (
-			INSERT INTO entity_aliases (normalized, entity_id, written)
-			SELECT DISTINCT ON (written.key, created.id) written.key, created.id, written.name
-			FROM creator_accounts account JOIN created_entities created ON created.id = account.fresh
-			CROSS JOIN jsonb_to_recordset(account.names) AS written(key text, name text)
-			ORDER BY written.key, created.id
-			ON CONFLICT DO NOTHING
-		), stored_identities AS (
-			INSERT INTO entity_identities AS stored (source, external_id, entity_id, profile)
-			SELECT account.scheme, account.value, COALESCE(known.entity_id, created.id), account.profile
+		), resolved_accounts AS (
+			SELECT account.scheme, account.value, COALESCE(known.entity_id, created.id) AS entity_id, account.names, account.profile
 			FROM creator_accounts account
 			LEFT JOIN entity_identities known ON known.source = account.scheme AND known.external_id = account.value
 			LEFT JOIN created_entities created ON created.id = account.fresh
-			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
+		), named_entities AS (
+			INSERT INTO entity_aliases (normalized, entity_id, written)
+			SELECT DISTINCT ON (written.key, account.entity_id) written.key, account.entity_id, written.name
+			FROM resolved_accounts account
+			CROSS JOIN jsonb_to_recordset(account.names) AS written(key text, name text)
+			ORDER BY written.key, account.entity_id
+			ON CONFLICT DO NOTHING
+		), stored_identities AS (
+			INSERT INTO entity_identities AS stored (source, external_id, entity_id, profile)
+			SELECT account.scheme, account.value, account.entity_id, account.profile
+			FROM resolved_accounts account
+			ON CONFLICT (source, external_id) DO UPDATE
+			SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
+			WHERE stored.profile IS DISTINCT FROM (stored.profile || EXCLUDED.profile)
 		), written_links AS (
 			INSERT INTO resource_links (source_resource_id, kind, ordinal, normalized_url, target_resource_id)
 			SELECT written_resource.id, resolved.kind, resolved.ordinal, resolved.normalized_url,

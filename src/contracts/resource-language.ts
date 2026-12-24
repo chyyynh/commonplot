@@ -17,7 +17,7 @@ export const DETECTED_LANGUAGES = {
  * Whether an original is already written in `lang`, a region (`en-US`) included: its title and text are then that
  * language's, and nothing is translated into it.
  */
-function isWrittenInOriginal(originalLang: string, lang: ContentTranslationLang): boolean {
+export function isWrittenInLanguage(originalLang: string, lang: string): boolean {
 	return originalLang === lang || originalLang.startsWith(`${lang}-`);
 }
 
@@ -29,7 +29,7 @@ export function isTranslatableKind(kind: ResourceKind): boolean {
 
 /** The one translation policy: whatever is read as words translates into every language but its own. */
 export function isTranslatable(resource: { kind: ResourceKind; originalLang: string }, lang: ContentTranslationLang): boolean {
-	return isTranslatableKind(resource.kind) && !isWrittenInOriginal(resource.originalLang, lang);
+	return isTranslatableKind(resource.kind) && !isWrittenInLanguage(resource.originalLang, lang);
 }
 
 /** Longer automatic translations wait for a reader to request and pay for them. */

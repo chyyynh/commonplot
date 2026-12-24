@@ -8,7 +8,7 @@ import pLimit from 'p-limit';
 import { z } from 'zod';
 import type { ContentTranslationLang } from '../contracts/languages';
 import { autolinkLiterals, isProseBlock, type ProseBlock } from '../contracts/markdown';
-import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../lib/ai-model';
+import { AiOutputError, aiRetryDelay, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject, WRITING_LANGUAGES } from '../lib/ai-model';
 import { errorMessage } from '../lib/response';
 
 /** A content translation: the translated title (when titled), excerpt, and mdast tree with each block translated. */
@@ -375,15 +375,8 @@ export const failureReason = (error: unknown): string => (error instanceof Error
 
 const MAX_TRANSLATION_OUTPUT_TOKENS = 12_000;
 
-/** Taiwan's written Chinese: what a zh-Hant translation adds to the shared contract. */
-const ZH_HANT_STYLE = [
-	"Write the Traditional Chinese used in Taiwan, with Taiwan's vocabulary: 新創公司, 機車, 載貨自行車, 城市移動, never 初創, 摩托車, 出行 or 貨物自行車. An original in Simplified Chinese becomes natural Taiwan Traditional Chinese",
-	'Chinese prose uses full-width punctuation (，。；：！？、「」『』), not English half-width marks; symbols inside URLs, emails, code, version numbers, decimals and whole English phrases stay as written',
-	'Leave no space before or after full-width punctuation',
-	"Parentheses are half-width ( ), as Taiwan technical writing sets them, whatever they hold: one space outside each where a character or word sits next to it, none inside, and none against punctuation or a line's edge. 「ReSum (Wu et al., 2025) 是一種範式」, 「代理上下文最佳化 (ACON) 會壓縮」, 「這套工具 (去年推出) 現在已經免費。」; never 「ReSum（Wu et al., 2025）是」 or 「工具(去年推出)現在」",
-	'Years, dates, times, amounts, percentages and measurements are Arabic numerals, as Taiwan news writes them: 2030 年, 11 月 9 日, 9,300 億韓元, 90%, 100 千瓦; never 二○三○年 or 二〇三〇年. Chinese numerals stay only in words built on them, such as 第三代, 一些 or 九成',
-	`A dash is English punctuation and Chinese prose drops it: an aside set off by —, -- or a spaced - becomes commas or parentheses; a dash leading to an explanation, conclusion or list becomes a colon; one joining two clauses becomes a comma or full stop, or the sentence is rebuilt. Keep 「——」 only where speech breaks off or changes course, as in interviews and transcripts. "The tool — which shipped last year — is now free." becomes 「這套工具 (去年推出) 現在已經免費。」; "There's one fix — rewrite it." becomes 「解法只有一個：重寫。」`,
-].join('\n- ');
+/** Extra dash rule for full-text zh-Hant translation on top of the shared Taiwan Chinese style. */
+const ZH_HANT_DASH_RULE = `A dash is English punctuation and Chinese prose drops it: an aside set off by —, -- or a spaced - becomes commas or parentheses; a dash leading to an explanation, conclusion or list becomes a colon; one joining two clauses becomes a comma or full stop, or the sentence is rebuilt. Keep 「——」 only where speech breaks off or changes course, as in interviews and transcripts. "The tool — which shipped last year — is now free." becomes 「這套工具 (去年推出) 現在已經免費。」; "There's one fix — rewrite it." becomes 「解法只有一個：重寫。」`;
 
 /** The translation contract for a target `name` with its own `style` (vocabulary, punctuation, register). */
 function translationSystemPrompt(name: string, style: string) {
@@ -416,21 +409,20 @@ Format contract:
 - Output only the schema's result, with no explanation or extra paragraph, and never drop body text. Proper nouns, product names or single letters that need no translation stay as written.`;
 }
 
-const translationTarget = (name: string, style: string, locale: Record<string, string>) => ({
-	system: translationSystemPrompt(name, style),
-	locale,
-	description: `Complete, faithful, naturally edited ${name} prose blocks keyed by exact input segment IDs.`,
-});
+const translationTarget = (lang: ContentTranslationLang, locale: Record<string, string>, extraStyle: readonly string[] = []) => {
+	const { name, style } = WRITING_LANGUAGES[lang];
+	return {
+		system: translationSystemPrompt(name, [...style, ...extraStyle].join('\n- ')),
+		locale,
+		description: `Complete, faithful, naturally edited ${name} prose blocks keyed by exact input segment IDs.`,
+	};
+};
 
 /** How a document is translated into each content translation language: its system prompt and how the batch names it. */
 const TRANSLATION_TARGETS = {
-	'zh-Hant': translationTarget('Taiwan Traditional Chinese', ZH_HANT_STYLE, { targetLocale: 'zh-Hant', editorialVariant: 'zh-TW' }),
-	en: translationTarget('English', 'Use standard English punctuation and spacing.', { targetLocale: 'en' }),
-	ja: translationTarget(
-		'Japanese',
-		'Write natural Japanese in the register of the original (である調 for articles, です・ます調 where the original addresses the reader), with full-width punctuation (、。「」『』（）) and no spaces between Japanese words; keep normal spaces inside Latin phrases. Never write Chinese.',
-		{ targetLocale: 'ja' },
-	),
+	'zh-Hant': translationTarget('zh-Hant', { targetLocale: 'zh-Hant', editorialVariant: 'zh-TW' }, [ZH_HANT_DASH_RULE]),
+	en: translationTarget('en', { targetLocale: 'en' }),
+	ja: translationTarget('ja', { targetLocale: 'ja' }),
 } as const satisfies Record<ContentTranslationLang, ReturnType<typeof translationTarget>>;
 
 /** Each segment's verified translation, or null where the model broke its tags; the rest of the batch still lands. */

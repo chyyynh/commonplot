@@ -1,5 +1,6 @@
 import type { WorkflowDynamicDelayContext } from 'cloudflare:workers';
 import { z } from 'zod';
+import type { ContentTranslationLang } from '../contracts/languages';
 
 /**
  * Text models are OpenRouter slugs, run with the product's OpenRouter key stored on the `product-ai` gateway (BYOK),
@@ -14,6 +15,30 @@ export const CORE_TEXT_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 // DeepSeek defaults to high effort, and even `low` can think through a whole batch's output budget and leave no
 // answer. Translation and summaries need no reasoning, so it is off.
 export const CORE_TEXT_REASONING = 'none';
+
+/** Shared writing conventions per content language, used by both full-text translation and image captions. */
+export const WRITING_LANGUAGES = {
+	'zh-Hant': {
+		name: 'Taiwan Traditional Chinese',
+		style: [
+			"Write the Traditional Chinese used in Taiwan, with Taiwan's vocabulary: 新創公司, 機車, 載貨自行車, 城市移動, never 初創, 摩托車, 出行 or 貨物自行車. An original in Simplified Chinese becomes natural Taiwan Traditional Chinese",
+			'Chinese prose uses full-width punctuation (，。；：！？、「」『』), not English half-width marks; symbols inside URLs, emails, code, version numbers, decimals and whole English phrases stay as written',
+			'Leave no space before or after full-width punctuation',
+			"Parentheses are half-width ( ), as Taiwan technical writing sets them, whatever they hold: one space outside each where a character or word sits next to it, none inside, and none against punctuation or a line's edge. 「ReSum (Wu et al., 2025) 是一種範式」, 「代理上下文最佳化 (ACON) 會壓縮」, 「這套工具 (去年推出) 現在已經免費。」; never 「ReSum（Wu et al., 2025）是」 or 「工具(去年推出)現在」",
+			'Years, dates, times, amounts, percentages and measurements are Arabic numerals, as Taiwan news writes them: 2030 年, 11 月 9 日, 9,300 億韓元, 90%, 100 千瓦; never 二○三○年 or 二〇三〇年. Chinese numerals stay only in words built on them, such as 第三代, 一些 or 九成',
+		],
+	},
+	en: {
+		name: 'English',
+		style: ['Use standard English punctuation and spacing.'],
+	},
+	ja: {
+		name: 'Japanese',
+		style: [
+			'Write natural Japanese in the register of the original (である調 for articles, です・ます調 where the original addresses the reader), with full-width punctuation (、。「」『』（）) and no spaces between Japanese words; keep normal spaces inside Latin phrases. Never write Chinese.',
+		],
+	},
+} as const satisfies Record<ContentTranslationLang, { name: string; style: readonly string[] }>;
 
 export type GatewayMetadata = NonNullable<GatewayOptions['metadata']>;
 type AiEnv = Pick<CoreEnv, 'AI' | 'AI_GATEWAY_ENVIRONMENT'>;

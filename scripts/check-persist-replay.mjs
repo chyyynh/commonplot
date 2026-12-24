@@ -64,7 +64,6 @@ const view = ({ id, outcome, deriveEntities, asked, revision }) => ({
 	asked,
 });
 const same = (a, b) => JSON.stringify(view(a)) === JSON.stringify(view(b));
-const blob = async () => true;
 let failed = false;
 const check = (name, ok, detail) => {
 	console.info(ok ? 'PASS' : 'FAIL', name, ok ? '' : JSON.stringify(detail));
@@ -76,8 +75,8 @@ const importA = crypto.randomUUID();
 // The id a run chooses before it hosts the draft's images.
 const draftA = { id: crypto.randomUUID(), resolves: true };
 const [leadA] = await recordRequests(db, [{ id: importA, target: { kind: 'draft', url } }]);
-const first = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId, blob);
-const again = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId, blob);
+const first = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId);
+const again = await persistResolvedResource(db, hosted('hello world, the first text'), draftA, leadA.id, leadA.workflowId);
 check('draft: first run writes', first.outcome === 'written' && first.asked[0] === importA && first.deriveEntities, view(first));
 check('draft: a new row takes the id its run chose', first.id === draftA.id, { chosen: draftA.id, written: first.id });
 check('draft: replay answers the same', same(first, again), { first: view(first), again: view(again) });
@@ -86,8 +85,8 @@ check('draft: replay answers the same', same(first, again), { first: view(first)
 const importB = crypto.randomUUID();
 const draftB = { id: crypto.randomUUID(), resolves: true };
 const [leadB] = await recordRequests(db, [{ id: importB, target: { kind: 'draft', url } }]);
-const kept = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId, blob);
-const keptAgain = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId, blob);
+const kept = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId);
+const keptAgain = await persistResolvedResource(db, hosted('hello world, the first text'), draftB, leadB.id, leadB.workflowId);
 check(
 	'kept: second import keeps',
 	kept.outcome === 'kept' && kept.asked.length === 1 && kept.asked[0] === importB && !kept.deriveEntities,
@@ -100,8 +99,8 @@ check('created: only the request that made the row says so', made.length === 1 &
 // 3. A resync that replaces the text, then the same step again.
 const [leadC] = await recordRequests(db, [{ target: { kind: 'reacquire', resourceId: first.id, force: true } }]);
 const target = { id: first.id, resolves: false, force: true };
-const resynced = await persistResolvedResource(db, hosted('a second, different text'), target, leadC.id, leadC.workflowId, blob);
-const resyncedAgain = await persistResolvedResource(db, hosted('a second, different text'), target, leadC.id, leadC.workflowId, blob);
+const resynced = await persistResolvedResource(db, hosted('a second, different text'), target, leadC.id, leadC.workflowId);
+const resyncedAgain = await persistResolvedResource(db, hosted('a second, different text'), target, leadC.id, leadC.workflowId);
 check(
 	'resync: writes new text',
 	resynced.outcome === 'written' && resynced.revision === first.revision + 1 && resynced.deriveEntities,
@@ -113,15 +112,8 @@ check('resync: replay answers the same', same(resynced, resyncedAgain), { resync
 await db.execute(sql`UPDATE resource_derivations SET status = 'done', retry_at = NULL WHERE resource_id = ${first.id}::uuid`);
 const [leadMinor] = await recordRequests(db, [{ target: { kind: 'reacquire', resourceId: first.id } }]);
 const minorTarget = { id: first.id, resolves: false };
-const minor = await persistResolvedResource(db, hosted('a second, different text'), minorTarget, leadMinor.id, leadMinor.workflowId, blob);
-const minorAgain = await persistResolvedResource(
-	db,
-	hosted('a second, different text'),
-	minorTarget,
-	leadMinor.id,
-	leadMinor.workflowId,
-	blob,
-);
+const minor = await persistResolvedResource(db, hosted('a second, different text'), minorTarget, leadMinor.id, leadMinor.workflowId);
+const minorAgain = await persistResolvedResource(db, hosted('a second, different text'), minorTarget, leadMinor.id, leadMinor.workflowId);
 check(
 	'same-text resync: keeps revision and settled derivations',
 	minor.outcome === 'written' && minor.revision === resynced.revision && !minor.deriveEntities,
