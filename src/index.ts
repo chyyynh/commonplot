@@ -1,7 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { z } from 'zod';
 import { resourceImageOwner } from './contracts/image-mapping';
-import type { ContentTranslationLang } from './contracts/languages';
 import { matchEntities } from './derive/entities';
 import { DeriveSchema, requestDerivation, sweepDerivations } from './derive/workflow';
 import type {} from './env';
@@ -88,35 +87,5 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	/** The public corpus nearest some words (`text`) or some Resources (`like`); the app filters and hydrates it. */
 	search(input: SearchInput) {
 		return search(this.env, input);
-	}
-
-	// What Web called before 1.8.41, for the minutes a deploy has the new Core beside the old Web. Gone in the release after.
-
-	async dispatchResourceImport({
-		requestId,
-		payload,
-	}: {
-		requestId: string;
-		payload: { kind: 'draft'; url: string } | { kind: 'reacquire'; resourceId: string };
-	}): Promise<void> {
-		await this.acquire({ requestId, ...(payload.kind === 'draft' ? { url: payload.url } : { resourceId: payload.resourceId }) });
-	}
-
-	async resyncResource(
-		resourceId: string,
-		{ entities, ...options }: { force?: boolean; rederive?: boolean; entities?: boolean; lang?: string } = {},
-	) {
-		if (!entities) return this.acquire({ resourceId, ...options });
-		const derived = await this.derive(resourceId, { kind: 'entities' });
-		return derived.status === 'running' ? derived.workflowId : null;
-	}
-
-	async requestResourceTranslation(resourceId: string, lang: ContentTranslationLang) {
-		const derived = await this.derive(resourceId, { kind: 'translation', lang });
-		return derived.status === 'running' ? { status: derived.status, admitted: derived.workflowId !== null } : derived;
-	}
-
-	removeResource(resourceId: string) {
-		return this.remove(resourceId);
 	}
 }

@@ -522,9 +522,9 @@ export class PdfRender extends DurableObject<CoreEnv> {
 			const container = this.ctx.container;
 			if (!container) throw new Error('PdfRender has no attached container');
 			if (coldStart) {
-				// pdf.js holds a whole PDF and its decoded images: a large scanned one peaks near 700 MiB, past `lite`'s
-				// 256 MiB, so it runs on `basic` (1 GiB).
-				container.start({ enableInternet: false, image: container.images['pdf-render'], instance: 'basic' });
+				// pdf.js holds a whole PDF and its decoded images, which ran `basic` (1 GiB) out of memory, and drawing is
+				// all CPU, of which `basic` has a quarter: `standard-2` has one, and 6 GiB.
+				container.start({ enableInternet: false, image: container.images['pdf-render'], instance: 'standard-2' });
 				this.ctx.waitUntil(
 					container.monitor().then(
 						() => console.info({ tag: 'PDF_PARSE', event: 'pdf_render_container_exited' }),

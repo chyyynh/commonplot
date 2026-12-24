@@ -43,9 +43,6 @@ type IngestRun = {
 	writtenAt?: number;
 };
 
-/** Whether a monitor found what this run acquires. */
-const isMonitored = (target: ResourceProcessingTarget) => target.monitored ?? target.requester === 'monitor';
-
 /** Logs one `ingest_run` line, the run's last act, so a replay of the earlier steps never logs it twice. */
 function logIngestRun(
 	event: WorkflowEvent<ResourceProcessingTarget>,
@@ -59,7 +56,7 @@ function logIngestRun(
 		tag: 'INGEST',
 		event: 'ingest_run',
 		workflow_id: event.instanceId,
-		monitored: isMonitored(target),
+		monitored: target.monitored,
 		target_kind: target.kind,
 		outcome,
 		resource_kind: run.resourceKind ?? null,
@@ -130,7 +127,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, resource.id, instanceId);
 		// A monitor's entry is judged before its pictures are hosted, so a rejected one stores none. What the app asked for
 		// someone chose already, and waits for: its pictures are hosted beside the judgement, which takes none out of the tree.
-		const monitored = isMonitored(target);
+		const { monitored } = target;
 		// Both settle before either failure is raised, so the rollback finds every picture hosted.
 		const [judgement, early] = await Promise.allSettled([
 			stageJudge(this.env, step, raw, { identify: unidentified, quality: monitored }, instanceId),
@@ -181,7 +178,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		}
 	}
 
-	/** The Resource a run reads for: the one read again, or for a link a new id, chosen once. */
+	/** The Resource a run reads for: the one read again, or for a link the new id it was started with. */
 	private async runResource(step: WorkflowStep, target: ResourceProcessingTarget): Promise<RunResource> {
 		switch (target.kind) {
 			case 'reacquire':
@@ -192,7 +189,11 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					...(target.rederive ? { rederive: true } : {}),
 				};
 			case 'draft':
-				return { id: await step.do('choose-resource-id-v1', async () => crypto.randomUUID()), resolves: true };
+				return {
+					// The step is for runs started before 1.8.42; gone in the release after.
+					id: target.newResourceId ?? (await step.do('choose-resource-id-v1', async () => crypto.randomUUID())),
+					resolves: true,
+				};
 		}
 	}
 
