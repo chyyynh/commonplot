@@ -224,7 +224,7 @@ async function writeCanonicalResource(
 		: resource.kind === 'page'
 			? clipExcerpt(resource.summary)
 			: (resource.kind === 'document' && resource.kindMetadata !== null && clipExcerpt(resource.summary)) || excerptOf(body.tree);
-	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal, account }) => ({ role, name: literal, account }));
+	const byline: ResourceBylineEntry[] = resource.creators.map(({ literal, account }) => ({ name: literal, account }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},
 		${resource.fileType}, ${sql`COALESCE(${kindHas(resource.kind, 'pdf') ? resourceId : null}::uuid, ${existing ? sql`object_id` : sql`NULL`})`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,

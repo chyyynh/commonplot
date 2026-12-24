@@ -9,10 +9,8 @@ import { z } from 'zod';
 export const RESOURCE_PLATFORM_NAMES = ['lesswrong', 'twitter', 'youtube'] as const;
 export type ResourcePlatform = (typeof RESOURCE_PLATFORM_NAMES)[number];
 
-export const RESOURCE_CREATOR_ROLES = ['author', 'channel'] as const;
-type ResourceCreatorRole = (typeof RESOURCE_CREATOR_ROLES)[number];
 /** One credited name in `resources.byline`, and the platform account it was published from when there is one. */
-export type ResourceBylineEntry = Readonly<{ role: ResourceCreatorRole; name: string; account?: ResourceCreator['account'] }>;
+export type ResourceBylineEntry = Readonly<{ name: string; account?: ResourceCreator['account'] }>;
 export const RESOURCE_LINK_KINDS = ['links_to', 'cites'] as const;
 export type ResourceLinkKind = (typeof RESOURCE_LINK_KINDS)[number];
 /** One printed bibliography entry stored in `resource_content.bibliography`. */
@@ -36,7 +34,6 @@ export function httpUrlSchema(options: { normalize?: boolean } = {}) {
 }
 const optionalHttpUrl = httpUrlSchema();
 const ResourceCreatorSchema = z.strictObject({
-	role: z.enum(RESOURCE_CREATOR_ROLES),
 	/** The name the creator is credited by. */
 	literal: z.string().trim().min(1),
 	handle: z.string().trim().min(1).optional(),
