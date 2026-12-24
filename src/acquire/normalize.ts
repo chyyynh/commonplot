@@ -61,8 +61,9 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	// A post may be its media alone, such as a photo or GIF without a caption.
 	if (!stringifyMarkdown(tree) && !(kindMetadata && 'attachments' in kindMetadata && kindMetadata.attachments.length))
 		throw new NonRetryableError('Resolved Resource requires content');
-	const source = resource.source.trim();
-	if (!source) throw new NonRetryableError('Resolved Resource requires a source name');
+	const source = resource.source?.trim() || null;
+	if (!source && resource.kind !== 'document' && resource.kind !== 'image')
+		throw new NonRetryableError('Resolved Resource requires a source name');
 	const resourcePlatform = resource.resourcePlatform ?? null;
 	const identifiers = ResourceIdentifiersSchema.parse(resource.resourceIdentifiers ?? []);
 	if (

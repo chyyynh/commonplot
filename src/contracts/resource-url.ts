@@ -53,6 +53,13 @@ export function isXHost(hostname: string): boolean {
 	return /(^|\.)(twitter|x)\.com$/.test(hostname);
 }
 
+/** The site host a Resource lives on, lowercased without a leading `www.`; null when it has no HTTP(S) URL. */
+export function sourceHost(url: string | null | undefined): string | null {
+	const parsed = url ? URL.parse(url) : null;
+	if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return null;
+	return parsed.hostname.toLowerCase().replace(/^www\d*\./, '') || null;
+}
+
 export type ResolvedResourceUrl = {
 	url: string;
 	normalizedUrl: string;

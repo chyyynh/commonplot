@@ -30,7 +30,8 @@ export type AcquiredResource = {
 	summary?: string | null;
 	/** The body as the tree its adapter built; `normalizeAcquiredResource` applies `resourceBody`. */
 	tree: Root;
-	source: string;
+	/** Null only for uploads (`document` or `image` without an external site). */
+	source?: string | null;
 	/** Only papers report one, for the ingest log. */
 	contentSource?: PaperContentSource;
 	publishedDate?: string | null;

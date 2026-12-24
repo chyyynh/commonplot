@@ -165,7 +165,7 @@ async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
 	return {
 		kind: 'video',
 		title: snippet.title.trim(),
-		source: channelTitle || 'YouTube',
+		source: 'YouTube',
 		audioLanguage: snippet.defaultAudioLanguage ?? null,
 		publishedDate: snippet.publishedAt,
 		summary: snippet.description,

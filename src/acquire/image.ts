@@ -103,7 +103,7 @@ export async function stageStoredImage(
 	return {
 		kind: 'image',
 		tree: imageBody(reading.caption, reading.text),
-		source: 'File',
+		source: null,
 		kindMetadata: reading.size,
 		fileType: image.mediaType,
 	};
