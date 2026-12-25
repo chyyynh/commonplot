@@ -246,7 +246,6 @@ function twitterCreator(tweet: FxTweet) {
 	const literal = author.name.trim();
 	if (!handle || !literal) throw new NonRetryableError(`Tweet ${tweet.id} has no complete author`);
 	return {
-		role: 'author' as const,
 		literal,
 		handle,
 		...(author.avatar_url?.trim() ? { avatarUrl: author.avatar_url.trim() } : {}),
@@ -399,5 +398,5 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 }
 
 export function stageTwitterAcquisition(step: WorkflowStep, tweetId: string) {
-	return stepJson(step, 'acquire-twitter-v9', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeTweet(tweetId));
+	return stepJson(step, 'acquire-twitter-v10', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeTweet(tweetId));
 }

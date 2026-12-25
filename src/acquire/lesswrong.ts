@@ -93,11 +93,11 @@ async function scrapeLessWrong(postId: string) {
 		),
 		source: 'LessWrong',
 		publishedDate: post.postedAt.trim() || null,
-		creators: post.user && author ? [{ role: 'author', literal: author, account: { platform: 'lesswrong', id: post.user._id } }] : [],
+		creators: post.user && author ? [{ literal: author, account: { platform: 'lesswrong', id: post.user._id } }] : [],
 		subjectUrl: linked,
 	} satisfies PlatformResource;
 }
 
 export async function stageLessWrongAcquisition(step: WorkflowStep, postId: string) {
-	return stepJson(step, 'acquire-lesswrong-v5', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeLessWrong(postId));
+	return stepJson(step, 'acquire-lesswrong-v6', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeLessWrong(postId));
 }

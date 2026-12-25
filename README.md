@@ -30,7 +30,6 @@ Claude.
 | Uploaded image | A model says what it shows and transcribes the text in it |
 | X | A post or an Article, with its media and the post it quotes, from FxTwitter |
 | YouTube | Details from the Data API, chapters from the description, and captions |
-| Hacker News | A link submission is the page it links to; a text post is its own words. Comments under it are not read |
 | LessWrong | The post's Markdown, from GraphQL |
 | Discourse | A topic's first post, without the replies |
 

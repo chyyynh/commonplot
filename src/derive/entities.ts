@@ -3,7 +3,7 @@ import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
 import { z } from 'zod';
 import { cleanText } from '../contracts/markdown';
-import { type EntityIdentitySource, type EntityType, normalizeEntityName } from '../contracts/resource-kinds';
+import { type EntityType, normalizeEntityName, type ResourcePlatform } from '../contracts/resource-kinds';
 import { askJev, JEV_MAX_QUESTIONS, type JevChoiceQuestion, type JevNoulQuestion, type JevQuestion } from '../lib/jev';
 import { lockKeys, withCoreDb } from '../store/db';
 
@@ -25,7 +25,7 @@ type UnmatchedEntity = Readonly<{
 	name: string;
 	type: EntityType;
 	/** The account it is, if it is one. */
-	scheme: EntityIdentitySource | null;
+	scheme: ResourcePlatform | null;
 	value: string | null;
 	handle: string | null;
 	/** Some of the names it has been written by. */
@@ -43,7 +43,7 @@ type EntityCandidate = Readonly<{
 	name: string;
 	type: EntityType;
 	/** The platform of the account it is, if it is one's. */
-	account: EntityIdentitySource | null;
+	account: ResourcePlatform | null;
 	/** How alike the name it was found by is to one of its names: 1 when the keys are the same. */
 	score: number;
 	/** How many Resources are mainly about it. */
@@ -735,9 +735,9 @@ const MATCH_CONCURRENCY = 4;
 /** How sure Jev must be before two entities merge, since a wrong merge moves Resources. */
 const MERGE_CONFIDENCE = 0.8;
 
-type UnmatchedAccount = UnmatchedEntity & { scheme: EntityIdentitySource; value: string };
+type UnmatchedAccount = UnmatchedEntity & { scheme: ResourcePlatform; value: string };
 
-const ACCOUNT_KINDS: Record<EntityIdentitySource, string> = {
+const ACCOUNT_KINDS: Record<ResourcePlatform, string> = {
 	twitter: 'An X account',
 	youtube: 'A YouTube channel',
 	lesswrong: 'A LessWrong user',
@@ -783,7 +783,7 @@ const ACCOUNT_TYPES = {
 	product: 'A product, app, AI model, show, podcast or project',
 } as const satisfies Partial<Record<EntityType, string>>;
 /** Whose accounts are not all people: a company posts on X, and a YouTube channel is often a show. */
-const TYPED_ACCOUNTS: readonly EntityIdentitySource[] = ['twitter', 'youtube'];
+const TYPED_ACCOUNTS: readonly ResourcePlatform[] = ['twitter', 'youtube'];
 /** Jev is this sure of what an account is before its entity stops being a person. */
 const ACCOUNT_TYPE_CONFIDENCE = 0.6;
 

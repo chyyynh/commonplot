@@ -4,7 +4,7 @@ import { toString } from 'mdast-util-to-string';
 import { isHostedImageUrl } from '../contracts/image-mapping';
 import { resourceBody, stringifyMarkdown } from '../contracts/markdown';
 import { isPaperIdentifierScheme } from '../contracts/paper-identity';
-import { ResourceIdentifierSchema, ResourceIdentifiersSchema } from '../contracts/resource';
+import { ResourceIdentifiersSchema } from '../contracts/resource';
 import { kindHas, RESOURCE_KINDS, ResourceCreatorsSchema } from '../contracts/resource-kinds';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
@@ -61,8 +61,9 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	// A post may be its media alone, such as a photo or GIF without a caption.
 	if (!stringifyMarkdown(tree) && !(kindMetadata && 'attachments' in kindMetadata && kindMetadata.attachments.length))
 		throw new NonRetryableError('Resolved Resource requires content');
-	const source = resource.source.trim();
-	if (!source) throw new NonRetryableError('Resolved Resource requires a source name');
+	const source = resource.source?.trim() || null;
+	if (!source && resource.kind !== 'document' && resource.kind !== 'image')
+		throw new NonRetryableError('Resolved Resource requires a source name');
 	const resourcePlatform = resource.resourcePlatform ?? null;
 	const identifiers = ResourceIdentifiersSchema.parse(resource.resourceIdentifiers ?? []);
 	if (
@@ -85,19 +86,10 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	const publishedDate = Number.isNaN(parsedDate) ? (hints?.publishedDate ?? null) : new Date(parsedDate).toISOString();
 	// A date in the future is a provider error; the Resource was published by today at the latest.
 	const today = new Date().toISOString().slice(0, 10);
-	const extraKeys = [
-		...new Map(
-			(resource.extraKeys ?? [])
-				.map((key) => ResourceIdentifierSchema.parse({ ...key, preferred: false }))
-				.filter((key) => !identifiers.some((id) => id.scheme === key.scheme && id.value === key.value))
-				.map((key) => [`${key.scheme}:${key.value}`, key] as const),
-		).values(),
-	];
 	return {
 		...resource,
 		resourcePlatform,
 		resourceIdentifiers: identifiers,
-		extraKeys,
 		title,
 		summary,
 		tree,

@@ -4,6 +4,7 @@ import { DurableObject, type WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { drawnFromPdf, resourceImageOwner } from '../../contracts/image-mapping.ts';
 import { paperIdentityFromText } from '../../contracts/paper-identity.ts';
+import { sourceHost } from '../../contracts/resource-url.ts';
 import { objectKey, PDF_MIME, structuredPdfDocumentKey } from '../../contracts/storage-keys.ts';
 import { coreExports, WORKFLOW_LOCATION_HINT } from '../../exports.ts';
 import { type HostedPicture, hostOwnedImage, ownedImage, ownedImagesNamed } from '../../lib/image-rehosting.ts';
@@ -401,7 +402,7 @@ export async function stagePdfDocument(env: CoreEnv, step: WorkflowStep, pdf: Pd
 	return {
 		url: pdf.url,
 		title: body.title ?? (name.replace(/\.[a-z0-9]{1,8}$/i, '') || name),
-		source: pdf.url ? new URL(pdf.url).hostname.replace(/^www\./, '') : 'File',
+		source: sourceHost(pdf.url),
 		printed: { ...paperIdentityFromText(body.paperIdentifierText), title: body.title },
 		fileType: PDF_MIME,
 		...(cover ? { previewImageUrl: cover.url, previewImageWidth: cover.width, previewImageHeight: cover.height } : {}),

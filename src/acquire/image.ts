@@ -2,9 +2,9 @@ import type { WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { BlockContent, PhrasingContent, Root } from 'mdast';
 import { z } from 'zod';
-import { type ContentTranslationLang, LANGUAGES } from '../contracts/languages';
+import type { ContentTranslationLang } from '../contracts/languages';
 import { objectKey } from '../contracts/storage-keys';
-import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject } from '../lib/ai-model';
+import { AI_STEP, CORE_TEXT_MODEL, CORE_TEXT_REASONING, generateObject, WRITING_LANGUAGES } from '../lib/ai-model';
 import type { AcquiredResource, StoredImage } from './types';
 
 /** The picture a model reads: its longest side, which keeps small print legible without sending a camera's full frame. */
@@ -80,7 +80,7 @@ export async function stageStoredImage(
 	resourceId: string,
 	processingId: string,
 ): Promise<AcquiredResource> {
-	const lang = (image.lang && image.lang in LANGUAGES ? image.lang : 'en') as ContentTranslationLang;
+	const lang = (image.lang && image.lang in WRITING_LANGUAGES ? image.lang : 'en') as ContentTranslationLang;
 	const reading = await step.do('read-image-v1', AI_STEP, async () => {
 		const picture = await readableImage(env, resourceId);
 		const { output } = await generateObject(
@@ -89,7 +89,7 @@ export async function stageStoredImage(
 			{ feature: 'image-reading', processing_id: processingId },
 			{
 				system: SYSTEM,
-				prompt: `Write the caption in ${LANGUAGES[lang].name}. ${LANGUAGES[lang].style}`.trim(),
+				prompt: `Write the caption in ${WRITING_LANGUAGES[lang].name} (${lang}).\n- ${WRITING_LANGUAGES[lang].style.join('\n- ')}`,
 				image: picture.url,
 				temperature: 0,
 				maxTokens: 8_000,
@@ -103,7 +103,7 @@ export async function stageStoredImage(
 	return {
 		kind: 'image',
 		tree: imageBody(reading.caption, reading.text),
-		source: 'File',
+		source: null,
 		kindMetadata: reading.size,
 		fileType: image.mediaType,
 	};

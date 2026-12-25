@@ -165,14 +165,13 @@ async function scrapeYouTubeVideo(videoId: string, youtubeApiKey: string) {
 	return {
 		kind: 'video',
 		title: snippet.title.trim(),
-		source: channelTitle || 'YouTube',
+		source: 'YouTube',
 		audioLanguage: snippet.defaultAudioLanguage ?? null,
 		publishedDate: snippet.publishedAt,
 		summary: snippet.description,
 		creators: channelTitle
 			? [
 					{
-						role: 'channel',
 						literal: channelTitle,
 						...(channelAvatar?.trim() ? { avatarUrl: channelAvatar.trim() } : {}),
 						profileUrl: `https://www.youtube.com/channel/${encodeURIComponent(snippet.channelId)}`,
@@ -190,7 +189,7 @@ type YouTubeVideo = Awaited<ReturnType<typeof scrapeYouTubeVideo>>;
 
 export async function stageYouTubeAcquisition(env: CoreEnv, step: WorkflowStep, videoId: string) {
 	const { audioLanguage, chapters, ...video } = await step.do(
-		'acquire-youtube-video-v1',
+		'acquire-youtube-video-v2',
 		{ retries: FETCH_STEP_RETRIES, timeout: '60 seconds' },
 		async (): Promise<YouTubeVideo> => scrapeYouTubeVideo(videoId, env.YOUTUBE_API_KEY),
 	);

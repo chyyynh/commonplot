@@ -17,11 +17,6 @@ export const RESOURCE_PLATFORMS = {
 				: undefined,
 		url: (id) => `https://lesswrong.com/posts/${id}`,
 	},
-	hackernews: {
-		identifier: z.string().regex(/^[1-9]\d*$/),
-		identify: (host, url) => (host === 'news.ycombinator.com' && url.pathname === '/item' ? url.searchParams.get('id') : undefined),
-		url: (id) => `https://news.ycombinator.com/item?id=${id}`,
-	},
 	twitter: {
 		identifier: z.string().regex(/^\d+$/),
 		// Embed mirrors serve the same `/:user/status/:id` paths; `/i/web/status/:id` is X's own share form.
@@ -56,6 +51,13 @@ export const RESOURCE_PLATFORMS = {
 /** twitter.com, x.com, or one of their subdomains. */
 export function isXHost(hostname: string): boolean {
 	return /(^|\.)(twitter|x)\.com$/.test(hostname);
+}
+
+/** The site host a Resource lives on, lowercased without a leading `www.`; null when it has no HTTP(S) URL. */
+export function sourceHost(url: string | null | undefined): string | null {
+	const parsed = url ? URL.parse(url) : null;
+	if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return null;
+	return parsed.hostname.toLowerCase().replace(/^www\d*\./, '') || null;
 }
 
 export type ResolvedResourceUrl = {

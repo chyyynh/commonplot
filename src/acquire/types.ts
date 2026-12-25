@@ -30,7 +30,8 @@ export type AcquiredResource = {
 	summary?: string | null;
 	/** The body as the tree its adapter built; `normalizeAcquiredResource` applies `resourceBody`. */
 	tree: Root;
-	source: string;
+	/** Null only for uploads (`document` or `image` without an external site). */
+	source?: string | null;
 	/** Only papers report one, for the ingest log. */
 	contentSource?: PaperContentSource;
 	publishedDate?: string | null;
@@ -42,12 +43,7 @@ export type AcquiredResource = {
 	previewImageHeight?: number | null;
 	/** What it discusses: shown with it when commonplot already has that Resource, never brought in for it. */
 	subjectUrl?: string | null;
-	/** Non-preferred alias keys carried across redirects (e.g. a Hacker News thread pointing at a linked article). */
-	extraKeys?: readonly ExtraResourceKey[];
 };
-
-/** An alias key attached to a Resource without claiming its primary platform identity. */
-export type ExtraResourceKey = Readonly<Pick<ResourceIdentifier, 'scheme' | 'value'>>;
 
 /** A platform extractor's Resource; `platformExtractor` stamps its registered platform, identifiers, and canonical URL. */
 export type PlatformResource = Omit<AcquiredResource, 'resourcePlatform' | 'resourceIdentifiers' | 'url'>;
@@ -62,7 +58,7 @@ export type ReadDocument = Omit<AcquiredResource, 'kind' | 'resourcePlatform' | 
 export type ExtractionResult =
 	| { outcome: 'resource'; resource: AcquiredResource }
 	| { outcome: 'document'; document: ReadDocument }
-	| { outcome: 'redirect'; url: string; extraKeys?: readonly ExtraResourceKey[] };
+	| { outcome: 'redirect'; url: string };
 
 /** Hints a source monitor already resolved for a draft. */
 export type SourceHints = Readonly<{ publishedDate?: string }>;

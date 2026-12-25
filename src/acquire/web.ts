@@ -258,7 +258,7 @@ async function acquireHtmlArticle(html: string, url: string, bodyHtml?: string):
 		publishedDate: article.published.trim() || null,
 		// Defuddle reads publisher metadata only, never a body excerpt.
 		summary: article.description.trim() || null,
-		creators: authors.map((literal) => ({ role: 'author', literal })),
+		creators: authors.map((literal) => ({ literal })),
 		previewImageUrl: normalizedResourceImageUrl(article.image, url),
 	};
 }
@@ -423,7 +423,7 @@ export async function stageWebAcquisition(
 	url: string,
 	resourceId: string,
 ): Promise<Extract<ExtractionResult, { outcome: 'redirect' | 'document' }>> {
-	const acquired = await stepJson(step, 'acquire-web-v25', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
+	const acquired = await stepJson(step, 'acquire-web-v26', { retries: FETCH_STEP_RETRIES, timeout: '300 seconds' }, () =>
 		acquireWebResource(env, url, resourceId),
 	);
 	if ('redirect' in acquired) return { outcome: 'redirect', url: acquired.redirect };

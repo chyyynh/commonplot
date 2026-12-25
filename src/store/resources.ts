@@ -188,7 +188,7 @@ async function writeCanonicalResource(
 		// snapshot with any delete beside them, so they would collide with the rows it removes.
 		await db.execute(sql`
 			WITH cleared_keys AS (
-				DELETE FROM resource_keys WHERE resource_id = ${resourceId}::uuid AND scheme NOT IN ('url', 'hackernews')
+				DELETE FROM resource_keys WHERE resource_id = ${resourceId}::uuid AND scheme <> 'url'
 			), cleared_preferred AS (
 				UPDATE resource_keys SET preferred = false
 				WHERE resource_id = ${resourceId}::uuid AND scheme = 'url' AND preferred AND value IS DISTINCT FROM ${resource.normalizedUrl}
@@ -224,7 +224,7 @@ async function writeCanonicalResource(
 		: resource.kind === 'page'
 			? clipExcerpt(resource.summary)
 			: (resource.kind === 'document' && resource.kindMetadata !== null && clipExcerpt(resource.summary)) || excerptOf(body.tree);
-	const byline: ResourceBylineEntry[] = resource.creators.map(({ role, literal, account }) => ({ role, name: literal, account }));
+	const byline: ResourceBylineEntry[] = resource.creators.map(({ literal, account }) => ({ name: literal, account }));
 	const values = sql`
 		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},
 		${resource.fileType}, ${sql`COALESCE(${kindHas(resource.kind, 'pdf') ? resourceId : null}::uuid, ${existing ? sql`object_id` : sql`NULL`})`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
@@ -245,7 +245,6 @@ async function writeCanonicalResource(
 	const keys = [
 		...(resource.normalizedUrl ? [{ scheme: 'url', value: resource.normalizedUrl, preferred: true }] : []),
 		...resource.resourceIdentifiers,
-		...resource.extraKeys,
 	];
 	const accountCreators = resource.creators.flatMap(({ account, literal, handle, avatarUrl, profileUrl, verified }, position) =>
 		account
@@ -324,20 +323,25 @@ async function writeCanonicalResource(
 			FROM creator_accounts account
 			WHERE NOT EXISTS (SELECT 1 FROM entity_identities known WHERE known.source = account.scheme AND known.external_id = account.value)
 			RETURNING id
-		), named_entities AS (
-			INSERT INTO entity_aliases (normalized, entity_id, written)
-			SELECT DISTINCT ON (written.key, created.id) written.key, created.id, written.name
-			FROM creator_accounts account JOIN created_entities created ON created.id = account.fresh
-			CROSS JOIN jsonb_to_recordset(account.names) AS written(key text, name text)
-			ORDER BY written.key, created.id
-			ON CONFLICT DO NOTHING
-		), stored_identities AS (
-			INSERT INTO entity_identities AS stored (source, external_id, entity_id, profile)
-			SELECT account.scheme, account.value, COALESCE(known.entity_id, created.id), account.profile
+		), resolved_accounts AS (
+			SELECT account.scheme, account.value, COALESCE(known.entity_id, created.id) AS entity_id, account.names, account.profile
 			FROM creator_accounts account
 			LEFT JOIN entity_identities known ON known.source = account.scheme AND known.external_id = account.value
 			LEFT JOIN created_entities created ON created.id = account.fresh
-			ON CONFLICT (source, external_id) DO UPDATE SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
+		), named_entities AS (
+			INSERT INTO entity_aliases (normalized, entity_id, written)
+			SELECT DISTINCT ON (written.key, account.entity_id) written.key, account.entity_id, written.name
+			FROM resolved_accounts account
+			CROSS JOIN jsonb_to_recordset(account.names) AS written(key text, name text)
+			ORDER BY written.key, account.entity_id
+			ON CONFLICT DO NOTHING
+		), stored_identities AS (
+			INSERT INTO entity_identities AS stored (source, external_id, entity_id, profile)
+			SELECT account.scheme, account.value, account.entity_id, account.profile
+			FROM resolved_accounts account
+			ON CONFLICT (source, external_id) DO UPDATE
+			SET profile = stored.profile || EXCLUDED.profile, updated_at = NOW()
+			WHERE stored.profile IS DISTINCT FROM (stored.profile || EXCLUDED.profile)
 		), written_links AS (
 			INSERT INTO resource_links (source_resource_id, kind, ordinal, normalized_url, target_resource_id)
 			SELECT written_resource.id, resolved.kind, resolved.ordinal, resolved.normalized_url,
@@ -395,14 +399,6 @@ export async function persistResolvedResource(
 		if (replayed) return replayed;
 		const claim = await claimRow(tx, resource, content.length, target);
 		const written = await writeOriginal(tx, resource, content, target, claim);
-		if (!written && resource.extraKeys.length)
-			await tx.execute(sql`
-				INSERT INTO resource_keys AS stored (resource_id, scheme, value)
-				SELECT ${claim.resourceId}::uuid, key.scheme, key.value
-				FROM jsonb_to_recordset(${JSON.stringify(resource.extraKeys)}::jsonb) AS key(scheme text, value text)
-				-- A redirect's origin key belongs to the target Resource, no longer as its own preferred id.
-				ON CONFLICT (scheme, value) DO UPDATE SET preferred = false WHERE stored.resource_id = EXCLUDED.resource_id
-			`);
 		const asked = await fulfillRequests(tx, requestId, claim.resourceId, claim.root === null);
 		const ownId = target.id;
 		await tx.execute(sql`
@@ -570,8 +566,7 @@ export async function loadReacquisitionSource(db: NodePgDatabase, resourceId: st
 			COALESCE((
 				SELECT jsonb_agg(jsonb_build_object('scheme', scheme, 'value', value, 'preferred', preferred)
 					ORDER BY scheme, preferred DESC, value)
-				-- A Hacker News thread that discussed it is not how it is fetched.
-				FROM resource_keys WHERE resource_id = resource.id AND scheme <> 'url' AND (scheme <> 'hackernews' OR resource.resource_platform = 'hackernews')
+				FROM resource_keys WHERE resource_id = resource.id AND scheme <> 'url'
 			), '[]'::jsonb) AS identifiers
 		FROM resources resource
 		LEFT JOIN stored_objects object ON object.id = resource.object_id AND object.status = 'ready'

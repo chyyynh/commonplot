@@ -40,7 +40,7 @@ export async function readDiscourseTopic(html: string, url: string) {
 		return {
 			bodyHtml,
 			read: {
-				creators: [{ role: 'author' as const, literal: post.name?.trim() || post.username }],
+				creators: [{ literal: post.name?.trim() || post.username }],
 				publishedDate: topic.created_at,
 			},
 		};
