@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { coreExports } from '../exports.ts';
 import type { PageRequest } from '../lib/page-fetcher.ts';
-import { errorMessage, readBoundedResponseText, statusError } from '../lib/response.ts';
+import { errorMessage, readBoundedResponseText } from '../lib/response.ts';
 import type { YouTubeTranscriptLine } from './types.ts';
 
 const CAPTION_FETCH_TIMEOUT_MS = 8_000;
@@ -62,7 +62,7 @@ function createEgressText(hint?: DurableObjectLocationHint): EgressText {
 				});
 		if (!response.ok) {
 			await response.body?.cancel();
-			throw statusError(response.status, [], `${label} failed with HTTP ${response.status}`);
+			throw new Error(`${label} failed with HTTP ${response.status}`);
 		}
 		return readBoundedResponseText(response, MAX_CAPTION_RESPONSE_BYTES, label);
 	};

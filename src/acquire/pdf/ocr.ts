@@ -117,8 +117,6 @@ export async function recognizePdf(
 	return fetchJson(OCR_URL, OcrDocumentSchema, {
 		label: 'Mistral OCR request',
 		timeoutMs: OCR_TIMEOUT_MS,
-		// An unreadable, oversized, unsupported or unauthenticated request stays so.
-		permanent: [400, 401, 403, 413, 415, 422],
 		maxBytes: MAX_OCR_RESPONSE_BYTES,
 		permanentLimit: true,
 		// Mistral says why it refused a PDF.

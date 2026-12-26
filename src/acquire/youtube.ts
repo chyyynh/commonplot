@@ -103,7 +103,6 @@ async function fetchYouTubeApi<Schema extends z.ZodType>(
 		return await fetchJson(url, schema, {
 			label: `YouTube API ${resource} (${id})`,
 			timeoutMs: YOUTUBE_API_TIMEOUT_MS,
-			permanent: [400, 404],
 			errorBody: true,
 		});
 	} catch (error) {

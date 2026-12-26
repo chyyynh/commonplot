@@ -39,25 +39,19 @@ export async function readBoundedResponseText(response: Response, maxBytes: numb
 	return new TextDecoder().decode(await readBoundedBytes(response, maxBytes, label, permanent));
 }
 
-/** Statuses a provider documents as permanent: listed, or matched by a predicate. */
-type PermanentStatuses = readonly number[] | ((status: number) => boolean);
-
-/** A failed HTTP status's error: permanent statuses never retry, every other one does. */
-export function statusError(status: number, permanent: PermanentStatuses, message: string): Error {
-	const isPermanent = typeof permanent === 'function' ? permanent(status) : permanent.includes(status);
-	return isPermanent ? new NonRetryableError(message) : new Error(message);
-}
-
-/** Discard a failed response's body and classify its status. */
-export async function responseError(response: Response, permanent: PermanentStatuses, message: string): Promise<Error> {
-	await response.body?.cancel();
-	return statusError(response.status, permanent, message);
+/**
+ * A failed HTTP status's error. A 4xx is the server's answer to this request and never retries, except a timeout, a
+ * rate limit and the `transient` statuses a provider is known to give in passing; every other status does.
+ */
+export function statusError(status: number, message: string, transient: readonly number[] = []): Error {
+	const permanent = status >= 400 && status < 500 && ![408, 429, ...transient].includes(status);
+	return permanent ? new NonRetryableError(message) : new Error(message);
 }
 
 type FetchOptions = RequestInit & {
 	label: string;
 	timeoutMs: number;
-	permanent?: PermanentStatuses;
+	transient?: readonly number[];
 	missing?: readonly number[];
 	errorBody?: boolean;
 };
@@ -65,13 +59,13 @@ type FetchOptions = RequestInit & {
 /**
  * A provider request that resolves to an ok response. A `missing` status is the provider's answer that there is nothing
  * to read (no such record, nothing changed, nothing new) and resolves to null, whatever its class: 404, 304 and 204 all
- * say it. Any other failure throws, permanent only for a `permanent` status, and names a `Retry-After` the provider sent.
+ * say it. Any other failure throws, classed by `statusError`, and names a `Retry-After` the provider sent.
  */
 export async function fetchOk(url: string | URL, options: FetchOptions & { missing: readonly number[] }): Promise<Response | null>;
 export async function fetchOk(url: string | URL, options: FetchOptions): Promise<Response>;
 export async function fetchOk(
 	url: string | URL,
-	{ label, timeoutMs, permanent = [], missing = [], errorBody = false, ...init }: FetchOptions,
+	{ label, timeoutMs, transient = [], missing = [], errorBody = false, ...init }: FetchOptions,
 ) {
 	const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
 	if (missing.includes(response.status)) {
@@ -84,8 +78,8 @@ export async function fetchOk(
 	if (!errorBody) await response.body?.cancel();
 	throw statusError(
 		response.status,
-		permanent,
 		`${label} failed with HTTP ${response.status}${retryAfter ? `; retry_after=${retryAfter}` : ''}${detail ? `: ${detail}` : ''}`,
+		transient,
 	);
 }
 

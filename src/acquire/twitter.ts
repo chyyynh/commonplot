@@ -83,6 +83,8 @@ async function fetchFxTweet(tweetId: string): Promise<FxTweet> {
 	const { tweet } = await fetchJson(`https://api.fxtwitter.com/i/status/${tweetId}`, z.object({ tweet: FxTweetSchema }), {
 		label: `FxTwitter post ${tweetId}`,
 		timeoutMs: 10_000,
+		// It answers 404 in spells for posts that are there.
+		transient: [404],
 		headers: { 'user-agent': crawlerUserAgent() },
 	});
 	if (tweet.id !== tweetId) throw new Error(`FxTwitter returned post ${tweet.id} for ${tweetId}`);

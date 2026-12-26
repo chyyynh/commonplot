@@ -158,7 +158,7 @@ async function renderStoredPdf(
 	);
 	if (!response.ok) {
 		const body = await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES, 'PDF render error');
-		throw statusError(response.status, [400, 413, 415, 422], `PDF render failed with ${response.status}: ${body}`);
+		throw statusError(response.status, `PDF render failed with ${response.status}: ${body}`);
 	}
 	return renderedRows(response, areas.length);
 }

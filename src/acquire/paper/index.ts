@@ -124,7 +124,6 @@ async function lookupDoiWork(doi: string): Promise<WorkCandidate | null> {
 	const work = await fetchJson(canonicalPaperUrl({ doi }), DoiWorkSchema, {
 		label: 'doi.org request',
 		timeoutMs: DOI_TIMEOUT_MS,
-		permanent: [400, 401, 403, 404, 406, 410],
 		missing: [404],
 		headers: { Accept: 'application/vnd.citationstyles.csl+json', 'User-Agent': crawlerUserAgent() },
 	});
@@ -147,7 +146,6 @@ function openAlexJson<Schema extends z.ZodType>(apiKey: string, path: string, sc
 	return fetchJson(`${OPENALEX_BASE}${path}`, schema, {
 		label,
 		timeoutMs: REQUEST_TIMEOUT_MS,
-		permanent: [400, 401, 403, 410, 422],
 		missing: [404],
 		headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
 	});
@@ -285,7 +283,6 @@ async function stageFetchedPaperPdf(
 		label: string;
 		requestUrl: string;
 		sourceUrl?: string;
-		permanent: readonly number[];
 		headers?: HeadersInit;
 		errorEvent: string;
 		/** The Resource whose file the PDF becomes. */
@@ -301,7 +298,6 @@ async function stageFetchedPaperPdf(
 				const response = await fetchOk(input.requestUrl, {
 					label: input.label,
 					timeoutMs: CONTENT_REQUEST_TIMEOUT_MS,
-					permanent: input.permanent,
 					headers: { Accept: 'application/pdf', ...input.headers },
 				});
 				return storePublicPdfResponse(env, response, input.sourceUrl ?? input.requestUrl, input.resourceId);
@@ -524,7 +520,6 @@ export async function stagePaper(
 			stepName: 'download-paper-arxiv-pdf-v4',
 			label: 'arXiv PDF request',
 			requestUrl: `https://arxiv.org/pdf/${arxivId}`,
-			permanent: [400, 403, 404, 410],
 			headers: { 'User-Agent': crawlerUserAgent() },
 			errorEvent: 'arxiv_pdf_failed',
 			resourceId,
@@ -579,7 +574,6 @@ export async function stagePaper(
 					label: 'OpenAlex PDF request',
 					requestUrl: `${contentPdfUrl}?api_key=${encodeURIComponent(env.OPENALEX_API_KEY.trim())}`,
 					sourceUrl: contentPdfUrl,
-					permanent: [400, 401, 403, 404, 410, 422],
 					errorEvent: 'pdf_acquisition_failed',
 					resourceId,
 					processingId,
