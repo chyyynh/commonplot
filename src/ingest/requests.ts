@@ -39,8 +39,8 @@ export const ResourceProcessingTargetSchema = z.discriminatedUnion('kind', [
 	ReacquireTargetSchema.extend(lead),
 	DraftTargetSchema.extend({
 		...lead,
-		/** The id a new Resource takes, and its pictures and PDF before it is written. Runs started before 1.8.42 have none. */
-		newResourceId: z.uuid().optional(),
+		/** The id a new Resource takes, and its pictures and PDF before it is written. */
+		newResourceId: z.uuid(),
 	}),
 ]);
 export type ResourceProcessingTarget = z.infer<typeof ResourceProcessingTargetSchema>;

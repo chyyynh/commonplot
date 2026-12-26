@@ -13,7 +13,7 @@ import { normalizeArxivId, normalizeDoi } from '../contracts/paper-identity';
 import { type ResolvedResourceUrl, resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { fetchPage } from '../lib/page-fetcher';
-import { BROWSER_USER_AGENT, errorMessage, readBoundedBytes, readBoundedResponseText, responseError, statusError } from '../lib/response';
+import { BROWSER_USER_AGENT, errorMessage, readBoundedBytes, readBoundedResponseText, statusError } from '../lib/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
 import { readDiscourseTopic } from './discourse';
 import { embedOf } from './links';
@@ -21,6 +21,8 @@ import { withoutPageHeading } from './normalize';
 import { stagePdfDocument, storePublicPdfResponse } from './pdf';
 import type { ExtractionResult, ReadDocument } from './types';
 
+/** How sites turn a bot away, which a browser may still get past. */
+const REFUSED_STATUSES: readonly number[] = [403, 405, 419];
 const GENERIC_FETCH_TIMEOUT_MS = 8_000;
 const BROWSER_RENDER_TIMEOUT_MS = 30_000;
 const GENERIC_HTML_MAX_BYTES = 5 * 1024 * 1024;
@@ -308,14 +310,14 @@ async function parseHtmlPage(html: string, url: string): Promise<ReadDocument> {
 }
 
 /**
- * Fallback headless-browser render for JS-only SPAs or WAF/challenge-gated pages (`403` / empty article shell).
+ * Fallback headless-browser render for JS-only SPAs or WAF/challenge-gated pages (a refusal / empty article shell).
  * Reuses the exact same `parseHtmlPage` pipeline on the rendered DOM; returns null if the browser itself fails so
  * the caller surfaces the original static error without turning a browser outage into retry storms.
  */
 async function tryBrowserFallback(
 	env: CoreEnv,
 	url: string,
-	reason: 'http_403' | 'empty_article',
+	reason: `http_${number}` | 'empty_article',
 ): Promise<Redirect | ReadDocument | null> {
 	try {
 		const response = await env.BROWSER.quickAction('content', {
@@ -329,7 +331,7 @@ async function tryBrowserFallback(
 		);
 		if (!body.success) throw new Error(body.errors.map((error) => error.message).join('; ') || 'Browser render failed');
 		if (body.meta.status >= 400) {
-			throw statusError(body.meta.status, [400, 401, 403, 404, 410, 422], `Browser fetch failed with HTTP ${body.meta.status}`);
+			throw statusError(body.meta.status, `Browser fetch failed with HTTP ${body.meta.status}`);
 		}
 		const resolved = resolveResourceUrl(body.meta.finalUrl ?? url);
 		if (!resolved) throw new Error('Browser response has no valid final URL');
@@ -354,7 +356,7 @@ async function tryBrowserFallback(
 
 /**
  * Fetches a page and sorts what came back. A redirect to a platform or a paper hands back its resolved URL;
- * a PDF is stored; an HTML or XML page is read as an article. Falls back to Browser Run on 403 challenges or
+ * a PDF is stored; an HTML or XML page is read as an article. Falls back to Browser Run on refusals or
  * empty SPA shells.
  */
 /**
@@ -375,12 +377,12 @@ async function acquireWebResource(env: CoreEnv, url: string, resourceId: string)
 		},
 	});
 	if (!response.ok) {
-		const error = await responseError(response, [400, 401, 403, 404, 410, 422], `Fetched resource failed with HTTP ${response.status}`);
-		if (response.status === 403) {
-			const rendered = await tryBrowserFallback(env, fetchedUrl || url, 'http_403');
+		await response.body?.cancel();
+		if (REFUSED_STATUSES.includes(response.status)) {
+			const rendered = await tryBrowserFallback(env, fetchedUrl || url, `http_${response.status}`);
 			if (rendered) return rendered;
 		}
-		throw error;
+		throw statusError(response.status, `Fetched resource failed with HTTP ${response.status}`);
 	}
 	const resolved = resolveResourceUrl(fetchedUrl);
 	if (!resolved) {

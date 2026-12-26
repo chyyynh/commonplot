@@ -123,7 +123,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	): Promise<ResourceProcessingOutput> {
 		const input = await this.loadInput(target, step);
 
-		const resource = await this.runResource(step, target);
+		const resource = this.runResource(target);
 		const { resource: raw, unidentified } = await stageResourceAcquisition(this.env, step, input, resource.id, instanceId);
 		// A monitor's entry is judged before its pictures are hosted, so a rejected one stores none. What the app asked for
 		// someone chose already, and waits for: its pictures are hosted beside the judgement, which takes none out of the tree.
@@ -179,7 +179,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	}
 
 	/** The Resource a run reads for: the one read again, or for a link the new id it was started with. */
-	private async runResource(step: WorkflowStep, target: ResourceProcessingTarget): Promise<RunResource> {
+	private runResource(target: ResourceProcessingTarget): RunResource {
 		switch (target.kind) {
 			case 'reacquire':
 				return {
@@ -189,11 +189,7 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 					...(target.rederive ? { rederive: true } : {}),
 				};
 			case 'draft':
-				return {
-					// The step is for runs started before 1.8.42; gone in the release after.
-					id: target.newResourceId ?? (await step.do('choose-resource-id-v1', async () => crypto.randomUUID())),
-					resolves: true,
-				};
+				return { id: target.newResourceId, resolves: true };
 		}
 	}
 

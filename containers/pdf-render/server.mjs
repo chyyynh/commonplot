@@ -12,7 +12,6 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 const PORT = 8080;
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_AREAS = 65;
-const MAX_PENDING = 4;
 const MAX_SCALE = 4;
 const MAX_SIDE = 8192;
 const MAX_PIXELS = 16 * 1024 * 1024;
@@ -268,20 +267,14 @@ async function render(request, response) {
 
 const ANSWERS = { '/render': render };
 
-// One PDF at a time keeps memory to one document's; a few more wait their turn, and the rest are told to retry.
+// A container draws one Resource's PDF. One request at a time keeps memory to one document's when a retry overlaps.
 let queue = Promise.resolve();
-let pending = 0;
 const server = createServer((request, response) => {
 	const answer = request.method === 'POST' ? ANSWERS[request.url] : undefined;
 	if (!answer) {
 		response.writeHead(404).end();
 		return;
 	}
-	if (pending >= MAX_PENDING) {
-		response.writeHead(503, { 'content-type': 'application/json', 'retry-after': '10' }).end('{"error":"PDF renderer is busy."}');
-		return;
-	}
-	pending++;
 	queue = queue.then(async () => {
 		try {
 			if (request.destroyed || response.destroyed) return;
@@ -295,8 +288,6 @@ const server = createServer((request, response) => {
 				response
 					.writeHead(error instanceof HttpError ? error.status : 500, { 'content-type': 'application/json' })
 					.end(JSON.stringify({ error: String(error?.message ?? error).slice(0, 1000) }));
-		} finally {
-			pending--;
 		}
 	});
 });

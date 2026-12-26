@@ -21,8 +21,6 @@ async function fetchImageSource(sourceUrl: string): Promise<ArrayBuffer> {
 	const response = await fetchOk(sourceUrl, {
 		label: 'Image fetch',
 		timeoutMs: REHOST_TIMEOUT_MS,
-		// A gone or refused image stays gone; only a timeout or rate limit is worth another try.
-		permanent: (status) => status >= 400 && status < 500 && status !== 408 && status !== 429,
 		headers: { Accept: 'image/*', 'User-Agent': SOURCE_USER_AGENT },
 	});
 	const contentType = response.headers.get('content-type')?.toLowerCase();
