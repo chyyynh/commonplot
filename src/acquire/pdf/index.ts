@@ -31,7 +31,6 @@ const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 4_096;
 /** Pages left unread for a picture too large for Mistral, before the PDF is given up as unreadable. */
 const MAX_SKIPPED_PAGES = 5;
-const PDF_RENDER_NAME = 'pdf-render-v2';
 const RENDER_BATCH_SIZE = 64;
 /** Pictures held at once: a row is read only when an earlier one is stored, so memory does not grow with a PDF's figures. */
 const MAX_PENDING_PICTURES = 3;
@@ -50,8 +49,6 @@ const drawnFrom = (pdf: PdfFile) => drawnFromPdf(pdf.contentHash);
 /** The whole first page at twice its printed size (~1,200 px wide for Letter/A4). */
 const FIRST_PAGE = { id: COVER_ID, page: 0, box: [0, 0, 1, 1], scale: 2 } as const;
 const PDF_PARSE_STEP = { retries: { limit: 2, delay: '10 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
-/** Drawing waits its turn at the renderer: a busy one is asked again for some minutes before the body goes on without. */
-const PDF_PICTURES_STEP = { retries: { limit: 4, delay: '15 seconds', backoff: 'exponential' }, timeout: '300 seconds' } as const;
 
 /** An area of a page, `[left, top, right, bottom]` as fractions of it, drawn at `scale` pixels a printed point. */
 type PdfArea = Readonly<{ page: number; box: readonly number[]; scale: number }>;
@@ -150,7 +147,8 @@ async function renderStoredPdf(
 ) {
 	const pdf = await env.R2.get(pdfKey(file));
 	if (!pdf) throw new NonRetryableError('PDF source object is missing');
-	const response = await coreExports.PdfRender.getByName(PDF_RENDER_NAME, { locationHint: WORKFLOW_LOCATION_HINT }).render(
+	// Each Resource's PDF has a renderer to itself, so none waits for another's; its cover and its figures share a warm one.
+	const response = await coreExports.PdfRender.getByName(file.resourceId, { locationHint: WORKFLOW_LOCATION_HINT }).render(
 		pdf.body,
 		pdf.size,
 		areas,
@@ -341,8 +339,8 @@ async function stagePdfCoverAndOutline(
 	scope: string,
 ): Promise<{ outline: PdfOutline; cover: HostedPicture | null }> {
 	try {
-		return await stepJson(step, `render-pdf-cover-v2-${scope}`, PDF_PICTURES_STEP, ({ attempt }) =>
-			hostPdfCoverAndOutline(env, pdf, attempt > PDF_PICTURES_STEP.retries.limit),
+		return await stepJson(step, `render-pdf-cover-v2-${scope}`, PDF_PARSE_STEP, ({ attempt }) =>
+			hostPdfCoverAndOutline(env, pdf, attempt > PDF_PARSE_STEP.retries.limit),
 		);
 	} catch (error) {
 		console.warn({ tag: 'PDF_PARSE', event: 'pdf_cover_failed', source: pdfLabel(pdf), error: errorMessage(error) });
@@ -360,7 +358,7 @@ async function stagePdfPictures(
 ): Promise<PdfPictures> {
 	if (!crops.length) return {};
 	try {
-		return await stepJson(step, `render-pdf-crops-v2-${scope}`, PDF_PICTURES_STEP, () => hostPdfPictures(env, pdf, crops));
+		return await stepJson(step, `render-pdf-crops-v2-${scope}`, PDF_PARSE_STEP, () => hostPdfPictures(env, pdf, crops));
 	} catch (error) {
 		console.warn({ tag: 'PDF_PARSE', event: 'pdf_pictures_incomplete', source: pdfLabel(pdf), error: errorMessage(error) });
 		return stepJson(step, `find-pdf-crops-v2-${scope}`, PDF_PARSE_STEP, () => hostedPdfPictures(env, pdf, crops));
