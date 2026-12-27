@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { coreExports, createInstances } from '../exports.ts';
 import { lockKeys, lockLeadKey, REQUEST_LOCK } from '../store/db';
-import { findResourcesByUrls } from '../store/resources';
+import { findResourcesByUrls, listMonitorResources } from '../store/resources';
 
 const DraftTargetSchema = z.strictObject({
 	kind: z.literal('draft'),
@@ -396,13 +396,20 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 		return resourceId ? [{ key, url: url.url, resource_id: resourceId }] : [];
 	});
 	if (fulfilled.length)
-		await db.execute(sql`
-			INSERT INTO resource_requests (target_key, url, monitor_id, resource_id, status)
-			SELECT incoming.key, incoming.url, ${monitorId}::uuid, incoming.resource_id, 'fulfilled'
-			FROM jsonb_to_recordset(${JSON.stringify(fulfilled)}::jsonb)
-				AS incoming(key text, url text, resource_id uuid)
-			ON CONFLICT (monitor_id, target_key) WHERE monitor_id IS NOT NULL DO NOTHING
-		`);
+		await db.transaction(async (tx) => {
+			await tx.execute(sql`
+				INSERT INTO resource_requests (target_key, url, monitor_id, resource_id, status)
+				SELECT incoming.key, incoming.url, ${monitorId}::uuid, incoming.resource_id, 'fulfilled'
+				FROM jsonb_to_recordset(${JSON.stringify(fulfilled)}::jsonb)
+					AS incoming(key text, url text, resource_id uuid)
+				ON CONFLICT (monitor_id, target_key) WHERE monitor_id IS NOT NULL DO NOTHING
+			`);
+			await listMonitorResources(
+				tx,
+				[monitorId],
+				fulfilled.map(({ resource_id }) => resource_id),
+			);
+		});
 	await admitRequests(
 		db,
 		fresh.flatMap(({ target }, index) => (known[index]!.resourceId ? [] : [{ monitorId, target }])),
