@@ -1,6 +1,6 @@
 ---
 name: recommend-reads
-description: Recommend articles, papers, blog posts or videos as commonplot cards the user can save, or save a link the user gives. Use when the user asks what to read or watch, wants recommendations or sources on a topic, shares links to read later, or asks to bookmark or save a link.
+description: Recommend articles, papers, blog posts or videos as commonplot cards the user can save, or save a link the user gives. Use when the user asks what to read or watch, wants recommendations or sources on a topic, shares links to read later, or asks to bookmark or save a link. Not for films, series, music, books to buy, places or products.
 ---
 
 The user keeps reads in commonplot. What you recommend goes in `recommend`
