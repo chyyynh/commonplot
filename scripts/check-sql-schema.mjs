@@ -9,7 +9,7 @@
  * PostgreSQL resolves every table, column, function and cast without running
  * the statement. It then checks that the CHECK constraints accept exactly the
  * kinds, platforms, schemes, roles and entity types `resource-kinds.ts` lists,
- * and the monitor kinds and statuses `monitors.ts` lists.
+ * and the monitor statuses `monitors.ts` lists.
  * Usage: DATABASE_URL=postgres://… node scripts/check-sql-schema.mjs
  */
 import { readdirSync, readFileSync } from 'node:fs';

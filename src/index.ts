@@ -24,7 +24,7 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 	}
 
 	override scheduled(_event: ScheduledController): void {
-		// Each monitor keeps its own next check, so one cron serves every kind.
+		// Each monitor keeps its own next check, so one cron serves them all.
 		const jobs = { runMonitors, sweepDerivations, reconcileRequests, matchEntities };
 		this.ctx.waitUntil(
 			withCoreDb(this.env, async (db) => {
