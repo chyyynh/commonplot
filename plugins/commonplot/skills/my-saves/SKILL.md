@@ -1,25 +1,29 @@
 ---
 name: my-saves
-description: Answer from what the user saved or wrote in commonplot. Use when the user mentions something they saved, read or bookmarked, asks what they saved recently, asks about a notebook or document of theirs, or wants a summary, comparison or quote from them.
+description: Answer from what the user saved, highlighted or wrote in commonplot. Use when the user mentions something they saved, read or bookmarked, asks what they saved recently or what they highlighted, asks about a notebook or document of theirs, or wants a summary, comparison or quote from them.
 ---
 
-1. To find a save by topic, call `search` with `scope: "saves"` and a few
-   words from it. For what the user saved over a period, call `list` with
-   `target: "library"`; set `days` for a time window ("this week" is 7). For a notebook or document, call `list` with
-   `target: "notebooks"`, then `fetch` the notebook's id to see its documents
-   and sources. Each page holds 50 entries; pick the matching ones by title,
-   source and kind yourself. Send `nextCursor` (or a notebook's
-   `metadata.continuation`) back only when the item is not on the page and
-   later pages could hold it.
-2. Call `fetch` with each chosen entry's `id`. Long text comes in chunks:
-   repeat with the returned `metadata.continuation` until it is null.
+1. Find the item:
+   - By topic: `search` with `scope: "library"` and a few words from it. The
+     library is everything the user keeps: saves, notebook sources, and items
+     they highlighted or wrote notes on.
+   - By time: `list` with `target: "library"`; `since` and `until` are dates
+     ("this week" is since seven days ago). `unfiled: true` lists what is in no
+     notebook yet.
+   - Highlights and notes: `list` with `target: "highlights"`.
+   - A notebook or document: `list` with `target: "notebooks"`, then `fetch`
+     the notebook's id to see its documents and sources.
+   Pick the matching entries by title, source and kind. Send `nextCursor` back
+   as `cursor` only when the item is not on the page and later pages could
+   hold it.
+2. Call `fetch` with each chosen entry's `id`. Long text comes in parts:
+   repeat with `metadata.nextCursor` as `cursor` until it is null. To read only
+   around a passage a search returned, pass it as `around`.
 3. Answer from the text you read and name the item it came from. When the
-   user asks what else connects to it, use `metadata.connections` and
-   `metadata.savedBy` from the first chunk, and fetch a connection's id to
-   read it. If
-   `metadata.contentAvailable` is false, say the text is not stored; do not
-   invent it.
-4. To show saves to the user, give their URLs to `show_resources`; the cards
-   mark them as already saved. Do not list them as text.
+   user asks what else connects to it, use `metadata.connections`, and fetch a
+   connection's id to read it. If `metadata.contentAvailable` is false, say
+   the text is not stored; do not invent it.
+4. When the user asks for a list of their items, write it as text with a link
+   to each. Cards are for recommending something new.
 
 If nothing matches, say so and offer to look further back instead of guessing.
