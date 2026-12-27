@@ -21,7 +21,7 @@ description: Work in the user's commonplot notebooks when they ask - create or r
    - Remove: `unsave` takes sources out of the notebook; `delete_document`
      deletes a document. Name what will go before you call them.
    - Rename or describe it: `update_notebook`.
-   - `delete_notebook` deletes only a notebook with no documents or outputs;
+   - `delete_notebook` deletes only a notebook with no documents;
      for any other, tell the user to delete it in commonplot.
    - Arrange its page: call `preview_notebook` to see the page, then again with
      your `page` to see how it would look, and fix gaps before you call
