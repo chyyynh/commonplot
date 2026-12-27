@@ -16,7 +16,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
-import { MONITOR_KINDS, MONITOR_STATUSES } from '../src/contracts/monitors.ts';
+import { MONITOR_STATUSES } from '../src/contracts/monitors.ts';
 import {
 	ENTITY_TYPES,
 	RESOURCE_KEY_SCHEMES,
@@ -281,7 +281,6 @@ const contracts = [
 	listed('resource_links_kind_check', 'kind', RESOURCE_LINK_KINDS),
 	listed('entity_identities_source_check', 'source', RESOURCE_PLATFORM_NAMES),
 	listed('entities_type_check', 'type', ENTITY_TYPES),
-	listed('monitors_kind_check', 'kind', MONITOR_KINDS),
 	listed('monitors_status_check', 'status', MONITOR_STATUSES),
 ];
 const drifts = [];

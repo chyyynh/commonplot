@@ -59,7 +59,7 @@ function listPage(handle: string, since: number | null, cursor: string | null) {
  * What an X account, by its lowercase handle, posted since the last check, not its reposts, replies, or what others
  * posted; the first check reads its latest page.
  */
-export async function readAccount(handle: string, { windowEnd }: MonitorState): Promise<MonitorReading> {
+export async function readAccount(handle: string | null, { windowEnd }: MonitorState): Promise<MonitorReading> {
 	// An account whose profile has no handle cannot be listed.
 	if (!handle) throw new Error('The X account has no handle');
 	const state = { windowEnd: new Date().toISOString() };
