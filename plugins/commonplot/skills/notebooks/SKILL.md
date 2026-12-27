@@ -24,10 +24,11 @@ description: Work in the user's commonplot notebooks when they ask - create or r
    - `delete_notebook` deletes only a notebook with no documents;
      for any other, tell the user to delete it in commonplot.
    - Arrange its page: call `preview_notebook` to see the page, then again with
-     your `page` to see how it would look, and fix gaps before you call
-     `arrange_notebook` with the version from the last preview. Put what
-     matters first and largest, group tiles under short headings, and keep the
-     returned `previous`: passing it back as `page` undoes the change.
+     your `edits` to see how it would look, and fix gaps before you call
+     `arrange_notebook` with the same edits and the version from the last
+     preview. Name only what changes. Put what matters first and largest, group
+     tiles under short headings, and keep the returned `undo`: passing it as
+     `edits` puts the page back.
 4. Say what changed and link the document or notebook from the result.
 
 Never claim a change that a tool did not return.
