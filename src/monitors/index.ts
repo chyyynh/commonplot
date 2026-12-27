@@ -2,7 +2,6 @@ import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
 import { z } from 'zod';
-import type { MonitorKind } from '../contracts/monitors';
 import { enqueueMonitorDrafts, type SourceResourceDraft } from '../ingest/requests';
 import { errorMessage } from '../lib/response';
 import { readFeed } from './feed';
@@ -10,9 +9,9 @@ import { readAccount } from './twitter';
 
 type DueMonitor = Readonly<{
 	id: string;
-	kind: MonitorKind;
-	/** What is read: a feed's URL, a YouTube channel id, or an X account's current handle. */
-	locator: string;
+	/** Null for an X account, which is read by its current handle. */
+	feedUrl: string | null;
+	handle: string | null;
 	name: string;
 	state: unknown;
 	createdAt: string;
@@ -33,21 +32,10 @@ export type MonitorReading = Readonly<{ entries: MonitorEntry[]; state: MonitorS
 /** How far apart a monitor's checks may be, in seconds. */
 type MonitorInterval = Readonly<{ min: number; max: number }>;
 
-const FEED_INTERVAL: MonitorInterval = { min: 5 * 60, max: 2 * 60 * 60 };
-/** How each kind is read, how often, and how many at once. */
-const MONITORS: Record<
-	MonitorKind,
-	Readonly<{ interval: MonitorInterval; concurrency: number; read(locator: string, state: MonitorState): Promise<MonitorReading> }>
-> = {
-	feed: { interval: FEED_INTERVAL, concurrency: 4, read: readFeed },
-	youtube: {
-		interval: FEED_INTERVAL,
-		concurrency: 2,
-		read: (channelId, state) => readFeed(`https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`, state),
-	},
-	// A volunteer's service answers these, so even the busiest account is checked a few times a day.
-	twitter: { interval: { min: 6 * 60 * 60, max: 24 * 60 * 60 }, concurrency: 3, read: readAccount },
-};
+/** How often a feed is checked, and how many at once. */
+const FEEDS = { interval: { min: 5 * 60, max: 2 * 60 * 60 }, concurrency: 5 };
+/** A volunteer's service lists X accounts, so even the busiest is checked a few times a day. */
+const X_ACCOUNTS = { interval: { min: 6 * 60 * 60, max: 24 * 60 * 60 }, concurrency: 3 };
 
 /** A claimed monitor is not claimed again this long, so a check that died with its Worker runs again after it. */
 const MONITOR_LEASE = sql`interval '10 minutes'`;
@@ -58,7 +46,7 @@ const MAX_BACKOFF_SECONDS = 24 * 60 * 60;
 const MAX_DOUBLINGS = 10;
 
 /**
- * A quarter of the time between the entries the monitor listed in the last week and Core kept, within the kind's bounds:
+ * A quarter of the time between the entries the monitor listed in the last week and Core kept, within its reader's bounds:
  * a monitor is checked about four times per kept entry, and one whose entries were all rejected waits the longest.
  */
 function cadenceSql({ min, max }: MonitorInterval) {
@@ -107,7 +95,7 @@ const CLAIM_LIMIT = 200;
 /** A new monitor's backlog: what its source published longer than this before it was added is not brought in. */
 const BACKLOG_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** Checks every monitor that is due, each kind at its own concurrency. */
+/** Checks every monitor that is due, feeds and X accounts each at their own concurrency. */
 export async function runMonitors(db: NodePgDatabase): Promise<void> {
 	const { rows: due } = await db.execute<DueMonitor>(sql`
 		UPDATE monitors monitor SET next_check_at = NOW() + ${MONITOR_LEASE}
@@ -119,33 +107,30 @@ export async function runMonitors(db: NodePgDatabase): Promise<void> {
 			FOR UPDATE SKIP LOCKED
 		) due
 		WHERE monitor.id = due.id
-		RETURNING monitor.id::text, monitor.kind,
-		          CASE monitor.kind
-		            WHEN 'feed' THEN monitor.locator
-		            WHEN 'youtube' THEN monitor.account_value
-		            ELSE (SELECT lower(account.profile ->> 'handle') FROM entity_identities account
-		                  WHERE account.source = monitor.account_scheme AND account.external_id = monitor.account_value)
-		          END AS locator,
-		          monitor.name, monitor.created_at AS "createdAt",
+		RETURNING monitor.id::text, monitor.name, monitor.created_at AS "createdAt", monitor.feed_url AS "feedUrl",
 		          -- Read in full, not answered 304, until it has said which site it is of.
-		          CASE WHEN monitor.kind = 'feed' AND monitor.site_url IS NULL THEN '{}'::jsonb ELSE monitor.state END AS state
+		          CASE WHEN monitor.feed_url IS NOT NULL AND monitor.site_url IS NULL THEN '{}'::jsonb ELSE monitor.state END AS state,
+		          (SELECT lower(account.profile ->> 'handle') FROM entity_identities account
+		           WHERE account.source = 'twitter' AND account.external_id = monitor.x_user_id) AS handle
 	`);
-	const limits = new Map(Object.entries(MONITORS).map(([kind, { concurrency }]) => [kind, pLimit(concurrency)]));
-	const results = await Promise.allSettled(due.map((monitor) => limits.get(monitor.kind)!(() => checkMonitor(db, monitor))));
+	const feeds = pLimit(FEEDS.concurrency);
+	const accounts = pLimit(X_ACCOUNTS.concurrency);
+	const results = await Promise.allSettled(due.map((monitor) => (monitor.feedUrl ? feeds : accounts)(() => checkMonitor(db, monitor))));
 	for (const [index, result] of results.entries()) {
 		if (result.status === 'fulfilled') continue;
-		const { kind, name } = due[index]!;
-		console.error({ tag: 'MONITOR', msg: 'Monitor check was not recorded', kind, name, error: errorMessage(result.reason) });
+		const { id, name } = due[index]!;
+		console.error({ tag: 'MONITOR', msg: 'Monitor check was not recorded', id, name, error: errorMessage(result.reason) });
 	}
 }
 
 /** Admits what one check found; a failed one is logged, and the monitor's row keeps why. */
-async function checkMonitor(db: NodePgDatabase, { id, kind, locator, name, state, createdAt }: DueMonitor) {
-	const { interval, read } = MONITORS[kind];
+async function checkMonitor(db: NodePgDatabase, { id, feedUrl, handle, name, state, createdAt }: DueMonitor) {
+	const { interval } = feedUrl ? FEEDS : X_ACCOUNTS;
 	let reading: MonitorReading;
 	// A check whose entries were not admitted failed too: its state stays as it was, and it backs off.
 	try {
-		reading = await read(locator, MonitorStateSchema.parse(state));
+		const kept = MonitorStateSchema.parse(state);
+		reading = await (feedUrl ? readFeed(feedUrl, kept) : readAccount(handle, kept));
 		const oldest = Date.parse(createdAt) - BACKLOG_MS;
 		const recent = reading.entries.filter(({ published }) => !published || Date.parse(published) >= oldest);
 		await enqueueMonitorDrafts(
@@ -159,7 +144,7 @@ async function checkMonitor(db: NodePgDatabase, { id, kind, locator, name, state
 		console.error({
 			tag: 'MONITOR',
 			msg: 'Monitor check failed',
-			kind,
+			id,
 			name,
 			failures: checked?.failures,
 			next_check_at: checked?.nextCheckAt,

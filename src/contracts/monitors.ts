@@ -3,10 +3,6 @@
  * and `scripts/check-sql-schema.mjs` fails when the CHECK constraints accept anything else.
  */
 
-/** A feed (RSS, Atom or JSON Feed) by its URL, or a YouTube channel or an X account by its `entity_identities` account. */
-export const MONITOR_KINDS = ['feed', 'youtube', 'twitter'] as const;
-export type MonitorKind = (typeof MONITOR_KINDS)[number];
-
 /**
  * A monitor's entry whose quality scores below this is not kept, and the public feed does not list what scored below it
  * and came in another way. On the labeled set (`scripts/quality-gold.json`) no entry a reader would save scored below
