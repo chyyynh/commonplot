@@ -74,9 +74,7 @@ export async function runMonitors(db: NodePgDatabase): Promise<void> {
 			FOR UPDATE SKIP LOCKED
 		) due
 		WHERE monitor.id = due.id
-		RETURNING monitor.id::text, monitor.name, monitor.created_at AS "createdAt", monitor.feed_url AS "feedUrl",
-		          -- Read in full, not answered 304, until it has said which site it is of.
-		          CASE WHEN monitor.feed_url IS NOT NULL AND monitor.site_url IS NULL THEN '{}'::jsonb ELSE monitor.state END AS state,
+		RETURNING monitor.id::text, monitor.name, monitor.created_at AS "createdAt", monitor.feed_url AS "feedUrl", monitor.state,
 		          (SELECT lower(account.profile ->> 'handle') FROM entity_identities account
 		           WHERE account.source = 'twitter' AND account.external_id = monitor.x_user_id) AS handle
 	`);
