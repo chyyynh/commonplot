@@ -8,8 +8,10 @@ This plugin connects your commonplot library to Claude.
 
 - **Save what the assistant recommends.** Ask for reading on a topic and the
   assistant shows its picks as cards. Press **Save** on a card to keep it in
-  your commonplot library and public profile. Nothing is saved until you press
-  Save.
+  your commonplot library and public profile. A recommendation is never saved
+  until you press Save.
+- **Save a link by asking.** "Save this to commonplot" puts it on your profile,
+  or in the notebook you name.
 - **Ask about what you saved.** "What did I save this week?", "Find the RAG
   evaluation paper I saved and summarize it." The assistant searches and reads
   your saves and answers from their stored text.
@@ -17,8 +19,9 @@ This plugin connects your commonplot library to Claude.
 - **Work in your notebooks when you ask.** "Put a summary of this chat in my
   research notebook", "start a notebook on retrieval evaluation and add these two
   papers". The assistant can create and rename notebooks, write and edit
-  their documents, and add and remove sources. An item you had not saved is saved when it is filed. It deletes a
-  document or a source from a notebook only when you ask, and it
+  their documents, add and remove sources, and arrange the notebook's page,
+  looking at a picture of it first. It deletes a document or takes a source out
+  of a notebook only when you ask, and it
   can delete only a notebook that is empty; Claude asks you before each
   change.
 
