@@ -68,6 +68,24 @@ function feedEntries({ format, feed }: ParsedFeed, feedUrl: string): FeedEntry[]
 	}
 }
 
+/**
+ * The site a feed says it is of, without a query, which may hold a reader's key; its own origin when it names none or
+ * itself.
+ */
+function feedSite({ format, feed }: ParsedFeed, feedUrl: string): string {
+	const own = new URL(feedUrl);
+	const named =
+		format === 'atom'
+			? feed.links?.find(({ rel }) => !rel || rel.toLowerCase() === 'alternate')?.href
+			: format === 'json'
+				? feed.home_page_url
+				: feed.link;
+	const site = named ? URL.parse(named.trim(), feedUrl) : null;
+	if (!site || !['http:', 'https:'].includes(site.protocol) || (site.host === own.host && site.pathname === own.pathname))
+		return own.origin;
+	return site.origin + site.pathname;
+}
+
 /** A feed entry as a monitor's: null without an address, and for a YouTube Short. */
 function monitorEntry(entry: FeedEntry): MonitorEntry | null {
 	const id = resolveResourceUrl(entry.id);
@@ -97,8 +115,10 @@ export async function readFeed(url: string, state: MonitorState): Promise<Monito
 	});
 	if (!response) return { entries: [], state };
 	const content = await readBoundedResponseText(response, MAX_FEED_BYTES, 'Feed');
+	const parsed: ParsedFeed = parseFeed(content);
 	return {
-		entries: feedEntries(parseFeed(content), response.url).flatMap((entry) => monitorEntry(entry) ?? []),
+		entries: feedEntries(parsed, response.url).flatMap((entry) => monitorEntry(entry) ?? []),
+		siteUrl: feedSite(parsed, response.url),
 		state: { etag: response.headers.get('etag') ?? undefined, lastModified: response.headers.get('last-modified') ?? undefined },
 	};
 }

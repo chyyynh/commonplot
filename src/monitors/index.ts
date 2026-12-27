@@ -27,8 +27,8 @@ const MonitorStateSchema = z.object({
 export type MonitorState = z.infer<typeof MonitorStateSchema>;
 /** One entry a source lists, dated by the source when it says. */
 export type MonitorEntry = Readonly<{ published?: string; draft: SourceResourceDraft }>;
-/** What reading a source found, and the state for the next check. */
-export type MonitorReading = Readonly<{ entries: MonitorEntry[]; state: MonitorState }>;
+/** What reading a source found, the state for the next check, and the site a feed says it is of. */
+export type MonitorReading = Readonly<{ entries: MonitorEntry[]; state: MonitorState; siteUrl?: string }>;
 
 /** How far apart a monitor's checks may be, in seconds. */
 type MonitorInterval = Readonly<{ min: number; max: number }>;
@@ -80,12 +80,13 @@ async function recordMonitorCheck(
 	db: NodePgDatabase,
 	monitorId: string,
 	interval: MonitorInterval,
-	result: Readonly<{ state: MonitorState }> | Readonly<{ error: string }>,
+	result: Pick<MonitorReading, 'state' | 'siteUrl'> | Readonly<{ error: string }>,
 ) {
 	const { rows } = await db.execute<{ failures: number; nextCheckAt: string }>(
 		'state' in result
 			? sql`
 				UPDATE monitors SET state = ${JSON.stringify(result.state)}::jsonb, failures = 0, last_error = NULL,
+				       site_url = COALESCE(site_url, ${result.siteUrl ?? null}),
 				       checked_at = NOW(), updated_at = NOW(), next_check_at = NOW() + make_interval(secs => ${cadenceSql(interval)})
 				WHERE id = ${monitorId}::uuid
 				RETURNING failures, next_check_at AS "nextCheckAt"
@@ -125,7 +126,9 @@ export async function runMonitors(db: NodePgDatabase): Promise<void> {
 		            ELSE (SELECT lower(account.profile ->> 'handle') FROM entity_identities account
 		                  WHERE account.source = monitor.account_scheme AND account.external_id = monitor.account_value)
 		          END AS locator,
-		          monitor.name, monitor.state, monitor.created_at AS "createdAt"
+		          monitor.name, monitor.created_at AS "createdAt",
+		          -- Read in full, not answered 304, until it has said which site it is of.
+		          CASE WHEN monitor.kind = 'feed' AND monitor.site_url IS NULL THEN '{}'::jsonb ELSE monitor.state END AS state
 	`);
 	const limits = new Map(Object.entries(MONITORS).map(([kind, { concurrency }]) => [kind, pLimit(concurrency)]));
 	const results = await Promise.allSettled(due.map((monitor) => limits.get(monitor.kind)!(() => checkMonitor(db, monitor))));
@@ -164,5 +167,5 @@ async function checkMonitor(db: NodePgDatabase, { id, kind, locator, name, state
 		});
 		return;
 	}
-	await recordMonitorCheck(db, id, interval, { state: reading.state });
+	await recordMonitorCheck(db, id, interval, reading);
 }
