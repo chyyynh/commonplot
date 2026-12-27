@@ -1,7 +1,6 @@
 import { z } from 'zod';
-import type { MonitorAdapter } from '.';
-import type { SourceResourceDraft } from '../ingest/requests';
-import { crawlerUserAgent, errorMessage, fetchJson } from '../lib/response';
+import type { MonitorEntry, MonitorReading, MonitorState } from '.';
+import { crawlerUserAgent, fetchJson } from '../lib/response';
 
 /**
  * An X account's own posts, read from FxTwitter's listing of the account: free, and in the shape the adapter already
@@ -22,13 +21,8 @@ const ListingSchema = z.object({
 	cursor: z.object({ bottom: z.string().nullish() }).nullish(),
 });
 
-/**
- * The listing answers 404 or 500 with no posts in spells, for accounts that are there. That answer must not read as an
- * account with nothing new, so a page is asked for twice and then the check fails: a spell outlasts more attempts, and
- * the monitor's own retry comes after it.
- */
-const PAGE_ATTEMPTS = 2;
-const ATTEMPT_DELAY_MS = 1_500;
+/** The listing often answers 404 or 500 for an account that is there, so a page is asked for twice. */
+const RETRY_DELAY_MS = 1_500;
 const REQUEST_TIMEOUT_MS = 20_000;
 /** Pages of about twenty posts; an account that posts more than this between two checks loses its oldest. */
 const MAX_PAGES = 3;
@@ -38,66 +32,57 @@ const MAX_PAGES = 3;
  */
 const OVERLAP_SECONDS = 30 * 60;
 
-/** One page of the account's posts, newest first; null when it has none newer than `since`. */
-async function listPage(handle: string, since: number, cursor: string | null) {
+/**
+ * One page of the account's posts, newest first; null when it has none newer than `since`. A page that fails twice
+ * fails the check, which must not read as an account with nothing new.
+ */
+function listPage(handle: string, since: number | null, cursor: string | null) {
 	const url = new URL(`https://api.fxtwitter.com/2/profile/${encodeURIComponent(handle)}/statuses`);
 	// Without a cursor, `since` only makes an unchanged account answer 204: the posts are not filtered by it.
 	if (cursor) url.searchParams.set('cursor', cursor);
-	else url.searchParams.set('since', String(since));
-	let failure = '';
-	for (let attempt = 1; attempt <= PAGE_ATTEMPTS; attempt++) {
-		if (attempt > 1) await scheduler.wait(ATTEMPT_DELAY_MS);
-		try {
+	else if (since !== null) url.searchParams.set('since', String(since));
+	const read = () =>
+		fetchJson(url, ListingSchema, {
+			label: `FxTwitter listing @${handle}`,
+			timeoutMs: REQUEST_TIMEOUT_MS,
+			missing: [204],
 			// FxTwitter rejects requests without an identifying User-Agent (HTTP 401).
-			return await fetchJson(url, ListingSchema, {
-				label: `FxTwitter listing @${handle}`,
-				timeoutMs: REQUEST_TIMEOUT_MS,
-				missing: [204],
-				headers: { 'user-agent': crawlerUserAgent() },
-			});
-		} catch (error) {
-			failure = errorMessage(error);
-		}
-	}
-	throw new Error(`FxTwitter listing of @${handle} failed ${PAGE_ATTEMPTS} times: ${failure}`);
+			headers: { 'user-agent': crawlerUserAgent() },
+		});
+	return read().catch(async () => {
+		await scheduler.wait(RETRY_DELAY_MS);
+		return read();
+	});
 }
 
-/** The account's own posts since `since`, as drafts: not its reposts, replies, or what others posted. */
-async function ownPosts(handle: string, since: number) {
-	const drafts: SourceResourceDraft[] = [];
+/**
+ * What an X account, by its lowercase handle, posted since the last check, not its reposts, replies, or what others
+ * posted; the first check reads its latest page.
+ */
+export async function readAccount(handle: string, { windowEnd }: MonitorState): Promise<MonitorReading> {
+	// An account whose profile has no handle cannot be listed.
+	if (!handle) throw new Error('The X account has no handle');
+	const state = { windowEnd: new Date().toISOString() };
+	const since = windowEnd ? Math.floor(Date.parse(windowEnd) / 1000) - OVERLAP_SECONDS : null;
+	const entries: MonitorEntry[] = [];
 	let cursor: string | null = null;
 	for (let pages = 0; pages < MAX_PAGES; pages++) {
 		const page = await listPage(handle, since, cursor);
 		if (!page) break;
 		// Reposts keep their original's time, so only the account's own posts say how far back the page reaches.
-		let reachedSince = false;
+		let reachedSince = since === null;
 		for (const item of page.results) {
 			const post = ListedPostSchema.safeParse(item).data;
 			if (!post || post.reposted_by || post.author.screen_name.trim().toLowerCase() !== handle) continue;
-			if (post.created_timestamp <= since) reachedSince = true;
-			else if (!post.replying_to) drafts.push({ url: `https://x.com/i/status/${post.id}` });
+			if (since !== null && post.created_timestamp <= since) reachedSince = true;
+			else if (!post.replying_to)
+				entries.push({
+					published: new Date(post.created_timestamp * 1000).toISOString(),
+					draft: { url: `https://x.com/i/status/${post.id}` },
+				});
 		}
 		cursor = page.cursor?.bottom?.trim() || null;
 		if (reachedSince || !cursor || !page.results.length) break;
 	}
-	return drafts;
+	return { entries, state };
 }
-
-/** An X account, located by its lowercase handle. Each check lists what it posted since the last one. */
-const TwitterStateSchema = z.object({ windowEnd: z.iso.datetime({ offset: true }).optional() });
-
-export const twitterMonitor: MonitorAdapter<z.infer<typeof TwitterStateSchema>> = {
-	stateSchema: TwitterStateSchema,
-	// A volunteer's service answers these, so even the busiest account is checked a few times a day.
-	interval: { min: 6 * 60 * 60, max: 24 * 60 * 60 },
-	concurrency: 3,
-	async poll(_env, monitor) {
-		// An account whose profile has no handle cannot be listed.
-		if (!monitor.locator) throw new Error('The X account has no handle');
-		const windowEnd = new Date();
-		const since = monitor.state.windowEnd
-			? Math.floor(new Date(monitor.state.windowEnd).getTime() / 1000) - OVERLAP_SECONDS
-			: Math.floor(new Date(monitor.createdAt).getTime() / 1000);
-		return { drafts: await ownPosts(monitor.locator, since), state: { windowEnd: windowEnd.toISOString() } };
-	},
-};

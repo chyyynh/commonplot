@@ -1,16 +1,11 @@
 import { parseFeed } from 'feedsmith';
-import { z } from 'zod';
-import type { MonitorAdapter } from '.';
+import type { MonitorEntry, MonitorReading, MonitorState } from '.';
 import { isTrackingParameter, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
-import type { SourceResourceDraft } from '../ingest/requests';
 import { BROWSER_USER_AGENT, fetchOk, readBoundedResponseText } from '../lib/response';
 
 const MAX_FEED_BYTES = 8 * 1024 * 1024;
 const MAX_FEED_ITEMS = 30;
 
-/** What a feed last answered with, sent back so an unchanged feed answers 304. */
-const FeedStateSchema = z.object({ etag: z.string().optional(), lastModified: z.string().optional() });
-type FeedState = z.infer<typeof FeedStateSchema>;
 /** One entry of any feed format, in the fields a monitor reads of it. */
 type FeedEntry = Readonly<{ id?: string; link?: string; published?: string }>;
 type ParsedFeed = ReturnType<typeof parseFeed>;
@@ -73,8 +68,20 @@ function feedEntries({ format, feed }: ParsedFeed, feedUrl: string): FeedEntry[]
 	}
 }
 
-/** The feed's latest entries and new validators; null when it answered 304. */
-async function readFeed(url: string, state: FeedState): Promise<{ entries: FeedEntry[]; state: FeedState } | null> {
+/** A feed entry as a monitor's: null without an address, and for a YouTube Short. */
+function monitorEntry(entry: FeedEntry): MonitorEntry | null {
+	const id = resolveResourceUrl(entry.id);
+	const url = id?.resourcePlatform ? id : resolveResourceUrl(entry.link);
+	if (!url || (url.resourcePlatform === 'youtube' && new URL(url.url).pathname.startsWith('/shorts/'))) return null;
+	return {
+		published: entry.published,
+		// The feed's date is a hint only for a generic web page, whose HTML may omit one.
+		draft: { url: url.url, ...(!url.resourcePlatform && entry.published ? { sourceHints: { publishedDate: entry.published } } : {}) },
+	};
+}
+
+/** A feed's latest entries, and the validators that let it answer 304 next time; none when it did. */
+export async function readFeed(url: string, state: MonitorState): Promise<MonitorReading> {
 	const requestedUrl = ResourceUrlSchema.safeParse(url).data;
 	if (!requestedUrl) throw new Error('The feed address is not an http(s) URL');
 	const response = await fetchOk(requestedUrl, {
@@ -88,54 +95,10 @@ async function readFeed(url: string, state: FeedState): Promise<{ entries: FeedE
 			...(state.lastModified ? { 'If-Modified-Since': state.lastModified } : {}),
 		},
 	});
-	if (!response) return null;
+	if (!response) return { entries: [], state };
 	const content = await readBoundedResponseText(response, MAX_FEED_BYTES, 'Feed');
 	return {
-		entries: feedEntries(parseFeed(content), response.url),
+		entries: feedEntries(parseFeed(content), response.url).flatMap((entry) => monitorEntry(entry) ?? []),
 		state: { etag: response.headers.get('etag') ?? undefined, lastModified: response.headers.get('last-modified') ?? undefined },
 	};
 }
-
-/** An entry's draft, carrying its feed date only for generic web pages whose HTML may omit one. */
-function feedEntryDraft(entry: FeedEntry): SourceResourceDraft | null {
-	const id = resolveResourceUrl(entry.id);
-	const url = id?.resourcePlatform ? id : resolveResourceUrl(entry.link);
-	if (!url) return null;
-	return {
-		url: url.url,
-		...(!url.resourcePlatform && entry.published ? { sourceHints: { publishedDate: entry.published } } : {}),
-	};
-}
-
-/** A monitor that reads one feed per check, keeping the entries `keep` accepts. */
-function feedReader(
-	concurrency: number,
-	feedUrl: (locator: string) => string,
-	keep: (entry: FeedEntry) => boolean = () => true,
-): MonitorAdapter<FeedState> {
-	return {
-		stateSchema: FeedStateSchema,
-		interval: { min: 5 * 60, max: 2 * 60 * 60 },
-		concurrency,
-		async poll(_env, monitor) {
-			const feed = await readFeed(feedUrl(monitor.locator), monitor.state);
-			if (!feed) return { drafts: [], state: monitor.state };
-			const drafts = feed.entries.flatMap((entry) => (keep(entry) ? (feedEntryDraft(entry) ?? []) : []));
-			return { drafts, state: feed.state };
-		},
-	};
-}
-
-/** An RSS, Atom or JSON feed, located by its URL. */
-export const feedMonitor = feedReader(4, (url) => url);
-
-/** A YouTube channel, located by its channel id and read through the channel's Atom feed, without its Shorts. */
-export const youtubeMonitor = feedReader(
-	2,
-	(channelId) => `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
-	(entry) => {
-		// Check the entry's link before canonical identity erases the Shorts path.
-		const link = resolveResourceUrl(entry.link);
-		return !link || !new URL(link.url).pathname.startsWith('/shorts/');
-	},
-);

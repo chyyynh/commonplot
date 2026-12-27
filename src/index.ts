@@ -30,7 +30,7 @@ export default class CoreWorker extends WorkerEntrypoint<CoreEnv> {
 			withCoreDb(this.env, async (db) => {
 				const names = Object.keys(jobs) as Array<keyof typeof jobs>;
 				const results = await Promise.allSettled([
-					runMonitors(this.env, db),
+					runMonitors(db),
 					sweepDerivations(db),
 					reconcileRequests(db),
 					matchEntities(this.env, db),

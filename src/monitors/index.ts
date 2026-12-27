@@ -1,31 +1,61 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { MonitorKind } from '../contracts/monitors';
 import { enqueueMonitorDrafts, type SourceResourceDraft } from '../ingest/requests';
 import { errorMessage } from '../lib/response';
-import { feedMonitor, youtubeMonitor } from './feed';
-import { twitterMonitor } from './twitter';
+import { readFeed } from './feed';
+import { readAccount } from './twitter';
 
 type DueMonitor = Readonly<{
 	id: string;
 	kind: MonitorKind;
-	/** What its adapter reads: a feed's URL, a YouTube channel id, or an X account's current handle. */
+	/** What is read: a feed's URL, a YouTube channel id, or an X account's current handle. */
 	locator: string;
 	name: string;
-	state: Record<string, unknown>;
+	state: unknown;
 	createdAt: string;
 }>;
 
+/** What a monitor keeps between checks: a feed's validators, or how far an X account has been read. */
+const MonitorStateSchema = z.object({
+	etag: z.string().optional(),
+	lastModified: z.string().optional(),
+	windowEnd: z.iso.datetime({ offset: true }).optional(),
+});
+export type MonitorState = z.infer<typeof MonitorStateSchema>;
+/** One entry a source lists, dated by the source when it says. */
+export type MonitorEntry = Readonly<{ published?: string; draft: SourceResourceDraft }>;
+/** What reading a source found, and the state for the next check. */
+export type MonitorReading = Readonly<{ entries: MonitorEntry[]; state: MonitorState }>;
+
 /** How far apart a monitor's checks may be, in seconds. */
 type MonitorInterval = Readonly<{ min: number; max: number }>;
+
+const FEED_INTERVAL: MonitorInterval = { min: 5 * 60, max: 2 * 60 * 60 };
+/** How each kind is read, how often, and how many at once. */
+const MONITORS: Record<
+	MonitorKind,
+	Readonly<{ interval: MonitorInterval; concurrency: number; read(locator: string, state: MonitorState): Promise<MonitorReading> }>
+> = {
+	feed: { interval: FEED_INTERVAL, concurrency: 4, read: readFeed },
+	youtube: {
+		interval: FEED_INTERVAL,
+		concurrency: 2,
+		read: (channelId, state) => readFeed(`https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`, state),
+	},
+	// A volunteer's service answers these, so even the busiest account is checked a few times a day.
+	twitter: { interval: { min: 6 * 60 * 60, max: 24 * 60 * 60 }, concurrency: 3, read: readAccount },
+};
 
 /** A claimed monitor is not claimed again this long, so a check that died with its Worker runs again after it. */
 const MONITOR_LEASE = sql`interval '10 minutes'`;
 /** A failed check runs again this long after, doubling per failure in a row: most outages are over long before the next regular check. */
 const RETRY_SECONDS = 15 * 60;
 const MAX_BACKOFF_SECONDS = 24 * 60 * 60;
+/** Enough doublings to pass the longest wait; more would overflow in time. */
+const MAX_DOUBLINGS = 10;
 
 /**
  * A quarter of the time between the entries the monitor listed in the last week and Core kept, within the kind's bounds:
@@ -42,7 +72,7 @@ function cadenceSql({ min, max }: MonitorInterval) {
 }
 
 /**
- * Records a check and schedules the next one. A success stores the adapter's new state and clears the failures; a
+ * Records a check and schedules the next one. A success stores the new state and clears the failures; a
  * failure keeps the old state and waits `RETRY_SECONDS` doubled per failure in a row, up to a day, so a source that
  * recovers is read again within a day.
  */
@@ -50,7 +80,7 @@ async function recordMonitorCheck(
 	db: NodePgDatabase,
 	monitorId: string,
 	interval: MonitorInterval,
-	result: Readonly<{ state: Record<string, unknown> }> | Readonly<{ error: string }>,
+	result: Readonly<{ state: MonitorState }> | Readonly<{ error: string }>,
 ) {
 	const { rows } = await db.execute<{ failures: number; nextCheckAt: string }>(
 		'state' in result
@@ -63,7 +93,7 @@ async function recordMonitorCheck(
 			: sql`
 				UPDATE monitors SET failures = failures + 1, last_error = LEFT(${result.error}, 500),
 				       checked_at = NOW(), updated_at = NOW(),
-				       next_check_at = NOW() + make_interval(secs => LEAST(${RETRY_SECONDS}::float8 * power(2, failures), ${MAX_BACKOFF_SECONDS}::float8))
+				       next_check_at = NOW() + make_interval(secs => LEAST(${RETRY_SECONDS}::float8 * power(2, LEAST(failures, ${MAX_DOUBLINGS})), ${MAX_BACKOFF_SECONDS}::float8))
 				WHERE id = ${monitorId}::uuid
 				RETURNING failures, next_check_at AS "nextCheckAt"
 			`,
@@ -71,53 +101,13 @@ async function recordMonitorCheck(
 	return rows[0];
 }
 
-export type Monitor<State> = Omit<DueMonitor, 'state'> & Readonly<{ state: State }>;
-
-/** What one check found: the entries to admit, and the state for the next check. */
-type MonitorPoll<State> = Readonly<{
-	drafts: SourceResourceDraft[];
-	state: State;
-}>;
-
-/** How one kind of monitor is checked. Its state is whatever it needs between checks, validated on the way in. */
-export type MonitorAdapter<State extends Record<string, unknown>> = Readonly<{
-	stateSchema: z.ZodType<State>;
-	interval: MonitorInterval;
-	/** Checks of this kind that run at once. */
-	concurrency: number;
-	poll(env: CoreEnv, monitor: Monitor<State>): Promise<MonitorPoll<State>>;
-}>;
-
-/** An adapter with its state type erased, so the runner can hold every kind in one table. */
-type MonitorRunner = Pick<MonitorAdapter<Record<string, unknown>>, 'interval' | 'concurrency'> &
-	Readonly<{ check(env: CoreEnv, monitor: DueMonitor): Promise<MonitorPoll<Record<string, unknown>>> }>;
-
-function runner<State extends Record<string, unknown>>(adapter: MonitorAdapter<State>): MonitorRunner {
-	return {
-		interval: adapter.interval,
-		concurrency: adapter.concurrency,
-		check: (env, monitor) => adapter.poll(env, { ...monitor, state: adapter.stateSchema.parse(monitor.state) }),
-	};
-}
-
-const MONITORS: Record<MonitorKind, MonitorRunner> = {
-	feed: runner(feedMonitor),
-	youtube: runner(youtubeMonitor),
-	twitter: runner(twitterMonitor),
-};
 /** More than the cron ever finds due, so a backlog clears within a run or two. */
 const CLAIM_LIMIT = 200;
-/** From this many failed checks in a row, about eight hours of them, a monitor logs as failing, which the weekly ingest review lists. */
-const FAILING_FAILURES = 6;
+/** A new monitor's backlog: what its source published longer than this before it was added is not brought in. */
+const BACKLOG_MS = 7 * 24 * 60 * 60 * 1000;
 
-type Failure = Readonly<{ kind: MonitorKind; name: string; failures: number; nextCheckAt?: string; error: string }>;
-
-/**
- * Checks every monitor that is due, each kind at its own concurrency, and logs one MONITOR line per failed check: the
- * monitor's row keeps the rest. Monitors of a kind that failed with the same error, such as a provider that is down,
- * share one line.
- */
-export async function runMonitors(env: CoreEnv, db: NodePgDatabase): Promise<void> {
+/** Checks every monitor that is due, each kind at its own concurrency. */
+export async function runMonitors(db: NodePgDatabase): Promise<void> {
 	const { rows: due } = await db.execute<DueMonitor>(sql`
 		UPDATE monitors monitor SET next_check_at = NOW() + ${MONITOR_LEASE}
 		FROM (
@@ -137,45 +127,42 @@ export async function runMonitors(env: CoreEnv, db: NodePgDatabase): Promise<voi
 		          END AS locator,
 		          monitor.name, monitor.state, monitor.created_at AS "createdAt"
 	`);
-	const limits = new Map(Object.entries(MONITORS).map(([kind, monitor]) => [kind, pLimit(monitor.concurrency)]));
-	const results = await Promise.allSettled(due.map((monitor) => limits.get(monitor.kind)!(() => checkMonitor(env, db, monitor))));
-	const failed = new Map<string, Failure[]>();
+	const limits = new Map(Object.entries(MONITORS).map(([kind, { concurrency }]) => [kind, pLimit(concurrency)]));
+	const results = await Promise.allSettled(due.map((monitor) => limits.get(monitor.kind)!(() => checkMonitor(db, monitor))));
 	for (const [index, result] of results.entries()) {
+		if (result.status === 'fulfilled') continue;
 		const { kind, name } = due[index]!;
-		if (result.status === 'rejected') {
-			console.error({ tag: 'MONITOR', msg: 'Monitor check was not recorded', kind, name, error: errorMessage(result.reason) });
-		} else if (result.value) {
-			const key = `${kind}\n${result.value.error}`;
-			failed.set(key, [...(failed.get(key) ?? []), result.value]);
-		}
-	}
-	for (const group of failed.values()) {
-		const [first] = group as [Failure];
-		const failures = Math.max(...group.map((failure) => failure.failures));
-		console.error({
-			tag: 'MONITOR',
-			kind: first.kind,
-			...(group.length === 1 ? { name: first.name, next_check_at: first.nextCheckAt } : { names: group.map(({ name }) => name) }),
-			outcome: failures >= FAILING_FAILURES ? 'failing' : 'failed',
-			failures,
-			error: first.error,
-		});
+		console.error({ tag: 'MONITOR', msg: 'Monitor check was not recorded', kind, name, error: errorMessage(result.reason) });
 	}
 }
 
-/** Admits what one check found; a failed check is returned for `runMonitors` to log. */
-async function checkMonitor(env: CoreEnv, db: NodePgDatabase, monitor: DueMonitor): Promise<Failure | undefined> {
-	const { interval } = MONITORS[monitor.kind];
-	let polled;
-	// A check whose entries were not admitted failed too: its window stays where it was, and it backs off.
+/** Admits what one check found; a failed one is logged, and the monitor's row keeps why. */
+async function checkMonitor(db: NodePgDatabase, { id, kind, locator, name, state, createdAt }: DueMonitor) {
+	const { interval, read } = MONITORS[kind];
+	let reading: MonitorReading;
+	// A check whose entries were not admitted failed too: its state stays as it was, and it backs off.
 	try {
-		polled = await MONITORS[monitor.kind].check(env, monitor);
-		await enqueueMonitorDrafts(db, monitor.id, polled.drafts);
+		reading = await read(locator, MonitorStateSchema.parse(state));
+		const oldest = Date.parse(createdAt) - BACKLOG_MS;
+		const recent = reading.entries.filter(({ published }) => !published || Date.parse(published) >= oldest);
+		await enqueueMonitorDrafts(
+			db,
+			id,
+			recent.map(({ draft }) => draft),
+		);
 	} catch (error) {
 		const message = errorMessage(error);
-		const checked = await recordMonitorCheck(db, monitor.id, interval, { error: message });
-		return { kind: monitor.kind, name: monitor.name, failures: checked?.failures ?? 0, nextCheckAt: checked?.nextCheckAt, error: message };
+		const checked = await recordMonitorCheck(db, id, interval, { error: message });
+		console.error({
+			tag: 'MONITOR',
+			msg: 'Monitor check failed',
+			kind,
+			name,
+			failures: checked?.failures,
+			next_check_at: checked?.nextCheckAt,
+			error: message,
+		});
+		return;
 	}
-	await recordMonitorCheck(db, monitor.id, interval, { state: polled.state });
-	return undefined;
+	await recordMonitorCheck(db, id, interval, { state: reading.state });
 }
