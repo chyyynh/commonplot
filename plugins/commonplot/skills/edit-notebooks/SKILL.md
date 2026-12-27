@@ -1,5 +1,5 @@
 ---
-name: notebooks
+name: edit-notebooks
 description: Work in the user's commonplot notebooks when they ask - create or rename a notebook, write or edit its documents, add or remove its sources, or arrange its page. Use only when the user asks to put, change or remove something in commonplot or in a notebook.
 ---
 

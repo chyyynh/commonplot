@@ -1,5 +1,5 @@
 ---
-name: my-saves
+name: ask-library
 description: Answer from what the user saved, highlighted or wrote in commonplot. Use when the user mentions something they saved, read or bookmarked, asks what they saved recently or what they highlighted, asks about a notebook or document of theirs, or wants a summary, comparison or quote from them.
 ---
 
