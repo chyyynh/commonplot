@@ -36,7 +36,7 @@ import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGIN
 async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, created: boolean) {
 	const key = await lockLeadKey(tx, requestId);
 	if (!key) return [];
-	const { rows } = await tx.execute<{ asked: string[] }>(sql`
+	const { rows } = await tx.execute<{ id: string }>(sql`
 		WITH alias_key AS (
 			-- The URL asked for finds this Resource next time, even when it redirected to another one.
 			INSERT INTO resource_keys (resource_id, scheme, value, preferred)
@@ -53,10 +53,9 @@ async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId
 			WHERE target_key = ${key} AND status = 'pending'
 			RETURNING id::text, monitor_id
 		)
-		SELECT COALESCE(jsonb_agg(id) FILTER (WHERE monitor_id IS NULL), '[]'::jsonb) AS asked
-		FROM fulfilled
+		SELECT id FROM fulfilled WHERE monitor_id IS NULL
 	`);
-	return rows[0]!.asked;
+	return rows.map(({ id }) => id);
 }
 
 /** What persistence writes: the normalized Resource, its hosted images, and its quality score (null when not judged). */
