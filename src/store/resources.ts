@@ -23,7 +23,7 @@ import {
 	type StoredReferenceEntry,
 } from '../contracts/resource-kinds';
 import { isTranslatable } from '../contracts/resource-language';
-import { type ResolvedResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
+import { type ResolvedResourceUrl, ResourceUrlSchema, sourceHost } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
 import { pendingDerivations, syncDerivations } from '../derive/workflow';
 import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
@@ -120,12 +120,11 @@ function soleOwner<T>(candidates: readonly T[]): T | null {
 	return candidates.length === 1 ? candidates[0]! : null;
 }
 
-/** Admission only reuses an unambiguous public identity with a readable original. */
+/** The Resource at each URL, where admission may reuse it: an unambiguous public identity with a readable original. */
 export async function findResourcesByUrls(db: NodePgDatabase, urls: readonly ResolvedResourceUrl[]) {
-	const candidates = await findResourceCandidates(db, urls);
-	return urls.map(({ url, normalizedUrl }, index) => {
-		const owner = soleOwner(candidates[index]!);
-		return { url, normalizedUrl, resourceId: owner?.hasOriginal ? owner.id : null };
+	return (await findResourceCandidates(db, urls)).map((candidates) => {
+		const owner = soleOwner(candidates);
+		return owner?.hasOriginal ? owner.id : null;
 	});
 }
 
@@ -224,8 +223,12 @@ async function writeCanonicalResource(
 			? clipExcerpt(resource.summary)
 			: (resource.kind === 'document' && resource.kindMetadata !== null && clipExcerpt(resource.summary)) || excerptOf(body.tree);
 	const byline: ResourceBylineEntry[] = resource.creators.map(({ literal, account }) => ({ name: literal, account }));
+	// A site a monitor reads goes by the one name the monitor gives it, not by what each page says.
+	const sourceName = sql`COALESCE((
+		SELECT min(monitor.name) FROM monitors monitor WHERE monitor.curated AND monitor.source = ${sourceHost(resource.url)}::text
+	), ${resource.source}::text)`;
 	const values = sql`
-		${resource.kind}, ${resource.resourcePlatform}, ${resource.source}, ${resource.title}, ${excerpt}, ${resource.url},
+		${resource.kind}, ${resource.resourcePlatform}, ${sourceName}, ${resource.title}, ${excerpt}, ${resource.url},
 		${resource.fileType}, ${sql`COALESCE(${kindHas(resource.kind, 'pdf') ? resourceId : null}::uuid, ${existing ? sql`object_id` : sql`NULL`})`}, ${resource.originalLang}, ${resource.publishedDate}::timestamptz,
 		${
 			existing

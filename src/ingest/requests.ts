@@ -379,7 +379,7 @@ export async function enqueueMonitorEntries(db: NodePgDatabase, monitorId: strin
 	);
 	// A readable original only needs its discovery recorded.
 	const fulfilled = fresh.flatMap(({ key, url }, index) => {
-		const { resourceId } = known[index]!;
+		const resourceId = known[index];
 		return resourceId ? [{ key, url: url.url, resource_id: resourceId }] : [];
 	});
 	if (fulfilled.length)
@@ -393,7 +393,7 @@ export async function enqueueMonitorEntries(db: NodePgDatabase, monitorId: strin
 	await admitRequests(
 		db,
 		fresh.flatMap(({ url, published }, index) =>
-			known[index]!.resourceId
+			known[index]
 				? []
 				: [{ target: { kind: 'draft', url: url.url, ...(published ? { sourceHints: { publishedDate: published } } : {}) } }],
 		),
