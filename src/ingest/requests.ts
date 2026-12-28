@@ -3,14 +3,14 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { z } from 'zod';
-import { type ResolvedResourceUrl, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
+import { MAX_RESOURCE_URL_LENGTH, type ResolvedResourceUrl, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { coreExports, createInstances } from '../exports.ts';
 import { lockKeys, lockLeadKey, REQUEST_LOCK } from '../store/db';
 import { findResourcesByUrls, listMonitorResources } from '../store/resources';
 
 const DraftTargetSchema = z.strictObject({
 	kind: z.literal('draft'),
-	url: ResourceUrlSchema.max(2_048),
+	url: ResourceUrlSchema.max(MAX_RESOURCE_URL_LENGTH),
 	sourceHints: z.strictObject({ publishedDate: z.iso.datetime().optional() }).optional(),
 });
 
@@ -349,14 +349,16 @@ export async function admitRequests(db: NodePgDatabase, requests: readonly Resou
 }
 
 /**
- * Crosses the discovery -> Resource boundary for every monitor. A monitor asks for each URL once, whatever came of it.
+ * Crosses the discovery -> Resource boundary for every monitor. A monitor asks for each URL once, whatever came of it,
+ * and for none that is no Resource's or too long to ask for.
  */
 export async function enqueueMonitorEntries(db: NodePgDatabase, monitorId: string, entries: readonly MonitorEntry[]) {
 	const byKey = new Map<string, Pick<MonitorEntry, 'published'> & { url: ResolvedResourceUrl }>();
 	for (const { url: listed, published } of entries) {
 		const url = resolveResourceUrl(listed);
-		const key = url && `url:${url.normalizedUrl}`;
-		if (key && !byKey.has(key)) byKey.set(key, { url, published });
+		if (!url || url.url.length > MAX_RESOURCE_URL_LENGTH) continue;
+		const key = `url:${url.normalizedUrl}`;
+		if (!byKey.has(key)) byKey.set(key, { url, published });
 	}
 	const targets = [...byKey].map(([key, entry]) => ({ key, ...entry }));
 	const keys = targets.map(({ key }) => key);

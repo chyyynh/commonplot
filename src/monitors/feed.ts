@@ -9,9 +9,6 @@ const MAX_FEED_ITEMS = 30;
 
 type ParsedFeed = ReturnType<typeof parseFeed>;
 
-/** What Core acquires a link by at most (`requests.ts`). */
-const MAX_URL_LENGTH = 2_048;
-
 /**
  * The page an entry links to, absolute against the feed's own address, without the tracking a feed adds to its links or
  * a fragment; none for a link Core cannot read, and for a YouTube Short.
@@ -23,9 +20,8 @@ function entryUrl(link: string | undefined, feedUrl: string): string | undefined
 	for (const name of Array.from(parsed.searchParams.keys())) if (isTrackingParameter(name)) parsed.searchParams.delete(name);
 	parsed.hash = '';
 	const resolved = resolveResourceUrl(parsed.toString());
-	if (!resolved || resolved.url.length > MAX_URL_LENGTH) return undefined;
-	if (resolved.resourcePlatform === 'youtube' && parsed.pathname.startsWith('/shorts/')) return undefined;
-	return resolved.url;
+	if (resolved?.resourcePlatform === 'youtube' && parsed.pathname.startsWith('/shorts/')) return undefined;
+	return resolved?.url;
 }
 
 /** A feed's date in the one form a draft takes; a feed's own formats are many, and some are not dates. */
