@@ -5,10 +5,10 @@ import { visit } from 'unist-util-visit';
 import { z } from 'zod';
 import { decodeCharacterReferences, parseMarkdown, plainTextTree } from '../contracts/markdown';
 import type { QuotedPost } from '../contracts/resource-kinds';
-import { isXHost, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
+import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { crawlerUserAgent, fetchJson } from '../lib/response';
 import { FETCH_STEP_RETRIES, stepJson } from '../lib/workflow-step';
-import { embedOf, isSocialLinkHost } from './links';
+import { embedOf } from './links';
 import type { PlatformResource } from './types';
 
 const VideoVariantSchema = z.object({ url: z.string(), content_type: z.string(), bitrate: z.number().nonnegative().optional() });
@@ -380,12 +380,7 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 	const content = expandTweetUrls(tweet, expansions);
 	// A photo or GIF posted without a caption is the post its media makes.
 	if (!content && !attachments.length) throw new NonRetryableError(`Tweet ${tweetId} has no text or media`);
-	// X shows a quoted post's box instead of a link's card, so the quote wins.
 	const quote = tweet.quote && tweet.quote.author.name.trim() && tweetIdOf(tweet.quote.url) === tweet.quote.id ? tweet.quote : undefined;
-	const linkedUrl = [...expansions.values()].find((url) => {
-		const hostname = URL.parse(url)?.hostname;
-		return hostname && !isXHost(hostname) && !isSocialLinkHost(hostname);
-	});
 	// A post is its author and text; it has no title or summary.
 	return {
 		kind: 'post',
@@ -395,10 +390,9 @@ async function scrapeTweet(tweetId: string): Promise<PlatformResource> {
 		publishedDate: tweet.created_at,
 		creators,
 		kindMetadata: { attachments, ...(quote ? { quote: quotedPost(quote) } : {}) },
-		subjectUrl: ResourceUrlSchema.safeParse(quote?.url ?? linkedUrl).data ?? null,
 	};
 }
 
 export function stageTwitterAcquisition(step: WorkflowStep, tweetId: string) {
-	return stepJson(step, 'acquire-twitter-v10', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeTweet(tweetId));
+	return stepJson(step, 'acquire-twitter-v11', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeTweet(tweetId));
 }

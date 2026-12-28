@@ -80,8 +80,6 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	const url = resource.url ?? null;
 	const resolvedUrl = resolveResourceUrl(url);
 	if (url !== null && !resolvedUrl) throw new NonRetryableError('Resource URL must be HTTP(S) without credentials');
-	const subject = resolveResourceUrl(resource.subjectUrl);
-	if (resource.subjectUrl && !subject) throw new NonRetryableError('Subject URL must be HTTP(S) without credentials');
 	const parsedDate = Date.parse(resource.publishedDate ?? '');
 	const publishedDate = Number.isNaN(parsedDate) ? (hints?.publishedDate ?? null) : new Date(parsedDate).toISOString();
 	// A date in the future is a provider error; the Resource was published by today at the latest.
@@ -106,7 +104,6 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 		publishedDate: publishedDate && publishedDate.slice(0, 10) > today ? new Date(today).toISOString() : publishedDate,
 		url: resolvedUrl?.url ?? null,
 		normalizedUrl: resolvedUrl?.normalizedUrl ?? null,
-		subject,
 	};
 }
 

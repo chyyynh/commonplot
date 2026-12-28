@@ -114,7 +114,7 @@ type LockedRoot = StoredResource &
 /** A write replaced the original, or a degraded reacquisition / duplicate draft kept the stored one. */
 type PersistOutcome = 'written' | 'kept';
 
-/** Use the same candidates for admission, canonical persistence, and subject attachment. */
+/** Use the same candidates for admission and canonical persistence. */
 async function findResourceCandidates(
 	db: NodePgDatabase,
 	identities: readonly { normalizedUrl: string | null; identifiers: ResolvedResourceUrl['identifiers'] }[],
@@ -187,13 +187,12 @@ async function writeCanonicalResource(
 	content: string,
 	root: LockedRoot | null,
 	rederive: boolean,
-	subjectResourceId: string | null,
 ): Promise<StoredResource> {
 	const existing = root !== null;
 	const translatableLangs = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(resource, lang));
 	const columns = sql`
 		kind, resource_platform, source_name, title, excerpt, url, file_type, object_id, original_lang, published_date,
-		og_image_url, og_image_width, og_image_height, kind_metadata, byline, subject_resource_id, revision, quality_score,
+		og_image_url, og_image_width, og_image_height, kind_metadata, byline, revision, quality_score,
 		updated_at
 	`;
 	// A block the stored body already holds keeps its ID; the row is locked, so no other write numbers it meanwhile.
@@ -254,7 +253,7 @@ async function writeCanonicalResource(
 				      CASE WHEN ${keepsImage} THEN og_image_height ELSE ${preview.height}::integer END`
 				: sql`${preview.url}, ${preview.width}, ${preview.height}`
 		},
-		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${JSON.stringify(byline)}::jsonb, ${subjectResourceId}::uuid,
+		${resource.kindMetadata === null ? null : JSON.stringify(resource.kindMetadata)}::jsonb, ${JSON.stringify(byline)}::jsonb,
 		${revision},
 		${existing ? sql`COALESCE(${resource.qualityScore}::real, quality_score)` : sql`${resource.qualityScore}::real`}, NOW()
 	`;
@@ -281,10 +280,14 @@ async function writeCanonicalResource(
 				]
 			: [],
 	);
+	const quotedUrl = resource.kindMetadata && 'quote' in resource.kindMetadata ? resource.kindMetadata.quote?.url : undefined;
 	const outboundLinks = [
-		...resourceLinks(resource.tree, [resource.normalizedUrl, subjectResourceId ? (resource.subject?.normalizedUrl ?? null) : null]).map(
-			({ normalizedUrl, identifiers }, index) => ({ kind: 'links_to' as const, ordinal: index + 1, normalizedUrl, identifiers }),
-		),
+		...resourceLinks(resource.tree, quotedUrl, resource.normalizedUrl).map(({ normalizedUrl, identifiers }, index) => ({
+			kind: 'links_to' as const,
+			ordinal: index + 1,
+			normalizedUrl,
+			identifiers,
+		})),
 		...(bibliography ?? []).flatMap(({ ordinal, doi, arxivId }) => {
 			const identity = { ...(doi ? { doi } : {}), ...(arxivId ? { arxivId } : {}) };
 			return doi || arxivId
@@ -485,21 +488,14 @@ type RowClaim = Readonly<{
 	resourceId: string;
 	root: LockedRoot | null;
 	outcome: PersistOutcome;
-	/** What the Resource discusses, when it is already here to read. */
-	subjectResourceId: string | null;
 }>;
 
-/** Locks every identity the Resource, its subject, and its account creators are known by, then decides which row it is and whether its original is replaced. */
+/** Locks every identity the Resource and its account creators are known by, then decides which row it is and whether its original is replaced. */
 async function claimRow(tx: NodePgDatabase, resource: HostedResource, contentLength: number, target: RunResource): Promise<RowClaim> {
-	const identities = [
-		{ normalizedUrl: resource.normalizedUrl, identifiers: resource.resourceIdentifiers },
-		...(resource.subject ? [resource.subject] : []),
-	];
+	const { normalizedUrl, resourceIdentifiers: identifiers } = resource;
 	await lockKeys(tx, '', [
-		...identities.flatMap(({ normalizedUrl, identifiers }) => [
-			...(normalizedUrl ? [`commonplot:resource:url:${normalizedUrl}`] : []),
-			...identifiers.map(({ scheme, value }) => `commonplot:resource:id:${scheme}:${value}`),
-		]),
+		...(normalizedUrl ? [`commonplot:resource:url:${normalizedUrl}`] : []),
+		...identifiers.map(({ scheme, value }) => `commonplot:resource:id:${scheme}:${value}`),
 		...resource.creators.flatMap(({ account }) => (account ? [`${ACCOUNT_LOCK}${account.platform}:${account.id}`] : [])),
 	]);
 	const ownId = target.id;
@@ -513,9 +509,7 @@ async function claimRow(tx: NodePgDatabase, resource: HostedResource, contentLen
 	}
 	// A link is the Resource its identity names, if one is here already. A Resource read again is the row it is.
 	const { resolves } = target;
-	const candidates = await findResourceCandidates(tx, resolves ? identities : identities.slice(1));
-	const rootCandidates = resolves ? candidates.shift()! : [];
-	const subject = soleOwner(candidates[0] ?? []);
+	const [rootCandidates = []] = resolves ? await findResourceCandidates(tx, [{ normalizedUrl, identifiers }]) : [];
 	// Each candidate is already committed; another attempt finds the same ones.
 	if (rootCandidates.length > 1) throw new NonRetryableError('Resolved identity is ambiguous');
 	const rootId = resolves ? rootCandidates[0]?.id : ownId;
@@ -531,7 +525,7 @@ async function claimRow(tx: NodePgDatabase, resource: HostedResource, contentLen
 			: !root.hasOriginal && !kindHas(resource.kind, 'pdf'))
 			? 'written'
 			: 'kept';
-	return { resourceId, root, outcome, subjectResourceId: subject?.hasOriginal && subject.id !== resourceId ? subject.id : null };
+	return { resourceId, root, outcome };
 }
 
 /**
@@ -544,8 +538,8 @@ async function writeOriginal(
 	target: RunResource,
 	claim: RowClaim,
 ): Promise<StoredResource | null> {
-	const { resourceId, root, outcome, subjectResourceId } = claim;
-	if (outcome === 'written') return writeCanonicalResource(tx, resourceId, resource, content, root, !!target.rederive, subjectResourceId);
+	const { resourceId, root, outcome } = claim;
+	if (outcome === 'written') return writeCanonicalResource(tx, resourceId, resource, content, root, !!target.rederive);
 	if (!target.resolves)
 		console.warn({ tag: 'PERSIST', msg: 'Reacquired original is much shorter; kept the stored one', resource_id: resourceId });
 	if (root && kindHas(root.kind, 'pdf') && resource.kind === 'document') {
