@@ -29,29 +29,14 @@ import { pendingDerivations, syncDerivations } from '../derive/workflow';
 import { kindWhere, lockKeys, lockLeadKey, MATCHING_KEY_IDS_SQL, READABLE_ORIGINAL_SQL } from './db';
 
 /**
- * Lists the Resources under each of the monitors, in the transaction that fulfils their requests. One stands where it was
- * published, or found: some feeds date their entries ahead, and some not at all.
- */
-export async function listMonitorResources(tx: NodePgDatabase, monitorIds: readonly string[], resourceIds: readonly string[]) {
-	if (!monitorIds.length || !resourceIds.length) return;
-	await tx.execute(sql`
-		INSERT INTO monitor_resources (monitor_id, resource_id, listed_at)
-		SELECT monitor_id, resource.id, LEAST(resource.published_date, NOW())
-		FROM resources resource CROSS JOIN unnest(${sql.param(monitorIds)}::uuid[]) AS monitor_id
-		WHERE resource.id = ANY(${sql.param(resourceIds)}::uuid[])
-		ON CONFLICT DO NOTHING
-	`);
-}
-
-/**
  * In the transaction that wrote or kept the Resource: locks the lead's key so no joiner races this settle, settles
- * every request waiting on that key, lists the Resource under the monitors among them, and returns those the app asked for.
+ * every request waiting on that key, and returns those the app asked for.
  * The lead's says whether this write `created` the Resource.
  */
 async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId: string, created: boolean) {
 	const key = await lockLeadKey(tx, requestId);
 	if (!key) return [];
-	const { rows } = await tx.execute<{ asked: string[]; monitors: string[] }>(sql`
+	const { rows } = await tx.execute<{ id: string }>(sql`
 		WITH alias_key AS (
 			-- The URL asked for finds this Resource next time, even when it redirected to another one.
 			INSERT INTO resource_keys (resource_id, scheme, value, preferred)
@@ -68,13 +53,9 @@ async function fulfillRequests(tx: NodePgDatabase, requestId: string, resourceId
 			WHERE target_key = ${key} AND status = 'pending'
 			RETURNING id::text, monitor_id
 		)
-		SELECT COALESCE(jsonb_agg(id) FILTER (WHERE monitor_id IS NULL), '[]'::jsonb) AS asked,
-		       COALESCE(jsonb_agg(DISTINCT monitor_id) FILTER (WHERE monitor_id IS NOT NULL), '[]'::jsonb) AS monitors
-		FROM fulfilled
+		SELECT id FROM fulfilled WHERE monitor_id IS NULL
 	`);
-	const { asked, monitors } = rows[0]!;
-	await listMonitorResources(tx, monitors, [resourceId]);
-	return asked;
+	return rows.map(({ id }) => id);
 }
 
 /** What persistence writes: the normalized Resource, its hosted images, and its quality score (null when not judged). */

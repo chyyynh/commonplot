@@ -45,8 +45,8 @@ const KEEP_TEXT_OF_SAME_REVISION_SQL = sql`title = CASE WHEN current.revision = 
  */
 const AUTOMATIC_CONTENT_TRANSLATION_SQL = sql`(
 	EXISTS (
-		SELECT 1 FROM monitor_resources discovery
-		WHERE discovery.resource_id = resource.id
+		SELECT 1 FROM resource_requests discovery
+		WHERE discovery.resource_id = resource.id AND discovery.monitor_id IS NOT NULL
 	)
 	AND COALESCE(original.characters, 0) <= ${MAX_AUTOMATIC_CONTENT_CHARACTERS}
 )`;
