@@ -3,14 +3,14 @@
 import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { z } from 'zod';
-import { resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
+import { MAX_RESOURCE_URL_LENGTH, type ResolvedResourceUrl, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
 import { coreExports, createInstances } from '../exports.ts';
 import { lockKeys, lockLeadKey, REQUEST_LOCK } from '../store/db';
 import { findResourcesByUrls, listMonitorResources } from '../store/resources';
 
 const DraftTargetSchema = z.strictObject({
 	kind: z.literal('draft'),
-	url: ResourceUrlSchema.max(2_048),
+	url: ResourceUrlSchema.max(MAX_RESOURCE_URL_LENGTH),
 	sourceHints: z.strictObject({ publishedDate: z.iso.datetime().optional() }).optional(),
 });
 
@@ -53,11 +53,11 @@ export const AcquireSchema = z.union([
 	ReacquireTargetSchema.omit({ kind: true }).extend({ requestId }),
 ]);
 
-const SourceResourceDraftSchema = DraftTargetSchema.pick({ url: true, sourceHints: true });
-export type SourceResourceDraft = z.infer<typeof SourceResourceDraftSchema>;
+/** An entry a monitor's source lists: its page, and when the source says it was published. */
+export type MonitorEntry = Readonly<{ url: string; published?: string }>;
 
-/** A monitor asks once per URL; the app may name its own request by `id`. Who asked it, and why, is the app's to know. */
-type ResourceRequest = Readonly<{ target: RequestTarget; id?: string; monitorId?: string }>;
+/** The app may name its own request by `id`. Who asked it, and why, is the app's to know. */
+type ResourceRequest = Readonly<{ target: RequestTarget; id?: string }>;
 
 /** Waiting for an acquisition another request leads is joining it; a request that leads one runs it. */
 type RequestRow = Readonly<{
@@ -98,14 +98,13 @@ function requestKey(target: RequestTarget): string | null {
 
 /**
  * Records a batch of requests in one statement under their keys' locks, electing one lead per key that has no active
- * lead. Returns the rows that lead a pending acquisition.
+ * lead. A monitor asks for each key once. Returns the rows that lead a pending acquisition.
  */
 async function insertRequests(
 	tx: NodePgDatabase,
 	requests: readonly (ResourceRequest & { key: string })[],
-	monitor: boolean,
+	monitorId: string | null,
 ): Promise<RequestRow[]> {
-	if (!requests.length) return [];
 	const rows = requests.map((request, ord) => {
 		const { target } = request;
 		const hints =
@@ -124,7 +123,6 @@ async function insertRequests(
 			target_key: request.key,
 			url: target.kind === 'draft' ? target.url : null,
 			hints,
-			monitor_id: request.monitorId ?? null,
 			resource_id: target.kind === 'reacquire' ? target.resourceId : null,
 		};
 	});
@@ -133,8 +131,7 @@ async function insertRequests(
 		WITH incoming AS (
 			SELECT row.*, row_number() OVER (PARTITION BY row.target_key ORDER BY row.ord) AS rn
 			FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS row(
-				ord int, id uuid, target_key text, url text, hints jsonb,
-				monitor_id uuid, resource_id uuid
+				ord int, id uuid, target_key text, url text, hints jsonb, resource_id uuid
 			)
 		), active AS (
 			SELECT DISTINCT target_key FROM resource_requests
@@ -144,12 +141,12 @@ async function insertRequests(
 			(id, target_key, url, hints, monitor_id, resource_id, workflow_id)
 		SELECT
 			incoming.id, incoming.target_key, incoming.url, incoming.hints,
-			incoming.monitor_id, incoming.resource_id,
+			${monitorId}::uuid, incoming.resource_id,
 			CASE WHEN incoming.rn = 1 AND incoming.target_key NOT IN (SELECT target_key FROM active)
 				THEN 'rq-' || incoming.id::text || '-a0' END
 		FROM incoming
 		${
-			monitor
+			monitorId
 				? sql`ON CONFLICT (monitor_id, target_key) WHERE monitor_id IS NOT NULL DO NOTHING`
 				: sql`ON CONFLICT (id) DO UPDATE SET
 						workflow_id = COALESCE(resource_requests.workflow_id, EXCLUDED.workflow_id)
@@ -185,9 +182,13 @@ function toLead(row: RequestRow): RequestLead {
 
 /**
  * Records requests, each joining the acquisition already in flight for its key or leading a new one. Returns the leads,
- * whose workflows the caller starts; starting one again is harmless.
+ * whose workflows the caller starts; starting one again is harmless. They are the app's, or all one monitor's.
  */
-export async function recordRequests(db: NodePgDatabase, requests: readonly ResourceRequest[]): Promise<RequestLead[]> {
+export async function recordRequests(
+	db: NodePgDatabase,
+	requests: readonly ResourceRequest[],
+	monitorId: string | null = null,
+): Promise<RequestLead[]> {
 	const keyed = requests.flatMap((request) => {
 		const key = requestKey(request.target);
 		return key ? [{ ...request, key }] : [];
@@ -199,10 +200,7 @@ export async function recordRequests(db: NodePgDatabase, requests: readonly Reso
 			REQUEST_LOCK,
 			keyed.map(({ key }) => key),
 		);
-		const monitor = keyed.filter(({ monitorId }) => monitorId);
-		const direct = keyed.filter(({ monitorId }) => !monitorId);
-		const leads = [...(await insertRequests(tx, direct, false)), ...(await insertRequests(tx, monitor, true))];
-		return leads.map(toLead);
+		return (await insertRequests(tx, keyed, monitorId)).map(toLead);
 	});
 }
 
@@ -344,36 +342,25 @@ async function startLeads(db: NodePgDatabase, leads: readonly RequestLead[]) {
 }
 
 /** Records requests and starts the acquisitions they lead; returns the leads. */
-export async function admitRequests(db: NodePgDatabase, requests: readonly ResourceRequest[]) {
-	const leads = await recordRequests(db, requests);
+export async function admitRequests(db: NodePgDatabase, requests: readonly ResourceRequest[], monitorId: string | null = null) {
+	const leads = await recordRequests(db, requests, monitorId);
 	await startLeads(db, leads);
 	return leads;
 }
 
 /**
- * Crosses the discovery -> Resource boundary for every monitor. A monitor asks for each URL once, whatever came of it.
+ * Crosses the discovery -> Resource boundary for every monitor. A monitor asks for each URL once, whatever came of it,
+ * and for none that is no Resource's or too long to ask for.
  */
-export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string, drafts: SourceResourceDraft[]) {
-	const seen = new Set<string>();
-	const targets = drafts.flatMap((draft, index) => {
-		const parsed = SourceResourceDraftSchema.safeParse(draft);
-		if (parsed.success) {
-			// Invalid drafts must not claim an identity and hide a valid duplicate.
-			const url = resolveResourceUrl(parsed.data.url)!;
-			const key = `url:${url.normalizedUrl}`;
-			if (seen.has(key)) return [];
-			seen.add(key);
-			return [{ url, key, target: { ...parsed.data, kind: 'draft' as const } }];
-		}
-		console.warn({
-			tag: 'MONITOR',
-			msg: 'Invalid monitor draft skipped',
-			monitor_id: monitorId,
-			item_index: index,
-			error: parsed.error.message,
-		});
-		return [];
-	});
+export async function enqueueMonitorEntries(db: NodePgDatabase, monitorId: string, entries: readonly MonitorEntry[]) {
+	const byKey = new Map<string, Pick<MonitorEntry, 'published'> & { url: ResolvedResourceUrl }>();
+	for (const { url: listed, published } of entries) {
+		const url = resolveResourceUrl(listed);
+		if (!url || url.url.length > MAX_RESOURCE_URL_LENGTH) continue;
+		const key = `url:${url.normalizedUrl}`;
+		if (!byKey.has(key)) byKey.set(key, { url, published });
+	}
+	const targets = [...byKey].map(([key, entry]) => ({ key, ...entry }));
 	const keys = targets.map(({ key }) => key);
 	const asked = keys.length
 		? new Set(
@@ -412,7 +399,12 @@ export async function enqueueMonitorDrafts(db: NodePgDatabase, monitorId: string
 		});
 	await admitRequests(
 		db,
-		fresh.flatMap(({ target }, index) => (known[index]!.resourceId ? [] : [{ monitorId, target }])),
+		fresh.flatMap(({ url, published }, index) =>
+			known[index]!.resourceId
+				? []
+				: [{ target: { kind: 'draft', url: url.url, ...(published ? { sourceHints: { publishedDate: published } } : {}) } }],
+		),
+		monitorId,
 	);
 }
 

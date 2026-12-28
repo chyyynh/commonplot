@@ -176,4 +176,7 @@ export function resolveResourceUrl(value: string | null | undefined): ResolvedRe
 	return { url, normalizedUrl: normalizeUrl(parsed.toString(), GENERIC_IDENTITY_OPTIONS), resourcePlatform: null, identifiers: [] };
 }
 
+/** The longest address a Resource is asked for by. */
+export const MAX_RESOURCE_URL_LENGTH = 2_048;
+
 export const ResourceUrlSchema = httpUrlSchema({ normalize: true });

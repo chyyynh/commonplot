@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import type { MonitorEntry, MonitorReading, MonitorState } from '.';
+import type { MonitorReading, MonitorState } from '.';
+import type { MonitorEntry } from '../ingest/requests';
 import { crawlerUserAgent, fetchJson } from '../lib/response';
 
 /**
@@ -78,7 +79,7 @@ export async function readAccount(handle: string | null, { windowEnd }: MonitorS
 			else if (!post.replying_to)
 				entries.push({
 					published: new Date(post.created_timestamp * 1000).toISOString(),
-					draft: { url: `https://x.com/i/status/${post.id}` },
+					url: `https://x.com/i/status/${post.id}`,
 				});
 		}
 		cursor = page.cursor?.bottom?.trim() || null;

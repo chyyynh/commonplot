@@ -122,8 +122,8 @@ scripts/         對真的資料庫做檢查
    它回傳 `types.ts` 裡的 `AcquiredResource` 或 `PlatformResource`。
 2. 如果來源的內容有自己的 id，把平台名稱加進 `src/contracts/resource-kinds.ts`，
    網址格式加進 `src/contracts/resource-url.ts`，資料庫的 CHECK constraint 也要加上這個名稱。
-3. 如果新內容沒有 feed 可以訂閱，在 `src/monitors/` 加一個 monitor，
-   並在 `src/contracts/monitors.ts` 加上它的 kind。
+3. 如果新內容沒有 feed 可以訂閱，在 `src/monitors/` 加一種讀法，
+   並在 `monitors` 表加一個欄位，記它要讀什麼。
 
 判斷、寫入和後續工作都不用改。
 

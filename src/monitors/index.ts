@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import pLimit from 'p-limit';
 import { z } from 'zod';
-import { enqueueMonitorDrafts, type SourceResourceDraft } from '../ingest/requests';
+import { enqueueMonitorEntries, type MonitorEntry } from '../ingest/requests';
 import { errorMessage } from '../lib/response';
 import { readFeed } from './feed';
 import { readAccount } from './twitter';
@@ -24,8 +24,6 @@ const MonitorStateSchema = z.object({
 	windowEnd: z.iso.datetime({ offset: true }).optional(),
 });
 export type MonitorState = z.infer<typeof MonitorStateSchema>;
-/** One entry a source lists, dated by the source when it says. */
-export type MonitorEntry = Readonly<{ published?: string; draft: SourceResourceDraft }>;
 /** What reading a source found, the state for the next check, and the site a feed says it is of. */
 export type MonitorReading = Readonly<{ entries: MonitorEntry[]; state: MonitorState; siteUrl?: string }>;
 
@@ -39,11 +37,11 @@ const X_ACCOUNTS = { interval: { min: 6 * 60 * 60, max: 24 * 60 * 60 }, concurre
 
 /** A claimed monitor is not claimed again this long, so a check that died with its Worker runs again after it. */
 const MONITOR_LEASE = sql`interval '10 minutes'`;
-/** A failed check runs again this long after, doubling per failure in a row: most outages are over long before the next regular check. */
-const RETRY_SECONDS = 15 * 60;
-const MAX_BACKOFF_SECONDS = 24 * 60 * 60;
-/** Enough doublings to pass the longest wait; more would overflow in time. */
-const MAX_DOUBLINGS = 10;
+/**
+ * A failed check runs again after 15 minutes, doubled per failure in a row up to a day: most outages are over long before
+ * the next regular check. Seven doublings pass a day already; more would overflow in time.
+ */
+const RETRY_AFTER_SQL = sql`LEAST(interval '15 minutes' * power(2, LEAST(failures, 7)), interval '1 day')`;
 
 /**
  * A quarter of the time between the entries the monitor listed in the last week and Core kept, within its reader's bounds:
@@ -57,37 +55,6 @@ function cadenceSql({ min, max }: MonitorInterval) {
 			  AND listed.created_at > NOW() - interval '7 days'
 		), 1),
 		${min}::float8), ${max}::float8)`;
-}
-
-/**
- * Records a check and schedules the next one. A success stores the new state and clears the failures; a
- * failure keeps the old state and waits `RETRY_SECONDS` doubled per failure in a row, up to a day, so a source that
- * recovers is read again within a day.
- */
-async function recordMonitorCheck(
-	db: NodePgDatabase,
-	monitorId: string,
-	interval: MonitorInterval,
-	result: Pick<MonitorReading, 'state' | 'siteUrl'> | Readonly<{ error: string }>,
-) {
-	const { rows } = await db.execute<{ failures: number; nextCheckAt: string }>(
-		'state' in result
-			? sql`
-				UPDATE monitors SET state = ${JSON.stringify(result.state)}::jsonb, failures = 0, last_error = NULL,
-				       site_url = COALESCE(site_url, ${result.siteUrl ?? null}),
-				       checked_at = NOW(), updated_at = NOW(), next_check_at = NOW() + make_interval(secs => ${cadenceSql(interval)})
-				WHERE id = ${monitorId}::uuid
-				RETURNING failures, next_check_at AS "nextCheckAt"
-			`
-			: sql`
-				UPDATE monitors SET failures = failures + 1, last_error = LEFT(${result.error}, 500),
-				       checked_at = NOW(), updated_at = NOW(),
-				       next_check_at = NOW() + make_interval(secs => LEAST(${RETRY_SECONDS}::float8 * power(2, LEAST(failures, ${MAX_DOUBLINGS})), ${MAX_BACKOFF_SECONDS}::float8))
-				WHERE id = ${monitorId}::uuid
-				RETURNING failures, next_check_at AS "nextCheckAt"
-			`,
-	);
-	return rows[0];
 }
 
 /** More than the cron ever finds due, so a backlog clears within a run or two. */
@@ -107,9 +74,7 @@ export async function runMonitors(db: NodePgDatabase): Promise<void> {
 			FOR UPDATE SKIP LOCKED
 		) due
 		WHERE monitor.id = due.id
-		RETURNING monitor.id::text, monitor.name, monitor.created_at AS "createdAt", monitor.feed_url AS "feedUrl",
-		          -- Read in full, not answered 304, until it has said which site it is of.
-		          CASE WHEN monitor.feed_url IS NOT NULL AND monitor.site_url IS NULL THEN '{}'::jsonb ELSE monitor.state END AS state,
+		RETURNING monitor.id::text, monitor.name, monitor.created_at AS "createdAt", monitor.feed_url AS "feedUrl", monitor.state,
 		          (SELECT lower(account.profile ->> 'handle') FROM entity_identities account
 		           WHERE account.source = 'twitter' AND account.external_id = monitor.x_user_id) AS handle
 	`);
@@ -123,34 +88,42 @@ export async function runMonitors(db: NodePgDatabase): Promise<void> {
 	}
 }
 
-/** Admits what one check found; a failed one is logged, and the monitor's row keeps why. */
+/**
+ * Reads a source, admits what it lists and schedules the next check. One that failed, or whose entries were not admitted,
+ * keeps its state and is checked again sooner; its row says why.
+ */
 async function checkMonitor(db: NodePgDatabase, { id, feedUrl, handle, name, state, createdAt }: DueMonitor) {
-	const { interval } = feedUrl ? FEEDS : X_ACCOUNTS;
-	let reading: MonitorReading;
-	// A check whose entries were not admitted failed too: its state stays as it was, and it backs off.
 	try {
 		const kept = MonitorStateSchema.parse(state);
-		reading = await (feedUrl ? readFeed(feedUrl, kept) : readAccount(handle, kept));
+		const reading = await (feedUrl ? readFeed(feedUrl, kept) : readAccount(handle, kept));
 		const oldest = Date.parse(createdAt) - BACKLOG_MS;
-		const recent = reading.entries.filter(({ published }) => !published || Date.parse(published) >= oldest);
-		await enqueueMonitorDrafts(
+		await enqueueMonitorEntries(
 			db,
 			id,
-			recent.map(({ draft }) => draft),
+			reading.entries.filter(({ published }) => !published || Date.parse(published) >= oldest),
 		);
-	} catch (error) {
-		const message = errorMessage(error);
-		const checked = await recordMonitorCheck(db, id, interval, { error: message });
+		await db.execute(sql`
+			UPDATE monitors SET state = ${JSON.stringify(reading.state)}::jsonb, failures = 0, last_error = NULL,
+			       site_url = COALESCE(site_url, ${reading.siteUrl ?? null}), checked_at = NOW(), updated_at = NOW(),
+			       next_check_at = NOW() + make_interval(secs => ${cadenceSql((feedUrl ? FEEDS : X_ACCOUNTS).interval)})
+			WHERE id = ${id}::uuid
+		`);
+	} catch (cause) {
+		const error = errorMessage(cause);
+		const { rows } = await db.execute<{ failures: number; nextCheckAt: string }>(sql`
+			UPDATE monitors SET failures = failures + 1, last_error = LEFT(${error}, 500),
+			       checked_at = NOW(), updated_at = NOW(), next_check_at = NOW() + ${RETRY_AFTER_SQL}
+			WHERE id = ${id}::uuid
+			RETURNING failures, next_check_at AS "nextCheckAt"
+		`);
 		console.error({
 			tag: 'MONITOR',
 			msg: 'Monitor check failed',
 			id,
 			name,
-			failures: checked?.failures,
-			next_check_at: checked?.nextCheckAt,
-			error: message,
+			failures: rows[0]?.failures,
+			next_check_at: rows[0]?.nextCheckAt,
+			error,
 		});
-		return;
 	}
-	await recordMonitorCheck(db, id, interval, reading);
 }

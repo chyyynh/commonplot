@@ -1,26 +1,27 @@
 import { parseFeed } from 'feedsmith';
-import type { MonitorEntry, MonitorReading, MonitorState } from '.';
+import type { MonitorReading, MonitorState } from '.';
 import { isTrackingParameter, resolveResourceUrl, ResourceUrlSchema } from '../contracts/resource-url';
+import type { MonitorEntry } from '../ingest/requests';
 import { BROWSER_USER_AGENT, fetchOk, readBoundedResponseText } from '../lib/response';
 
 const MAX_FEED_BYTES = 8 * 1024 * 1024;
 const MAX_FEED_ITEMS = 30;
 
-/** One entry of any feed format, in the fields a monitor reads of it. */
-type FeedEntry = Readonly<{ id?: string; link?: string; published?: string }>;
 type ParsedFeed = ReturnType<typeof parseFeed>;
 
 /**
- * An entry's page as its feed links it, absolute against the feed's own address, without the tracking a feed adds to
- * its links or a fragment.
+ * The page an entry links to, absolute against the feed's own address, without the tracking a feed adds to its links or
+ * a fragment; none for a link Core cannot read, and for a YouTube Short.
  */
-function entryLink(link: string | undefined, feedUrl: string): string | undefined {
-	const url = link ? URL.parse(link.trim(), feedUrl) : null;
-	if (!url || !['http:', 'https:'].includes(url.protocol)) return undefined;
+function entryUrl(link: string | undefined, feedUrl: string): string | undefined {
+	const parsed = link ? URL.parse(link.trim(), feedUrl) : null;
+	if (!parsed) return undefined;
 	// Listed first: a delete must not move the listing under way.
-	for (const name of Array.from(url.searchParams.keys())) if (isTrackingParameter(name)) url.searchParams.delete(name);
-	url.hash = '';
-	return url.toString();
+	for (const name of Array.from(parsed.searchParams.keys())) if (isTrackingParameter(name)) parsed.searchParams.delete(name);
+	parsed.hash = '';
+	const resolved = resolveResourceUrl(parsed.toString());
+	if (resolved?.resourcePlatform === 'youtube' && parsed.pathname.startsWith('/shorts/')) return undefined;
+	return resolved?.url;
 }
 
 /** A feed's date in the one form a draft takes; a feed's own formats are many, and some are not dates. */
@@ -30,41 +31,33 @@ function entryDate(value: unknown): string | undefined {
 }
 
 /**
- * A feed's entries, whatever its format. Feedsmith keeps each format's own shape, so each names its own fields here:
- * an RSS item's link is its `guid` when that says it is one, an Atom entry's is its alternate link, and so on.
+ * A feed's latest entries, whatever its format. Feedsmith keeps each format's own shape, so each names its own fields
+ * here: an RSS item's link is its `guid` when that says it is one, an Atom entry's is its alternate link, and so on.
  */
-function feedEntries({ format, feed }: ParsedFeed, feedUrl: string): FeedEntry[] {
+function feedEntries({ format, feed }: ParsedFeed, feedUrl: string): MonitorEntry[] {
 	// Its latest only, taken before anything is made of them.
-	const latest = <Item>(items: Item[] | undefined) => (items ?? []).slice(0, MAX_FEED_ITEMS);
+	const latest = <Item>(items: Item[] | undefined, read: (item: Item) => { link: string | undefined; date: unknown }) =>
+		(items ?? []).slice(0, MAX_FEED_ITEMS).flatMap((item) => {
+			const { link, date } = read(item);
+			const url = entryUrl(link, feedUrl);
+			return url ? [{ url, published: entryDate(date) }] : [];
+		});
 	switch (format) {
 		case 'rss':
-			return latest(feed.items).map((item) => ({
-				id: item.guid?.value,
-				link: entryLink((item.guid?.isPermaLink && item.guid.value) || item.link || item.guid?.value, feedUrl),
-				published: entryDate(item.pubDate),
+			return latest(feed.items, ({ guid, link, pubDate }) => ({
+				link: (guid?.isPermaLink && guid.value) || link || guid?.value,
+				date: pubDate,
 			}));
 		case 'atom':
-			return latest(feed.entries).map((entry) => {
+			return latest(feed.entries, ({ id, links = [], published, updated }) => {
 				// RFC 4287: a link without rel, or with rel="alternate", is the entry's own page.
-				const links = entry.links ?? [];
 				const own = links.find(({ rel }) => !rel || rel.toLowerCase() === 'alternate') ?? links[0];
-				return {
-					id: entry.id,
-					link: entryLink(own?.href ?? entry.id, feedUrl),
-					published: entryDate(entry.published ?? entry.updated),
-				};
+				return { link: own?.href ?? id, date: published ?? updated };
 			});
 		case 'json':
-			return latest(feed.items).map((item) => ({
-				id: item.id,
-				link: entryLink(item.url ?? item.id, feedUrl),
-				published: entryDate(item.date_published),
-			}));
+			return latest(feed.items, (item) => ({ link: item.url ?? item.id, date: item.date_published }));
 		case 'rdf':
-			return latest(feed.items).map((item) => ({
-				link: entryLink(item.link, feedUrl),
-				published: entryDate(item.dc?.dates?.[0]),
-			}));
+			return latest(feed.items, ({ link, dc }) => ({ link, date: dc?.dates?.[0] }));
 	}
 }
 
@@ -86,18 +79,6 @@ function feedSite({ format, feed }: ParsedFeed, feedUrl: string): string {
 	return site.origin + site.pathname;
 }
 
-/** A feed entry as a monitor's: null without an address, and for a YouTube Short. */
-function monitorEntry(entry: FeedEntry): MonitorEntry | null {
-	const id = resolveResourceUrl(entry.id);
-	const url = id?.resourcePlatform ? id : resolveResourceUrl(entry.link);
-	if (!url || (url.resourcePlatform === 'youtube' && new URL(url.url).pathname.startsWith('/shorts/'))) return null;
-	return {
-		published: entry.published,
-		// The feed's date is a hint only for a generic web page, whose HTML may omit one.
-		draft: { url: url.url, ...(!url.resourcePlatform && entry.published ? { sourceHints: { publishedDate: entry.published } } : {}) },
-	};
-}
-
 /** A feed's latest entries, and the validators that let it answer 304 next time; none when it did. */
 export async function readFeed(url: string, state: MonitorState): Promise<MonitorReading> {
 	const requestedUrl = ResourceUrlSchema.safeParse(url).data;
@@ -117,7 +98,7 @@ export async function readFeed(url: string, state: MonitorState): Promise<Monito
 	const content = await readBoundedResponseText(response, MAX_FEED_BYTES, 'Feed');
 	const parsed: ParsedFeed = parseFeed(content);
 	return {
-		entries: feedEntries(parsed, response.url).flatMap((entry) => monitorEntry(entry) ?? []),
+		entries: feedEntries(parsed, response.url),
 		siteUrl: feedSite(parsed, response.url),
 		state: { etag: response.headers.get('etag') ?? undefined, lastModified: response.headers.get('last-modified') ?? undefined },
 	};

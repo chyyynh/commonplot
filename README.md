@@ -137,8 +137,8 @@ scripts/         checks against a real database
    `src/contracts/resource-kinds.ts`, its URL pattern in
    `src/contracts/resource-url.ts`, and the name to the database's CHECK
    constraints.
-3. If its new entries are in no feed, add a monitor in `src/monitors/` and its
-   kind in `src/contracts/monitors.ts`.
+3. If its new entries are in no feed, add a reader in `src/monitors/` and a column
+   to `monitors` for what it reads.
 
 Judging, writing and the follow-ups need no change.
 
