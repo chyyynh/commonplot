@@ -20,8 +20,6 @@ function withoutWidgets<T extends Parents>(parent: T): T {
 }
 
 const LESSWRONG_GRAPHQL_URL = 'https://www.lesswrong.com/graphql';
-/** The line LessWrong opens a linkpost with when the post itself does not carry the link. */
-const LINKPOST_LEAD = /^This is a linkpost for \[?(https?:\/\/[^\]\s)]+)/;
 
 const POST_QUERY = `query PostForIngest($id: String!) {
   post(selector: { documentId: $id }, allowNull: true) {
@@ -77,9 +75,10 @@ async function scrapeLessWrong(postId: string) {
 	if (post._id !== postId) throw new Error(`LessWrong GraphQL returned no matching post for ${postId}`);
 	const title = post.title.trim();
 	const body = post.contents?.markdown?.trim();
-	// A linkpost shares another page, which is its subject; it may have no words of its own.
-	const linked = ResourceUrlSchema.safeParse(post.url?.trim() || LINKPOST_LEAD.exec(body ?? '')?.[1]).data ?? null;
-	const markdown = body || (linked && `This is a linkpost for ${linked}`);
+	// A linkpost shares another page, which LessWrong names above the post; it may have no words of its own.
+	const linked = ResourceUrlSchema.safeParse(post.url?.trim()).data;
+	const lead = linked && !body?.includes(linked) ? `This is a linkpost for ${linked}` : null;
+	const markdown = [lead, body].filter(Boolean).join('\n\n');
 	if (!title) throw new NonRetryableError(`LessWrong post ${postId} has no title`);
 	if (!markdown) throw new NonRetryableError(`LessWrong post ${postId} has no Markdown content`);
 	const author = post.user?.displayName.trim() || post.user?.username?.trim() || null;
@@ -94,10 +93,9 @@ async function scrapeLessWrong(postId: string) {
 		source: 'LessWrong',
 		publishedDate: post.postedAt.trim() || null,
 		creators: post.user && author ? [{ literal: author, account: { platform: 'lesswrong', id: post.user._id } }] : [],
-		subjectUrl: linked,
 	} satisfies PlatformResource;
 }
 
 export async function stageLessWrongAcquisition(step: WorkflowStep, postId: string) {
-	return stepJson(step, 'acquire-lesswrong-v6', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeLessWrong(postId));
+	return stepJson(step, 'acquire-lesswrong-v7', { retries: FETCH_STEP_RETRIES, timeout: '120 seconds' }, () => scrapeLessWrong(postId));
 }

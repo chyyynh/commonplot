@@ -41,8 +41,6 @@ export type AcquiredResource = {
 	previewImageUrl?: string | null;
 	previewImageWidth?: number | null;
 	previewImageHeight?: number | null;
-	/** What it discusses: shown with it when commonplot already has that Resource, never brought in for it. */
-	subjectUrl?: string | null;
 };
 
 /** A platform extractor's Resource; `platformExtractor` stamps its registered platform, identifiers, and canonical URL. */

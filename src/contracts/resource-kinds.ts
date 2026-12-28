@@ -67,7 +67,7 @@ export type QuotedPost = Readonly<z.infer<typeof QuotedPostSchema>>;
 
 /**
  * Every rule that depends on what a Resource is lives here, not in `kind === …` checks. A kind is what the Resource is;
- * where it came from is its platform, and what it discusses its subject.
+ * where it came from is its platform.
  * - `metadata`: the stable attributes stored in `kind_metadata`.
  * - `medium`: what its content is, which picks how it is read.
  * - `titled`: the original has its own title; a post is only its text, and an image only what it shows.
