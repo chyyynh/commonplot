@@ -106,13 +106,32 @@ function frameEmbeddedResources(document: PageDocument, pageUrl: string): void {
 	}
 }
 
-/** The work a page declares itself to be, in the `citation_*` tags publishers and preprint sites write for Google Scholar. */
+/**
+ * MathJax draws a formula's symbols from its stylesheet, so its elements hold little of its text; some sites keep the TeX as the drawing's
+ * label, a few with every backslash doubled. A label in words is the formula read aloud, not its TeX.
+ */
+function restoreDrawnMath(document: PageDocument): void {
+	for (const drawing of document.querySelectorAll('mjx-container[aria-label]')) {
+		const label = decodeCharacterReferences(drawing.getAttribute('aria-label') ?? '').trim();
+		if (!label || (!label.includes('\\') && /[a-z]{2,}\s/i.test(label))) continue;
+		const math = document.createElement('math', {});
+		math.setAttribute('data-latex', /(?<!\\)\\(?:\\\\)*(?!\\)/.test(label) ? label : label.replaceAll('\\\\', '\\'));
+		if (drawing.getAttribute('display') === 'true') math.setAttribute('display', 'block');
+		drawing.replaceWith(math);
+	}
+}
+
+/**
+ * The work a page declares itself to be, in the `citation_*` tags publishers and preprint sites write for Google Scholar.
+ * Scholar asks for the date beside the title, so a title without it or an identifier is only an article's own.
+ */
 function printedWork(document: PageDocument): ReadDocument['printed'] {
 	const meta = (name: string) => document.querySelector(`meta[name="${name}"]`)?.getAttribute('content')?.trim() || null;
 	const doi = normalizeDoi(meta('citation_doi'));
 	const arxivId = normalizeArxivId(meta('citation_arxiv_id'));
 	const title = meta('citation_title');
-	if (!doi && !arxivId && !title) return undefined;
+	const dated = ['citation_publication_date', 'citation_date', 'citation_online_date', 'citation_year'].some(meta);
+	if (!doi && !arxivId && !(title && dated)) return undefined;
 	return { ...(doi ? { doi } : {}), ...(arxivId ? { arxivId } : {}), title };
 }
 
@@ -180,6 +199,8 @@ async function acquireHtmlArticle(html: string, url: string, bodyHtml?: string):
 	// Defuddle sets a <picture>'s image to the first candidate of its <source> srcset, which
 	// is usually the smallest. Each image instead keeps the widest candidate it offers.
 	for (const image of document.querySelectorAll('img')) {
+		// A file's name describes nothing, and Defuddle takes neighbours that share a description for one image.
+		if (/^[^/]+\.(png|jpe?g|gif|webp|avif)$/i.test(image.getAttribute('alt')?.trim() ?? '')) image.removeAttribute('alt');
 		const picture = image.closest('picture');
 		const sources = picture
 			? [...picture.querySelectorAll('source')].filter((source) => !/dark/.test(source.getAttribute('media') ?? ''))
@@ -192,10 +213,13 @@ async function acquireHtmlArticle(html: string, url: string, bodyHtml?: string):
 	}
 
 	frameEmbeddedResources(document, url);
+	restoreDrawnMath(document);
 
 	const printed = printedWork(document);
 	// Pull quotes repeat a sentence of the body as decoration.
 	for (const quote of document.querySelectorAll('.pullquote, .pull-quote')) quote.remove();
+	// LessWrong and its sister forums: under a post that is only a link, the comments would read as the article.
+	for (const comment of document.querySelectorAll('.CommentsItem-root')) comment.remove();
 	const article = new Defuddle(document as unknown as ConstructorParameters<typeof Defuddle>[0], { url }).parse();
 	// On table-laid-out pages the content root can be the layout cell itself, which
 	// Markdown conversion would read as a table cell and flatten into one line.

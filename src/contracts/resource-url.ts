@@ -9,12 +9,10 @@ import { httpUrlSchema, RESOURCE_PLATFORM_NAMES, type ResourcePlatform } from '.
  * the canonical URL built from that id. Which kinds it hosts is in `resource-kinds.ts`.
  */
 export const RESOURCE_PLATFORMS = {
+	// No longer read as a platform: the name stays until the release after the one that emptied its rows.
 	lesswrong: {
 		identifier: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
-		identify: (host, url) =>
-			host === 'lesswrong.com' || host.endsWith('.lesswrong.com')
-				? (url.pathname.match(/^\/posts\/([^/]+)(?:\/|$)/)?.[1] ?? null)
-				: undefined,
+		identify: () => undefined,
 		url: (id) => `https://lesswrong.com/posts/${id}`,
 	},
 	twitter: {
@@ -173,6 +171,9 @@ export function resolveResourceUrl(value: string | null | undefined): ResolvedRe
 	}
 
 	parsed.hostname = hostname;
+	// LessWrong opens a post by its id alone, whatever title or comment follows it.
+	const post = hostname === 'lesswrong.com' && path.match(/^\/posts\/[^/]+/)?.[0];
+	if (post) [parsed.pathname, parsed.search] = [post, ''];
 	return { url, normalizedUrl: normalizeUrl(parsed.toString(), GENERIC_IDENTITY_OPTIONS), resourcePlatform: null, identifiers: [] };
 }
 
