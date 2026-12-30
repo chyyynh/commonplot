@@ -3,7 +3,7 @@ import { sql } from 'drizzle-orm';
 import { stageResourceAcquisition } from '../acquire';
 import type { NormalizedResource } from '../acquire/normalize';
 import type { AcquisitionInput } from '../acquire/types';
-import { resourceImageOwner, resourceImageSources, withHostedImages } from '../contracts/image-mapping';
+import { resourceImageOwner, resourceImageSources, withHostedImages, withSourceImages } from '../contracts/image-mapping';
 import { stringifyMarkdown } from '../contracts/markdown';
 import { QUALITY_MIN } from '../contracts/monitors';
 import { deriveEntities, startAutomaticTranslations } from '../derive/workflow';
@@ -12,7 +12,7 @@ import { deleteOwnedImages, stageResourceImages } from '../lib/image-rehosting';
 import { errorMessage, namedErrorMessage } from '../lib/response';
 import { STORAGE_STEP, timedStep } from '../lib/workflow-step';
 import { withCoreDb } from '../store/db';
-import { claimImageOwner, loadReacquisitionSource, persistResolvedResource, type RunResource } from '../store/resources';
+import { claimImageOwner, completeResource, loadReacquisitionSource, persistResolvedResource, type RunResource } from '../store/resources';
 import { failRequests, rejectMonitorRequests, type ResourceProcessingTarget, ResourceProcessingTargetSchema } from './requests';
 
 /** The published Resource, or a run that quality rejected. */
@@ -21,11 +21,14 @@ type ResourceProcessingOutput = { outcome: 'ready'; resourceId: string; revision
 type Persistence = Awaited<ReturnType<typeof persistResolvedResource>>;
 type PublishedSource = Parameters<typeof persistResolvedResource>[1];
 type ImageOwnerClaim = Awaited<ReturnType<typeof claimImageOwner>>;
-/** What acquisition found, before the judgement says its language. */
-type AcquiredOriginal = Omit<NormalizedResource, 'originalLang'>;
+/** What is still to be derived from a written Resource. */
+type Derivable = Pick<Persistence, 'id' | 'revision' | 'deriveEntities' | 'translations'>;
+
+/** A web page with less text than this may be a bot check or an error, so it is judged before anyone sees it. */
+const BRIEF_PAGE_CHARS = 2_000;
 
 /** The Resource with the pictures that are its own: a site's default card is none, and is not hosted. */
-function picturedBy<T extends AcquiredOriginal>(resource: T, owned: ImageOwnerClaim): T {
+function picturedBy<T extends NormalizedResource>(resource: T, owned: ImageOwnerClaim): T {
 	return owned.siteDefaultPreview ? { ...resource, previewImageUrl: null } : resource;
 }
 
@@ -128,23 +131,17 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 		// A monitor's entry is judged before its pictures are hosted, so a rejected one stores none. What the app asked for
 		// someone chose already, and waits for: its pictures are hosted beside the judgement, which takes none out of the tree.
 		const { monitored } = target;
+		// Someone who saved a link reads it at once: it is written as it was read, and completed behind them.
+		if (target.kind === 'draft' && !monitored && !(unidentified && stringifyMarkdown(raw.tree).length < BRIEF_PAGE_CHARS))
+			return this.writeThenComplete(step, target.requestId, raw, unidentified, resource, instanceId, run);
 		// Both settle before either failure is raised, so the rollback finds every picture hosted.
 		const [judgement, early] = await Promise.allSettled([
-			stageJudge(this.env, step, raw, { identify: unidentified, quality: monitored }, instanceId),
+			this.judge(step, raw, { identify: unidentified, quality: monitored }, instanceId, run),
 			monitored ? null : this.stageImages(step, resource, raw, instanceId),
 		]);
 		if (judgement.status === 'rejected') throw judgement.reason;
 		if (early.status === 'rejected') throw early.reason;
 		const judged = judgement.value;
-		Object.assign(run, {
-			resourceKind: judged.resource.kind,
-			resourcePlatform: judged.resource.resourcePlatform,
-			contentSource: judged.resource.contentSource,
-			chars: stringifyMarkdown(judged.resource.tree).length,
-			quality: judged.quality,
-			boilerplateAsked: judged.boilerplateAsked,
-			boilerplateRemoved: judged.boilerplateRemoved,
-		});
 
 		if (
 			judged.quality !== null &&
@@ -162,8 +159,73 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 			qualityScore: judged.quality,
 		};
 		const persistence = await this.persist(step, target.requestId, hosted, resource, owned, instanceId, run);
-		await this.followUp(step, instanceId, hosted, persistence);
+		await Promise.all([this.tellApp(step, persistence.asked), this.followUp(step, instanceId, hosted, persistence)]);
 		return { outcome: 'ready', resourceId: persistence.id, revision: persistence.revision };
+	}
+
+	/**
+	 * Writes a link's Resource as soon as it is read, its pictures where they were published, and tells the app. Then it is
+	 * judged and its pictures are hosted, and it is written once more. When any of that
+	 * fails, the Resource stays as it was read.
+	 */
+	private async writeThenComplete(
+		step: WorkflowStep,
+		requestId: string,
+		raw: NormalizedResource,
+		identify: boolean,
+		target: RunResource,
+		instanceId: string,
+		run: IngestRun,
+	): Promise<ResourceProcessingOutput> {
+		const owned = await this.claimImages(step, target, raw, instanceId);
+		const read: PublishedSource = { ...withSourceImages(picturedBy(raw, owned)), qualityScore: null };
+		const written = await this.persist(step, requestId, read, target, owned, instanceId, run);
+		const told = this.tellApp(step, written.asked);
+		if (written.outcome === 'kept') {
+			await Promise.all([told, this.followUp(step, instanceId, read, written)]);
+			return { outcome: 'ready', resourceId: written.id, revision: written.revision };
+		}
+		let source = read;
+		let derivable: Derivable = written;
+		try {
+			const [judged, images] = await Promise.all([
+				this.judge(step, raw, { identify }, instanceId, run),
+				this.hostImages(step, owned, raw, instanceId),
+			]);
+			run.images = images.length;
+			const complete = { ...withHostedImages(picturedBy(judged.resource, owned), owned.resourceId, images), qualityScore: null };
+			const completed = await step.do('complete-resource-v1', STORAGE_STEP, () =>
+				withCoreDb(this.env, (db) => completeResource(db, complete, written.id, written.revision)),
+			);
+			source = complete;
+			// The same text is derived from as the first write opened it.
+			if (completed.revision !== written.revision) derivable = completed;
+		} catch (error) {
+			console.error({ tag: 'WORKFLOW', msg: 'Resource stays as it was read', resource_id: written.id, error: errorMessage(error) });
+		}
+		await Promise.all([told, this.followUp(step, instanceId, source, derivable)]);
+		return { outcome: 'ready', resourceId: written.id, revision: derivable.revision };
+	}
+
+	private async judge(
+		step: WorkflowStep,
+		raw: NormalizedResource,
+		options: { identify: boolean; quality?: boolean },
+		instanceId: string,
+		run: IngestRun,
+	) {
+		const judged = await stageJudge(this.env, step, raw, options, instanceId);
+		const { resource, quality, boilerplateAsked, boilerplateRemoved } = judged;
+		Object.assign(run, {
+			resourceKind: resource.kind,
+			resourcePlatform: resource.resourcePlatform,
+			contentSource: resource.contentSource,
+			chars: stringifyMarkdown(resource.tree).length,
+			quality,
+			boilerplateAsked,
+			boilerplateRemoved,
+		});
+		return judged;
 	}
 
 	/** What this run acquires: the link asked for, or what the Resource is read from again. */
@@ -194,18 +256,31 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	}
 
 	/** Claims the image owner ID (with saga rollback for fresh IDs) and hosts the Resource's images under it. */
-	private async stageImages(step: WorkflowStep, run: RunResource, resource: AcquiredOriginal, instanceId: string) {
-		const owned = await step.do(
-			'claim-image-owner-v2',
-			STORAGE_STEP,
-			() => withCoreDb(this.env, (db) => claimImageOwner(db, run, resource)),
-			{
-				rollback: ({ output }) => rollbackFreshImages(this.env, output, instanceId),
-				rollbackConfig: STORAGE_STEP,
-			},
-		);
+	private async stageImages(step: WorkflowStep, run: RunResource, resource: NormalizedResource, instanceId: string) {
+		const owned = await this.claimImages(step, run, resource, instanceId);
+		return { owned, images: await this.hostImages(step, owned, resource, instanceId) };
+	}
+
+	private claimImages(step: WorkflowStep, run: RunResource, resource: NormalizedResource, instanceId: string) {
+		return step.do('claim-image-owner-v2', STORAGE_STEP, () => withCoreDb(this.env, (db) => claimImageOwner(db, run, resource)), {
+			rollback: ({ output }) => rollbackFreshImages(this.env, output, instanceId),
+			rollbackConfig: STORAGE_STEP,
+		});
+	}
+
+	private hostImages(step: WorkflowStep, owned: ImageOwnerClaim, resource: NormalizedResource, instanceId: string) {
 		const sources = resourceImageSources(picturedBy(resource, owned), owned.resourceId);
-		return { owned, images: await stageResourceImages(this.env, step, instanceId, sources, owned.fresh ? owned.resourceId : null) };
+		return stageResourceImages(this.env, step, instanceId, sources, owned.fresh ? owned.resourceId : null);
+	}
+
+	/** Tells the app its requests are there to be filed; one it misses, its own sweep finds. */
+	private async tellApp(step: WorkflowStep, asked: readonly string[]) {
+		if (!asked.length) return;
+		await step
+			.do('tell-requests-fulfilled-v1', STORAGE_STEP, async () => {
+				await this.env.EVENTS?.requestsFulfilled([...asked]);
+			})
+			.catch((error: unknown) => console.error({ tag: 'WORKFLOW', msg: 'App was not told', error: errorMessage(error) }));
 	}
 
 	/** Commits the Resource and drops fresh images if a concurrent run won under a different Resource ID. */
@@ -233,8 +308,8 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 	}
 
 	/** Best-effort post-publish fan-out: one failing does not fail the already-published Resource. */
-	private async followUp(step: WorkflowStep, instanceId: string, hosted: PublishedSource, persistence: Persistence) {
-		const { id: resourceId, revision, asked } = persistence;
+	private async followUp(step: WorkflowStep, instanceId: string, hosted: PublishedSource, persistence: Derivable) {
+		const { id: resourceId, revision } = persistence;
 		const followUps: Array<{ name: string; when: boolean; run: () => Promise<unknown> }> = [
 			{
 				name: 'entities',
@@ -248,14 +323,6 @@ export class ResourceProcessingV2Workflow extends WorkflowEntrypoint<CoreEnv, Re
 						{ title: hosted.title, content: stringifyMarkdown(hosted.tree) },
 						instanceId,
 					),
-			},
-			{
-				name: 'tell-app',
-				when: asked.length > 0,
-				run: () =>
-					step.do('tell-requests-fulfilled-v1', STORAGE_STEP, async () => {
-						await this.env.EVENTS?.requestsFulfilled(asked);
-					}),
 			},
 			{
 				name: 'search-sync',

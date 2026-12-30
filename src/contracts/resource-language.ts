@@ -2,18 +2,6 @@ import type { ContentTranslationLang } from './languages';
 import { RESOURCE_KINDS, type ResourceKind } from './resource-kinds';
 
 /**
- * What Jev may answer an original's language is: every translation language, plus the ones a reader may need converted
- * or translated. Any other language is `und`; `zxx` is no prose at all.
- */
-export const DETECTED_LANGUAGES = {
-	en: 'English',
-	'zh-Hant': 'Chinese written in Traditional characters',
-	'zh-Hans': 'Chinese written in Simplified characters',
-	ja: 'Japanese',
-	ko: 'Korean',
-} as const satisfies Record<ContentTranslationLang, string> & Record<string, string>;
-
-/**
  * Whether an original is already written in `lang`, a region (`en-US`) included: its title and text are then that
  * language's, and nothing is translated into it.
  */

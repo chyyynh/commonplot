@@ -64,11 +64,15 @@ flowchart TD
 2. **Read.** The first extractor in `src/acquire/index.ts` that knows the
    address reads it. Any other address is a web page.
 3. **Judge.** One call to Jev, a classifier, answers every closed question: what
-   kind of page it is, its language, which blocks the site added around the
-   article, and, for a monitor's entry, whether it is worth keeping.
+   kind of page it is, which blocks the site added around the article, and, for a
+   monitor's entry, whether it is worth keeping. The language is told from the
+   text itself, without a call.
 4. **Write.** One transaction stores the text, its identifiers and links, and a
    row for each entity or translation run it needs, so nothing is forgotten if
-   the run dies.
+   the run dies. A link someone saved is written before step 3, with its pictures
+   where their page keeps them, so they read it at once; it is written again when
+   it is judged and its pictures are hosted. A short page is judged first, as it
+   may be a bot check.
 5. **Follow up.** Entities, translations, the search index and filing run apart:
    one failing leaves the Resource and the others as they are.
 

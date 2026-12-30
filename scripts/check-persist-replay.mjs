@@ -2,7 +2,7 @@
 /**
  * The persistence step is retried by Workflows, sometimes after its transaction committed. This runs
  * `persistResolvedResource` twice with the same run against a migrated database and checks the second answer equals the
- * first: a new draft, an import that keeps a stored original, and a resync.
+ * first: a new draft, an import that keeps a stored original, and a resync. It does the same with `completeResource`.
  * It writes its own rows and deletes them.
  * Usage: DATABASE_URL=postgres://… node scripts/check-persist-replay.mjs
  */
@@ -30,7 +30,7 @@ const { sql } = await import('drizzle-orm');
 const pg = (await import('pg')).default;
 const { normalizeAcquiredResource } = await import('../src/acquire/normalize.ts');
 const { recordRequests } = await import('../src/ingest/requests.ts');
-const { persistResolvedResource } = await import('../src/store/resources.ts');
+const { completeResource, persistResolvedResource } = await import('../src/store/resources.ts');
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, types: nodePgRawTextTypes });
 const db = drizzle({ client: pool });
@@ -120,6 +120,14 @@ check(
 	view(minor),
 );
 check('same-text resync: replay answers the same', same(minor, minorAgain), { minor: view(minor), minorAgain: view(minorAgain) });
+
+// 4. A Resource written as it was read is completed: the same text opens nothing again, another text a new revision, once.
+const unchanged = await completeResource(db, hosted('a second, different text'), first.id, minor.revision);
+check('complete: the same text keeps its revision', unchanged.revision === minor.revision && !unchanged.deriveEntities, unchanged);
+const completed = await completeResource(db, hosted('the judged text'), first.id, minor.revision);
+const completedAgain = await completeResource(db, hosted('the judged text'), first.id, minor.revision);
+check('complete: another text is a new revision', completed.revision === minor.revision + 1 && completed.deriveEntities, completed);
+check('complete: replay answers the same', JSON.stringify(completed) === JSON.stringify(completedAgain), { completed, completedAgain });
 
 await db.execute(sql`DELETE FROM resource_requests WHERE resource_id = ${first.id}::uuid`);
 await db.execute(sql`DELETE FROM resources WHERE id = ${first.id}::uuid`);

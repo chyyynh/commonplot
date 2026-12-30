@@ -20,6 +20,9 @@ importers:
       drizzle-orm:
         specifier: 1.0.0-rc.6
         version: 1.0.0-rc.6(@cloudflare/workers-types@5.20261217.1)(@types/pg@8.23.1)(pg@8.23.1)(zod@4.6.7)
+      eld:
+        specifier: 2.1.1
+        version: 2.1.1
       feedsmith:
         specifier: 3.1.0
         version: 3.1.0
@@ -1291,6 +1294,10 @@ packages:
       zod:
         optional: true
 
+  eld@2.1.1:
+    resolution: {integrity: sha512-+WPgDcsV5rAuZR3BTW3rnnv03YvlP2JoHnFGDMLAp13XrDt7n58TBIL9hTmFs4VBVcozGxG/GC5WQILqRqd1pw==}
+    engines: {node: '>=14.17.0'}
+
   entities@4.5.0:
     resolution: {integrity: sha512-V0hjH4dGPh9Ao5p0MoRY6BVqtwCjhz6vI5LT8AJ55H+4g9/4vbHx1I54fS0XuclLhDHArPQCiMjDxjaL8fPxhw==}
     engines: {node: '>=0.12'}
@@ -2535,6 +2542,8 @@ snapshots:
       '@types/pg': 8.23.1
       pg: 8.23.1
       zod: 4.6.7
+
+  eld@2.1.1: {}
 
   entities@4.5.0: {}
 
