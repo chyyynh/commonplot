@@ -8,6 +8,7 @@ import { ResourceIdentifiersSchema } from '../contracts/resource';
 import { kindHas, RESOURCE_KINDS, ResourceCreatorsSchema } from '../contracts/resource-kinds';
 import { resolveResourceUrl } from '../contracts/resource-url';
 import { PDF_MIME } from '../contracts/storage-keys';
+import { originalLanguage } from './language';
 import type { AcquiredResource, SourceHints } from './types';
 
 const comparable = (value: string) =>
@@ -47,7 +48,7 @@ function bodyWithoutTitle(tree: Root, title: string): Root {
 
 /**
  * The one normalization every adapter output passes through, before any paid enrichment: trims text, fills source
- * hints, resolves date, URLs, and checks the identity invariants the database also enforces.
+ * hints, resolves date, language and URLs, and checks the identity invariants the database also enforces.
  */
 export function normalizeAcquiredResource(resource: AcquiredResource, hints?: SourceHints) {
 	const title = resource.title?.trim() || null;
@@ -91,6 +92,7 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 		title,
 		summary,
 		tree,
+		originalLang: originalLanguage(title, tree),
 		source,
 		fileType: resource.fileType ?? null,
 		// A paper's or a document's image is only its hosted first page, never its site's OG image.
@@ -107,5 +109,4 @@ export function normalizeAcquiredResource(resource: AcquiredResource, hints?: So
 	};
 }
 
-/** A normalized Resource with the language its original is written in. */
-export type NormalizedResource = ReturnType<typeof normalizeAcquiredResource> & Readonly<{ originalLang: string }>;
+export type NormalizedResource = ReturnType<typeof normalizeAcquiredResource>;

@@ -158,7 +158,8 @@ export type HostedPreview = Readonly<{ previewImageWidth: number | null; preview
 
 /**
  * Substitute Hosted Images URLs for every source of the Resource `resourceId`; a preview or avatar that could not be
- * hosted is dropped. A body's picture keeps its address, which is what it is, and gains where it is hosted and its size.
+ * hosted is dropped. A post's own picture stays where it was published until it is hosted. A body's picture keeps its
+ * address, which is what it is, and gains where it is hosted and its size.
  */
 export function withHostedImages<T extends ResourceImageFields>(
 	resource: T,
@@ -168,11 +169,6 @@ export function withHostedImages<T extends ResourceImageFields>(
 	const bySource = new Map(images.map((image) => [sourceKey(image.owner, image.sourceUrl), image]));
 	const hostedFor = (owner: ImageOwner, rawUrl: string) => bySource.get(sourceKey(owner.creator, normalizedResourceImageUrl(rawUrl) ?? ''));
 	const hosted = (rawUrl: string) => hostedFor(resourceImageOwner(resourceId), rawUrl);
-	const required = (rawUrl: string) => {
-		const image = hosted(rawUrl);
-		if (!image) throw new TypeError('Resource image was not hosted');
-		return image.deliveryUrl;
-	};
 	const metadata = resource.kindMetadata;
 	const hostedQuote = ({ creator: { avatarUrl, ...creator }, ...quote }: QuotedPost): QuotedPost => {
 		const avatar = avatarUrl && hosted(avatarUrl)?.deliveryUrl;
@@ -207,13 +203,30 @@ export function withHostedImages<T extends ResourceImageFields>(
 			metadata && 'attachments' in metadata
 				? {
 						...metadata,
-						attachments: metadata.attachments.map((attachment) => ({ ...attachment, url: required(attachment.url) })),
+						attachments: metadata.attachments.map((attachment) => ({
+							...attachment,
+							url: hosted(attachment.url)?.deliveryUrl ?? attachment.url,
+						})),
 						...(metadata.quote ? { quote: hostedQuote(metadata.quote) } : {}),
 					}
 				: metadata,
 		previewImageUrl: alreadyHostedPreview ? resource.previewImageUrl : (preview?.deliveryUrl ?? null),
 		previewImageWidth: alreadyHostedPreview ? (resource.previewImageWidth ?? null) : (preview?.width ?? null),
 		previewImageHeight: alreadyHostedPreview ? (resource.previewImageHeight ?? null) : (preview?.height ?? null),
+	};
+}
+
+/**
+ * The Resource before its pictures are hosted: each shows from where it was published. An account's avatar waits, as the
+ * account may have a hosted one already.
+ */
+export function withSourceImages<T extends ResourceImageFields>(resource: T): T & HostedPreview {
+	const sized = resource.previewImageUrl !== null && isHostedImageUrl(resource.previewImageUrl);
+	return {
+		...resource,
+		creators: resource.creators.map(({ avatarUrl: _, ...creator }) => creator),
+		previewImageWidth: sized ? (resource.previewImageWidth ?? null) : null,
+		previewImageHeight: sized ? (resource.previewImageHeight ?? null) : null,
 	};
 }
 

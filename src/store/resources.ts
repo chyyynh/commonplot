@@ -428,13 +428,37 @@ export async function persistResolvedResource(
 			asked,
 		};
 	});
-	// Detecting a host's default OG image updates unrelated rows of the same host, so it runs after the write commits.
-	if (result.outcome === 'written') {
-		await trackSiteDefaultPreview(db, result.id, resource).catch((error: unknown) => {
-			console.warn({ tag: 'PERSIST', msg: 'Site default preview check failed', resource_id: result.id, error: String(error) });
-		});
-	}
+	if (result.outcome === 'written') await noteSiteDefaultPreview(db, result.id, resource);
 	return result;
+}
+
+/** Detecting a host's default OG image updates unrelated rows of the same host, so it runs after the write commits. */
+async function noteSiteDefaultPreview(db: NodePgDatabase, resourceId: string, resource: HostedResource) {
+	await trackSiteDefaultPreview(db, resourceId, resource).catch((error: unknown) => {
+		console.warn({ tag: 'PERSIST', msg: 'Site default preview check failed', resource_id: resourceId, error: String(error) });
+	});
+}
+
+/**
+ * Completes a Resource its run wrote as soon as it was read: the judged text, and pictures where they are hosted now.
+ * What it needs derived was opened by that write, at `revision`, and is opened again only when the text has changed. One
+ * written again since, by this step's own earlier commit or by another run, is left as it is, with what it still has to
+ * derive.
+ */
+export async function completeResource(db: NodePgDatabase, resource: HostedResource, resourceId: string, revision: number) {
+	const content = stringifyMarkdown(resource.tree);
+	const completed = await db.transaction(async (tx) => {
+		const root = await lockResourceIfAny(tx, resourceId, true);
+		if (!root) throw new NonRetryableError(`Resource ${resourceId} was deleted meanwhile`);
+		if (root.revision !== revision)
+			return { id: resourceId, revision: root.revision, ...(await pendingDerivations(tx, resourceId, root.revision, true)) };
+		const written = await writeCanonicalResource(tx, resourceId, resource, content, root, false);
+		const translatable = CONTENT_TRANSLATION_LANGS.filter((lang) => isTranslatable(written, lang));
+		const opened = await syncDerivations(tx, resourceId, [], translatable, { written: true, existing: true });
+		return { id: resourceId, revision: written.revision, ...opened };
+	});
+	await noteSiteDefaultPreview(db, resourceId, resource);
+	return completed;
 }
 
 /**
