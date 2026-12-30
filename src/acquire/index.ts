@@ -7,7 +7,6 @@ import { RESOURCE_PLATFORMS, type ResolvedResourceUrl, resolveResourceUrl } from
 import { PDF_MIME } from '../contracts/storage-keys';
 import { isPageSite, stageIdentify } from '../judge/identify';
 import { stageStoredImage } from './image';
-import { stageLessWrongAcquisition } from './lesswrong';
 import { normalizeAcquiredResource } from './normalize';
 import { printedWorkMatch, stagePaper, stageWorkCandidates } from './paper';
 import { stagePdfDocument, storedPdfSource } from './pdf';
@@ -56,7 +55,6 @@ function platformExtractor(
  * `ResourcePlatform` identity plug in right alongside platform extractors.
  */
 const URL_EXTRACTORS: readonly UrlExtractor[] = [
-	platformExtractor('lesswrong', (_env, step, id) => stageLessWrongAcquisition(step, id)),
 	platformExtractor('twitter', (_env, step, id) => stageTwitterAcquisition(step, id)),
 	platformExtractor('youtube', stageYouTubeAcquisition),
 	// A work without a PDF to read is the page its link opens.

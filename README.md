@@ -30,7 +30,6 @@ Claude.
 | Uploaded image | A model says what it shows and transcribes the text in it |
 | X | A post or an Article, with its media and the post it quotes, from FxTwitter |
 | YouTube | Details from the Data API, chapters from the description, and captions |
-| LessWrong | The post's Markdown, from GraphQL |
 | Discourse | A topic's first post, without the replies |
 
 Monitors bring in new entries on their own from RSS, Atom and JSON feeds,
