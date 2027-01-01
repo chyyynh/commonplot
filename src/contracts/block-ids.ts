@@ -3,7 +3,8 @@
 // Core gives every block of a body its own ID when it writes the body: a whole number counted up within the Resource
 // and kept on the node (`id`). A block keeps its ID for as long as the body holds it, through a cleaning and through an
 // acquisition that brings the same or a reworded block back, and a number is never given twice. It says nothing of
-// where the block sits. A translation's blocks go by their original's IDs.
+// where the block sits. A translation is a copy of its original's tree, so its
+// blocks have the same IDs.
 import type { Nodes, Root } from 'mdast';
 import { toString } from 'mdast-util-to-string';
 import { visit } from 'unist-util-visit';
@@ -41,19 +42,6 @@ export function blockIds(tree: Root): Map<Nodes, string> {
 		if (id !== undefined) ids.set(node, String(id));
 	});
 	return ids;
-}
-
-/**
- * A translation's blocks by their original's IDs. `pairs` are the blocks the two share (`alignProseBlocks`), so a
- * passage is one block in every language it is read in.
- */
-export function translatedBlockIds(ids: ReadonlyMap<Nodes, string>, pairs: readonly (readonly [Nodes, Nodes])[]): Map<Nodes, string> {
-	return new Map(
-		pairs.flatMap(([original, translated]): [Nodes, string][] => {
-			const id = ids.get(original);
-			return id ? [[translated, id]] : [];
-		}),
-	);
 }
 
 /** `node` as agents read it: each paragraph and heading `ids` names ends with its mark. */
