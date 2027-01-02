@@ -18,20 +18,27 @@ const TextSearchSchema = z.strictObject({
 	...FILTERS,
 });
 
+/** The Resources to find others like, each weighted by how much it counts. */
+const LIKE = z
+	.array(z.strictObject({ id: z.uuid(), weight: z.number().positive() }))
+	.min(1)
+	.max(200);
+
 const LikeSearchSchema = z.strictObject({
-	/** The Resources to find others like, heaviest first, each weighted by how much it counts. */
-	like: z
-		.array(z.strictObject({ id: z.uuid(), weight: z.number().positive() }))
-		.min(1)
-		.max(200),
-	/** About how many to list, shared among the subjects. */
+	like: LIKE,
 	limit: z.int().positive(),
-	/** The most subjects `like` is kept apart in; with one, it counts as a single subject. */
-	maxClusters: z.int().positive().default(4),
+	/** Read by nothing: the Web release before this one still sends it. Delete a release later. */
+	maxClusters: z.int().positive().optional(),
 	...FILTERS,
 });
 
-const SearchInputSchema = z.union([TextSearchSchema, LikeSearchSchema]);
+const AmongSearchSchema = z.strictObject({
+	like: LIKE,
+	/** The only Resources scored, every one that has a vector. */
+	among: z.array(z.uuid()).min(1).max(1_000),
+});
+
+const SearchInputSchema = z.union([TextSearchSchema, AmongSearchSchema, LikeSearchSchema]);
 export type SearchInput = z.input<typeof SearchInputSchema>;
 
 /** A matched passage of a Resource's indexed text, trimmed for a model to judge relevance. */
@@ -41,12 +48,13 @@ type SearchHit = { id: string; score: number; passages: SearchPassage[] };
 /**
  * The public corpus nearest some words or some Resources, best first. For `like`, `score` is the cosine similarity and
  * there are no passages, and what is in `like` is not listed; for `text` it only orders the results, and one found by
- * its words alone has no passages. Web filters and hydrates the ids from Postgres.
+ * its words alone has no passages. With `among`, it lists those alone, by how they compare with one another (`scoreAmong`).
+ * Web filters and hydrates the ids from Postgres.
  */
 export async function search(env: CoreEnv, input: SearchInput): Promise<SearchHit[]> {
 	const parsed = SearchInputSchema.parse(input);
 	if ('text' in parsed) return parsed.text ? (await searchText(env, parsed)).slice(0, parsed.limit) : [];
-	return nearestLike(env, parsed);
+	return 'among' in parsed ? scoreAmong(env, parsed) : nearestLike(env, parsed);
 }
 
 /** What the vectors find by meaning and what PostgreSQL finds by words, as one list. */
@@ -122,14 +130,10 @@ async function nearestText(env: CoreEnv, input: z.output<typeof TextSearchSchema
 	return [...hits.values()].sort((left, right) => right.score - left.score);
 }
 
-/** At least how many to list for each interest. */
-const CLUSTER_MIN = 25;
 /** The most Vectorize answers with ids and scores alone. */
 const LIKE_TOP_K = 100;
 /** The shortest time still asked for in halves, in seconds. */
 const SPAN_MIN = 86_400;
-/** Cosine similarity above which a Resource joins an existing cluster instead of starting a new one. */
-const CLUSTER_MERGE = 0.65;
 /**
  * Vectorize scores against quantized vectors, which reads every document's similarity to another low by about this
  * factor. Divided by it, a score is within 0.01 of the cosine similarity (median, 24 Resources, 2026-12-22).
@@ -148,34 +152,46 @@ function dot(a: readonly number[], b: readonly number[]): number {
 	return sum;
 }
 
-/** The centres of the distinct subjects in `like`, at most `maxClusters`; a Resource without a vector counts for none. */
-async function likeCentroids(env: CoreEnv, { like, maxClusters }: z.output<typeof LikeSearchSchema>): Promise<number[][]> {
-	const stored = await storedDocumentVectors(
-		env,
-		like.map(({ id }) => id),
-	);
-	const vectors = new Map(stored.map(({ id, values }) => [vectorResourceId(id), [...values]]));
-	// They arrive heaviest first, so greedy cosine clustering separates distinct interests without averaging them out.
-	const clusters: Array<{ sum: number[]; centroid: number[] }> = [];
+/** The stored document vectors of these Resources, by id; one without a vector is absent. */
+async function documentVectors(env: CoreEnv, ids: readonly string[]): Promise<Map<string, number[]>> {
+	const stored = await storedDocumentVectors(env, [...new Set(ids)]);
+	return new Map(stored.map(({ id, values }) => [vectorResourceId(id), [...values]]));
+}
+
+/** The weighted mean direction of `like`, each read through `unit`; null when none has a vector. */
+function likeCentroid(
+	like: z.output<typeof LIKE>,
+	vectors: ReadonlyMap<string, number[]>,
+	unit: (vector: readonly number[]) => number[] | null,
+): number[] | null {
+	const sum: number[] = [];
 	for (const { id, weight } of like) {
 		const vector = vectors.get(id);
-		const unit = vector && normalize(vector);
-		if (!unit) continue;
-		let best: { cluster: (typeof clusters)[number]; similarity: number } | null = null;
-		for (const cluster of clusters) {
-			const similarity = dot(unit, cluster.centroid);
-			if (!best || similarity > best.similarity) best = { cluster, similarity };
-		}
-		if (best && (best.similarity >= CLUSTER_MERGE || clusters.length >= maxClusters)) {
-			for (let index = 0; index < unit.length; index += 1) {
-				best.cluster.sum[index] = (best.cluster.sum[index] ?? 0) + weight * unit[index]!;
-			}
-			best.cluster.centroid = normalize(best.cluster.sum) ?? best.cluster.centroid;
-		} else {
-			clusters.push({ sum: unit.map((value) => weight * value), centroid: unit });
-		}
+		const values = vector && unit(vector);
+		if (values) for (const [index, value] of values.entries()) sum[index] = (sum[index] ?? 0) + weight * value;
 	}
-	return clusters.map(({ centroid }) => centroid);
+	return normalize(sum);
+}
+
+/**
+ * Each of `among` by how much it leans towards `like`, most first. Every document's vector shares one large direction, which
+ * makes any two look alike; without the mean of `among`, what is left is what tells them apart. The score orders them and
+ * is no cosine similarity between documents.
+ */
+async function scoreAmong(env: CoreEnv, { like, among }: z.output<typeof AmongSearchSchema>): Promise<SearchHit[]> {
+	const vectors = await documentVectors(env, [...like.map(({ id }) => id), ...among]);
+	const scored = [...new Set(among)].flatMap((id) => {
+		const vector = vectors.get(id);
+		return vector ? [{ id, vector }] : [];
+	});
+	const mean: number[] = [];
+	for (const { vector } of scored) for (const [index, value] of vector.entries()) mean[index] = (mean[index] ?? 0) + value / scored.length;
+	const unit = (vector: readonly number[]) => normalize(vector.map((value, index) => value - (mean[index] ?? 0)));
+	const centroid = likeCentroid(like, vectors, unit);
+	if (!centroid) return [];
+	return scored
+		.map(({ id, vector }) => ({ id, score: dot(unit(vector) ?? [], centroid), passages: [] }))
+		.sort((left, right) => right.score - left.score);
 }
 
 /** A stretch of publication time in Unix seconds, from `from` until `to`. */
@@ -208,17 +224,20 @@ async function nearestDocuments(
 	return halves.flat();
 }
 
-/** The Resources whose document vectors are nearest the subjects in `like`, each at its best similarity. */
+/** The Resources whose document vectors are nearest the mean of `like`. */
 async function nearestLike(env: CoreEnv, input: z.output<typeof LikeSearchSchema>): Promise<SearchHit[]> {
 	const { like, kind, limit, publishedAfter, publishedBefore } = input;
-	const centroids = await likeCentroids(env, input);
-	if (!centroids.length) return [];
-	const wanted = Math.max(CLUSTER_MIN, Math.ceil(limit / centroids.length));
+	const vectors = await documentVectors(
+		env,
+		like.map(({ id }) => id),
+	);
+	const centroid = likeCentroid(like, vectors, normalize);
+	if (!centroid) return [];
 	const to = publishedBefore && unixSeconds(publishedBefore);
 	let spans: Partial<Span>[] = [{ to }];
 	if (publishedAfter) {
 		// One query answers with no more than `LIKE_TOP_K`, so a longer list asks equal parts of the time each by itself.
-		const parts = Math.ceil(wanted / LIKE_TOP_K);
+		const parts = Math.ceil(limit / LIKE_TOP_K);
 		const from = unixSeconds(publishedAfter);
 		const step = ((publishedBefore ?? new Date()).getTime() / 1000 - from) / parts;
 		spans = Array.from({ length: parts }, (_, part) => ({
@@ -227,18 +246,10 @@ async function nearestLike(env: CoreEnv, input: z.output<typeof LikeSearchSchema
 		}));
 	}
 	const owned = new Set(like.map(({ id }) => documentVectorId(id)));
-	const best = new Map<string, number>();
-	await Promise.all(
-		centroids.map(async (centroid) => {
-			const matches = await Promise.all(spans.map((span) => nearestDocuments(env, centroid, owned, kind, span)));
-			const nearest = matches
-				.flat()
-				.sort((a, b) => b.score - a.score)
-				.slice(0, wanted);
-			for (const { id, score } of nearest) best.set(id, Math.max(score, best.get(id) ?? score));
-		}),
-	);
-	return [...best]
-		.map(([id, score]) => ({ id: vectorResourceId(id), score: Math.min(1, score / QUANTIZED_SCALE), passages: [] }))
-		.sort((a, b) => b.score - a.score);
+	const matches = await Promise.all(spans.map((span) => nearestDocuments(env, centroid, owned, kind, span)));
+	return matches
+		.flat()
+		.sort((left, right) => right.score - left.score)
+		.slice(0, limit)
+		.map(({ id, score }) => ({ id: vectorResourceId(id), score: Math.min(1, score / QUANTIZED_SCALE), passages: [] }));
 }
